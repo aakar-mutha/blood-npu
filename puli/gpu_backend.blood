@@ -1,0 +1,567 @@
+/// The model's matrix products on the Adreno GPU.
+///
+/// [[Gpu.plan]] takes a group of matrices that are multiplied by the same vectors, copies them into
+/// memory both processors share, and records the group's whole product once: the rotations, a barrier,
+/// then every matrix. A product is then one submission of that recording. [[Gpu.plan_model]] also
+/// records, for one token at a time, all that lies between two layers' attentions, which saves three
+/// submissions in four and the copies between them.
+///
+/// The weights are never in memory twice: [[Gpu.plan_model]] frees the model's copy of each matrix as
+/// soon as the GPU has its own. Reading the model's pages in place (`VK_EXT_external_memory_host`) was
+/// tried first, is no faster, and can't hold this model. On this machine Windows let Vulkan import
+/// about 4 GB in all, for every process together, and memory from the heap that had been imported
+/// could hang the heap when it was freed.
+///
+/// Activations stay in floating point here, unlike the CPU's 8 bits, so the two backends agree to
+/// about the CPU's own rounding error.
+namespace puli.gpu_backend
+
+const BATCH: u64 = puli.puli_spirv.BATCH.to_u64()
+/// Fewest vectors worth a batched dispatch, which costs the same however many of its slots are used.
+const FEW: u64 = 3
+/// Matrices in the largest group.
+const GROUP: u64 = 4
+/// Rows of a 4-bit matrix per dispatch: 109 MB of the output matrix, under Adreno's 128 MiB binding.
+const CHUNK_ROWS: u64 = 32768
+/// Diagonals and row factors are packed into buffers of this size.
+const SMALL: u64 = 1 << 22
+/// At least any GPU's alignment for the start of a binding.
+const ALIGN: u64 = 256
+
+/// Offsets of the vectors a product reads and writes in the buffer the CPU and the GPU share.
+@derive(Copy)
+struct Places { x: u64, rotated: u64, out: u64 }
+
+/// The largest input, in bytes.
+const WIDEST: u64 = puli.ternary.MAX_COLS * 4
+/// For [[Gpu.mul]]: up to [[BATCH]] inputs, the same rotated for each matrix, and the outputs.
+const PRODUCT: Places = Places { x: 0, rotated: BATCH * WIDEST, out: (1 + GROUP) * BATCH * WIDEST }
+const OUTPUT_ROWS: u64 = 2 * BATCH * puli.ternary.MAX_COLS
+
+/// For [[Gpu.between]]: the attention's result, the hidden state, the same normalized, what a block adds
+/// to it, the MLP's two wide vectors and their product, the rotated inputs, and the output.
+const MIXED: u64 = PRODUCT.out + OUTPUT_ROWS * 4
+const HIDDEN: u64 = MIXED + WIDEST
+const NORMED: u64 = HIDDEN + WIDEST
+const DELTA: u64 = NORMED + WIDEST
+const WIDE: u64 = DELTA + WIDEST
+const GATED: u64 = WIDE + 2 * WIDEST
+const TURNED: u64 = GATED + WIDEST
+const RESULT: u64 = TURNED + GROUP * WIDEST
+const IO_BYTES: u64 = RESULT + OUTPUT_ROWS * 4
+
+linear struct Kernels {
+    ternary: puli.vulkan.ComputePipeline
+    ternary_many: puli.vulkan.ComputePipeline
+    quant: puli.vulkan.ComputePipeline
+    rotate: puli.vulkan.ComputePipeline
+    /// Rotates into the form the ternary kernels read.
+    rotate_ternary: puli.vulkan.ComputePipeline
+    /// Normalizes the hidden state, the second after adding to it.
+    norm: puli.vulkan.ComputePipeline
+    add_norm: puli.vulkan.ComputePipeline
+    silu: puli.vulkan.ComputePipeline
+}
+
+/// Where the GPU finds one matrix. `gain` and `row` repeat `codes` for a 4-bit matrix, unread.
+@derive(Copy)
+struct Placed {
+    ternary: bool
+    rows: u64
+    cols: u64
+    codes: puli.vulkan.Slice
+    gain: puli.vulkan.Slice
+    scale: puli.vulkan.Slice
+    row: puli.vulkan.Slice
+    diag: puli.vulkan.Slice
+}
+
+/// The recorded products of one group, for one vector and for [[BATCH]] at once.
+struct Group {
+    rows: Vec<u64>
+    cols: u64
+    one: puli.vulkan.Program
+    many: Option<puli.vulkan.Program>
+}
+
+/// What a run cost so far.
+@derive(Copy)
+pub struct Usage {
+    pub submissions: u64
+    /// Time the GPU spent computing, and time the CPU spent waiting for it.
+    pub gpu_ns: u64
+    pub wait_ns: u64
+}
+
+/// An open GPU and the products planned on it. `linear`: end it with [[Gpu.close]].
+pub linear struct Gpu {
+    instance: puli.vulkan.Instance
+    context: puli.vulkan.GpuContext
+    kernels: Kernels
+    half: bool
+    io: puli.vulkan.GpuBuffer
+    /// The matrices, and the small buffers that are full. `small_used` bytes of the last are taken.
+    buffers: Vec<puli.vulkan.GpuBuffer>
+    small: puli.vulkan.GpuBuffer
+    small_used: u64
+    groups: Vec<Group>
+    /// Groups by [[name_of]] their first matrix.
+    index: Map<u64, u64>
+    /// The steps of [[Gpu.between]].
+    steps: Vec<puli.vulkan.Program>
+    /// Bytes of shared memory the weights take.
+    pub held: u64
+    submissions: std.sync.Atomic<u64>
+    gpu_ns: std.sync.Atomic<u64>
+    wait_ns: std.sync.Atomic<u64>
+}
+
+/// Opens the Adreno GPU. With `half` the ternary products use 16-bit floats, which is faster and errs
+/// by about 0.1%.
+pub fn Gpu.open(half: bool) -> Gpu needs { puli.vulkan.Win32, puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error } {
+    let instance = puli.vulkan.Instance.open()?
+    errdefer puli.vulkan.Instance.close(move instance)
+    // The vendor's own driver: Microsoft's Direct3D 12 layer lists the same GPU a second time.
+    let chosen: Option<u64> = .None
+    for device in instance.devices()? {
+        if chosen.is_none() && instance.describe(device)?.is_qualcomm() { chosen = .Some(device) }
+    }
+    let .Some(device) = chosen else { fail puli.vulkan.Error { op: "find an Adreno GPU", code: -9 } }
+    let context = puli.vulkan.GpuContext.open(instance, device)?
+    errdefer puli.vulkan.GpuContext.close(move context)
+    let kernels = open_kernels(context, half)?
+    errdefer close_kernels(context, move kernels)
+    let io = context.alloc(IO_BYTES)?
+    errdefer context.free(move io)
+    let small = context.alloc(SMALL)?
+    Gpu {
+        instance: move instance
+        context: move context
+        kernels: move kernels
+        half
+        io: move io
+        buffers: Vec.new_linear<puli.vulkan.GpuBuffer>()
+        small: move small
+        small_used: 0
+        groups: []
+        index: Map.new()
+        steps: []
+        held: 0
+        submissions: std.sync.Atomic.new(0)
+        gpu_ns: std.sync.Atomic.new(0)
+        wait_ns: std.sync.Atomic.new(0)
+    }
+}
+
+/// Whether [[Gpu.open]] has a GPU to open.
+pub fn present() -> bool needs { puli.vulkan.Win32, puli.vulkan.Vk, std.Unsafe } {
+    try {
+        let instance = puli.vulkan.Instance.open()?
+        defer puli.vulkan.Instance.close(move instance)
+        for device in instance.devices()? { if instance.describe(device)?.is_qualcomm() { return true } }
+        false
+    } catch { puli.vulkan.Error { .. } => false }
+}
+
+pub fn Gpu.close(move g: Gpu) needs { puli.vulkan.Win32, puli.vulkan.Vk } {
+    let Gpu { instance, context, kernels, io, buffers, small, .. } = g
+    context.free(move io)
+    context.free(move small)
+    std.Vec.drain_with(move buffers) { move b => context.free(move b) }
+    close_kernels(context, move kernels)
+    puli.vulkan.GpuContext.close(move context)
+    puli.vulkan.Instance.close(move instance)
+}
+
+pub fn Gpu.name(g: Gpu) -> str { g.context.info.name.clone() }
+
+pub fn Gpu.usage(g: Gpu) -> Usage {
+    Usage { submissions: g.submissions.load(.Relaxed), gpu_ns: g.gpu_ns.load(.Relaxed), wait_ns: g.wait_ns.load(.Relaxed) }
+}
+
+priv fn open_kernels(c: puli.vulkan.GpuContext, half: bool) -> Kernels needs { puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error } {
+    if half && !c.info.float16 { fail puli.vulkan.Error { op: "find 16-bit floats", code: -8 } }
+    let lanes = puli.puli_spirv.LOCAL_SIZE
+    let push = puli.puli_spirv.PUSH_BYTES
+    let ternary = c.pipeline(ternary_shader(half, false), 6, push, lanes)?
+    errdefer c.destroy_pipeline(move ternary)
+    let ternary_many = c.pipeline(ternary_shader(half, true), 6, push, lanes)?
+    errdefer c.destroy_pipeline(move ternary_many)
+    let quant = c.pipeline(puli.puli_spirv.shader_quant4_gemv(puli.puli_spirv.QUANT4_ROWS), 4, push, lanes)?
+    errdefer c.destroy_pipeline(move quant)
+    let rotate = c.pipeline(puli.puli_spirv.shader_fwht512(), 3, push, lanes)?
+    errdefer c.destroy_pipeline(move rotate)
+    let rotate_ternary = c.pipeline(if half { puli.puli_spirv.shader_fwht512_half() } else { puli.puli_spirv.shader_fwht512() }, 3, push, lanes)?
+    errdefer c.destroy_pipeline(move rotate_ternary)
+    let norm = c.pipeline(puli.puli_spirv.shader_norm(false), 3, push, lanes)?
+    errdefer c.destroy_pipeline(move norm)
+    let add_norm = c.pipeline(puli.puli_spirv.shader_norm(true), 5, push, lanes)?
+    errdefer c.destroy_pipeline(move add_norm)
+    let silu = c.pipeline(puli.puli_spirv.shader_silu(), 3, push, lanes)?
+    Kernels { ternary, ternary_many, quant, rotate, rotate_ternary, norm, add_norm, silu }
+}
+
+/// Rows per workgroup of the ternary kernels.
+priv fn ternary_rows(half: bool, many: bool) -> u32 {
+    if many { puli.puli_spirv.TERN_BATCH_ROWS } else if half { puli.puli_spirv.TERN_F16_ROWS } else { puli.puli_spirv.TERN_ROWS }
+}
+
+priv fn ternary_shader(half: bool, many: bool) -> Vec<u32> {
+    let rows = ternary_rows(half, many)
+    let batch = if many { puli.puli_spirv.BATCH } else { 1 }
+    if half { puli.puli_spirv.shader_tern2_gemv_f16(rows, batch) } else { puli.puli_spirv.shader_tern2_gemv(rows, batch) }
+}
+
+priv fn close_kernels(c: puli.vulkan.GpuContext, move k: Kernels) needs { puli.vulkan.Vk } {
+    let Kernels { ternary, ternary_many, quant, rotate, rotate_ternary, norm, add_norm, silu } = k
+    c.destroy_pipeline(move ternary)
+    c.destroy_pipeline(move ternary_many)
+    c.destroy_pipeline(move quant)
+    c.destroy_pipeline(move rotate)
+    c.destroy_pipeline(move rotate_ternary)
+    c.destroy_pipeline(move norm)
+    c.destroy_pipeline(move add_norm)
+    c.destroy_pipeline(move silu)
+}
+
+// --- Placing the weights -----------------------------------------------------------------------
+
+/// Plans every product of the model, freeing the model's own copy of each matrix along the way. From
+/// then on only this GPU can run the model.
+pub fn Gpu.plan_model(mut g: Gpu, mut m: puli.model.Model)
+    needs { puli.vulkan.Win32, puli.vulkan.Vk, std.Unsafe, puli.memory.Win32 } fails { puli.vulkan.Error }
+{
+    let c = m.config.clone()
+    let blocks: Vec<Block> = []
+    for l in mut m.layers {
+        let norms: Vec<puli.vulkan.Slice> = []
+        for w in l.norms() { norms.push(g.put_small(w)?) }
+        blocks.push(Block { inputs: g.plan(l.inputs())?, output: g.plan(l.output())?, widen: g.plan(l.widen())?, narrow: g.plan(l.narrow())?, norms: move norms })
+        l.release()
+    }
+    let head = g.plan(m.head.output())?
+    let last = g.put_small(m.head.norm_weights())?
+    m.head.release()
+    if c.dim % 256 != 0 || c.hidden % 256 != 0 { return }
+
+    for l in 0..blocks.len() + 1 {
+        let p = g.context.program()?
+        if l == 0 {
+            let push: [u32; 4] = [c.dim.to_u32(), c.norm_eps.to_bits(), 0, 0]
+            g.context.dispatch(p, g.kernels.norm, [g.floats(HIDDEN, c.dim), blocks[0].norms[0], g.floats(NORMED, c.dim)], push, 1)?
+        } else {
+            g.record_block(p, c, blocks[l - 1], if l < blocks.len() { blocks[l].norms[0] } else { last })?
+        }
+        g.context.barrier(p)
+        let next = if l < blocks.len() { blocks[l].inputs.view_of() } else { head.view_of() }
+        g.record(p, next, 1, Places { x: NORMED, rotated: TURNED, out: RESULT })?
+        g.context.finish(p)?
+        g.steps.push(p)
+    }
+}
+
+/// One layer's matrices and norm weights, where the GPU has them.
+struct Block {
+    inputs: Vec<Placed>
+    output: Vec<Placed>
+    widen: Vec<Placed>
+    narrow: Vec<Placed>
+    norms: Vec<puli.vulkan.Slice>
+}
+
+/// Records the rest of a layer after its attention, and the norm weighted by `next` that follows it.
+priv fn Gpu.record_block(g: Gpu, p: puli.vulkan.Program, c: puli.model.Config, b: Block, next: puli.vulkan.Slice)
+    needs { puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error }
+{
+    let push: [u32; 4] = [c.dim.to_u32(), c.norm_eps.to_bits(), c.post_norm_eps.to_bits(), 0]
+    let (delta, hidden, normed) = (g.floats(DELTA, c.dim), g.floats(HIDDEN, c.dim), g.floats(NORMED, c.dim))
+    g.record(p, b.output, 1, Places { x: MIXED, rotated: TURNED, out: DELTA })?
+    g.context.barrier(p)
+    g.context.dispatch(p, g.kernels.add_norm, [delta, b.norms[1], hidden, b.norms[2], normed], push, 1)?
+    g.context.barrier(p)
+    g.record(p, b.widen, 1, Places { x: NORMED, rotated: TURNED, out: WIDE })?
+    g.context.barrier(p)
+    let wide = [g.floats(WIDE, c.hidden), g.floats(WIDE + c.hidden * 4, c.hidden), g.floats(GATED, c.hidden)]
+    g.context.dispatch(p, g.kernels.silu, wide, push, (c.hidden / 256).to_u32())?
+    g.context.barrier(p)
+    g.record(p, b.narrow, 1, Places { x: GATED, rotated: TURNED, out: DELTA })?
+    g.context.barrier(p)
+    g.context.dispatch(p, g.kernels.add_norm, [delta, b.norms[3], hidden, next, normed], push, 1)?
+}
+
+/// `n` floats at offset `at` of the buffer both processors share.
+priv fn Gpu.floats(g: Gpu, at: u64, n: u64) -> puli.vulkan.Slice { g.io.slice(at, n * 4) }
+
+/// Copies `ws`, which share a column count, and records their product for [[Gpu.mul]]. Row counts must
+/// suit the GPU's buffer alignment: on Adreno, multiples of 16.
+priv fn Gpu.plan(mut g: Gpu, ws: [puli.ternary.Weight]) -> Vec<Placed>
+    needs { puli.vulkan.Win32, puli.vulkan.Vk, std.Unsafe, puli.memory.Win32 } fails { puli.vulkan.Error }
+    requires ws.len() > 0 && ws.len() <= GROUP
+{
+    let placed: Vec<Placed> = []
+    let rows: Vec<u64> = []
+    let total: u64 = 0
+    for w in ws {
+        assert w.is_sound() && w.cols() == ws[0].cols()
+        placed.push(g.place(w)?)
+        rows.push(w.rows())
+        total += w.rows()
+    }
+    if total > OUTPUT_ROWS { fail puli.vulkan.Error { op: "fit $total outputs", code: -1 } }
+    let one = g.record_alone(placed, 1)?
+    let many: Option<puli.vulkan.Program> = if total * BATCH <= OUTPUT_ROWS { .Some(g.record_alone(placed, BATCH)?) } else { .None }
+    g.index.insert(name_of(ws[0]), g.groups.len())
+    g.groups.push(Group { rows: move rows, cols: ws[0].cols(), one, many })
+    placed
+}
+
+/// What tells matrices apart: where the diagonal lies, which stays put even when the codes are freed.
+priv fn name_of(w: puli.ternary.Weight) -> u64 needs { puli.memory.Win32 } {
+    puli.memory.address(match w {
+        .Tern(t) => t.diag
+        .Quant(q) => q.diag
+    })
+}
+
+/// Copies matrix `w` into shared memory.
+priv fn Gpu.place(mut g: Gpu, w: puli.ternary.Weight) -> Placed needs { puli.vulkan.Win32, puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error } {
+    let (codes, gain, scale, row, diag) = match w {
+        .Tern(t) => (t.bits, t.gain, t.scale, t.row, t.diag)
+        .Quant(q) => (q.codes, q.codes[0..0], q.scale, q.diag[0..0], q.diag)
+    }
+    let gain_from = round_up(codes.len(), ALIGN)
+    let scale_from = round_up(gain_from + gain.len(), ALIGN)
+    let b = g.context.alloc(scale_from + scale.len())?
+    puli.vulkan.copy_bytes(b.addr(), codes)
+    puli.vulkan.copy_bytes(b.addr() + gain_from, gain)
+    puli.vulkan.copy_bytes(b.addr() + scale_from, scale)
+    let codes_part = b.slice(0, codes.len())
+    let gain_part = if gain.is_empty() { codes_part } else { b.slice(gain_from, gain.len()) }
+    let scale_part = b.slice(scale_from, scale.len())
+    g.held += b.bytes()
+    g.buffers.push_linear(move b)
+    let row_part = if row.is_empty() { codes_part } else { g.put_small(row)? }
+    Placed { ternary: !row.is_empty(), rows: w.rows(), cols: w.cols(), codes: codes_part, gain: gain_part, scale: scale_part, row: row_part, diag: g.put_small(diag)? }
+}
+
+priv fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+/// Copies `xs` into the current small buffer, or into a new one when that is full.
+priv fn Gpu.put_small(mut g: Gpu, xs: [f32]) -> puli.vulkan.Slice needs { puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error }
+    requires xs.len() > 0 && xs.len() * 4 <= SMALL
+{
+    let bytes = xs.len() * 4
+    if g.small_used + bytes > SMALL {
+        let next = g.context.alloc(SMALL)?
+        g.buffers.push_linear(std.mem.replace(mut g.small, move next))
+        g.small_used = 0
+    }
+    let at = g.small_used
+    put_floats(g.small.addr() + at, xs)
+    g.small_used = round_up(at + bytes, ALIGN)
+    g.held += bytes
+    g.small.slice(at, bytes)
+}
+
+@overflow(wrap)
+priv fn put_floats(addr: u64, xs: [f32]) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(addr)
+    for i in 0..xs.len() { p.write_at(i, xs[i]) }
+}
+
+@overflow(wrap)
+priv fn get_floats(mut out: [f32], addr: u64) needs { std.Unsafe } {
+    let p: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(addr)
+    for i in 0..out.len() { out[i] = p.read_at(i) }
+}
+
+// --- Recording ---------------------------------------------------------------------------------
+
+/// The product of `ws` with `n` vectors as a program of its own, for [[Gpu.mul]].
+priv fn Gpu.record_alone(g: Gpu, ws: [Placed], n: u64) -> puli.vulkan.Program needs { puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error } {
+    let p = g.context.program()?
+    g.record(p, ws, n, PRODUCT)?
+    g.context.finish(p)?
+    p
+}
+
+/// Records the product of `ws` with `n` vectors, either 1 or [[BATCH]].
+priv fn Gpu.record(g: Gpu, p: puli.vulkan.Program, ws: [Placed], n: u64, at: Places) needs { puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error } {
+    let none: [u32; 4] = [0; 4]
+    for i in 0..ws.len() {
+        let w = ws[i]
+        for t in 0..n {
+            let x = g.floats(at.x + t * w.cols * 4, w.cols)
+            let groups = (w.cols / puli.ternary.POINTS).to_u32()
+            let to = g.rotated(at, n, i, w, t, 1)
+            // Two calls, because a pipeline is linear and can't be picked into a local.
+            if w.ternary { g.context.dispatch(p, g.kernels.rotate_ternary, [x, w.diag, to], none, groups)? } else { g.context.dispatch(p, g.kernels.rotate, [x, w.diag, to], none, groups)? }
+        }
+    }
+    g.context.barrier(p)
+    let from: u64 = 0
+    for i in 0..ws.len() {
+        let w = ws[i]
+        let push: [u32; 4] = [w.rows.to_u32(), w.cols.to_u32(), 0, 0]
+        if w.ternary {
+            let y = g.floats(at.out + from * 4, n * w.rows)
+            let bindings: [puli.vulkan.Slice; 6] = [w.codes, g.rotated(at, n, i, w, 0, n), w.gain, w.scale, w.row, y]
+            let groups = groups_for(w.rows, ternary_rows(g.half, n > 1))
+            if n > 1 { g.context.dispatch(p, g.kernels.ternary_many, bindings, push, groups)? } else { g.context.dispatch(p, g.kernels.ternary, bindings, push, groups)? }
+        } else {
+            for t in 0..n { g.record_quant(p, w, g.rotated(at, n, i, w, t, 1), at.out + (from + t * w.rows) * 4)? }
+        }
+        from += n * w.rows
+    }
+}
+
+priv fn groups_for(rows: u64, each: u32) -> u32 { ((rows + each.to_u64() - 1) / each.to_u64()).to_u32() }
+
+/// Vectors `t..t + count`, of `n`, as matrix `i` of a group reads them.
+priv fn Gpu.rotated(g: Gpu, at: Places, n: u64, i: u64, w: Placed, t: u64, count: u64) -> puli.vulkan.Slice {
+    let size = w.cols * if g.half && w.ternary { 2 } else { 4 }
+    g.io.slice(at.rotated + i * n * WIDEST + t * size, count * size)
+}
+
+/// Records a 4-bit product in chunks small enough to bind.
+priv fn Gpu.record_quant(g: Gpu, p: puli.vulkan.Program, w: Placed, x: puli.vulkan.Slice, y: u64) needs { puli.vulkan.Vk, std.Unsafe } fails { puli.vulkan.Error } {
+    let done: u64 = 0
+    while done < w.rows {
+        let rows = std.num.min(CHUNK_ROWS, w.rows - done)
+        let codes = w.codes.part(done * w.cols / 2, rows * w.cols / 2)
+        let scale = w.scale.part(done * w.cols / 32, rows * w.cols / 32)
+        let push: [u32; 4] = [rows.to_u32(), w.cols.to_u32(), 0, 0]
+        g.context.dispatch(p, g.kernels.quant, [codes, x, scale, g.io.slice(y + done * 4, rows * 4)], push, groups_for(rows, puli.puli_spirv.QUANT4_ROWS))?
+        done += rows
+    }
+}
+
+// --- Multiplying -------------------------------------------------------------------------------
+
+/// What [[puli.model.LinearBackend.mul]] asks for, for a group that was planned.
+pub fn Gpu.mul(g: Gpu, mut out: [f32], ws: [puli.ternary.Weight], x: [f32], n: u64)
+    needs { puli.vulkan.Queue, std.Unsafe, puli.memory.Win32 } fails { puli.vulkan.Error }
+    requires n > 0 && ws.len() > 0
+{
+    let .Some(at) = g.index.lookup(name_of(ws[0])) else { fail puli.vulkan.Error { op: "find a planned product", code: -1 } }
+    let group = g.groups[at]
+    assert group.rows.len() == ws.len() && x.len() == n * group.cols
+    let done: u64 = 0
+    while done < n {
+        let slots: u64 = 1
+        let program = group.one
+        if group.many is .Some(many) && n - done >= FEW {
+            slots = BATCH
+            program = many
+        }
+        let take = std.num.min(slots, n - done)
+        put_floats(g.io.addr(), x[done * group.cols..(done + take) * group.cols])
+        g.submit(program)?
+        let from: u64 = 0
+        for rows in group.rows {
+            let to = from * n + done * rows
+            get_floats(mut out[to..to + take * rows], g.io.addr() + PRODUCT.out + from * slots * 4)
+            from += rows
+        }
+        done += take
+    }
+}
+
+priv fn Gpu.submit(g: Gpu, p: puli.vulkan.Program) needs { puli.vulkan.Queue } fails { puli.vulkan.Error } {
+    let spent = puli.vulkan.Queue.submit(g.context, p, true)?
+    let _ = g.submissions.fetch_add(1, .Relaxed)
+    let _ = g.gpu_ns.fetch_add(spent.gpu_ns, .Relaxed)
+    let _ = g.wait_ns.fetch_add(spent.host_ns, .Relaxed)
+}
+
+/// What [[puli.model.LinearBackend.between]] asks for, for the model that was planned.
+pub fn Gpu.between(g: Gpu, mut out: [f32], l: u64, x: [f32]) -> bool needs { puli.vulkan.Queue, std.Unsafe } fails { puli.vulkan.Error } {
+    if g.steps.is_empty() { return false }
+    put_floats(g.io.addr() + if l == 0 { HIDDEN } else { MIXED }, x)
+    g.submit(g.steps[l])?
+    get_floats(mut out, g.io.addr() + RESULT)
+    true
+}
+
+/// Every product on the GPU. A hybrid is no layer of its own: provide this one for some of the calls to
+/// [[puli.model.forward]] and the CPU's for the others.
+pub layer LinearBackend.Gpu(g: view Gpu): puli.model.LinearBackend needs { puli.vulkan.Queue, std.Unsafe, puli.memory.Win32 } {
+    fn mul(mut out: [f32], ws: [puli.ternary.Weight], x: [f32], n: u64, mut s: puli.ternary.Scratch) fails { puli.model.BackendError } {
+        g.mul(mut out, ws, x, n) catch { puli.vulkan.Error { code, .. } => fail puli.model.BackendError { code } }
+    }
+
+    fn between(mut out: [f32], m: puli.model.Model, l: u64, x: [f32]) -> bool fails { puli.model.BackendError } {
+        g.between(mut out, l, x) catch { puli.vulkan.Error { code, .. } => fail puli.model.BackendError { code } }
+    }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// The root-mean-square error of [[Gpu.mul]] against the `f64` reference, relative to the output:
+/// the worst over batches of each size in `sizes`, times a ternary and a 4-bit matrix in one call.
+pub fn reference_error(half: bool, rows: u64, cols: u64, sizes: [u64]) -> f64
+    needs { puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.memory.Win32 } fails { puli.vulkan.Error }
+{
+    let a = puli.model.Matrix.sample(true, rows, cols, 6)
+    let b = puli.model.Matrix.sample(false, rows, cols, 7)
+    let ws = [a.view_of(), b.view_of()]
+    let g = Gpu.open(half)?
+    defer Gpu.close(move g)
+    let _ = g.plan(ws)?
+    let worst: f64 = 0.0
+    let seed: u64 = 8
+    for n in sizes {
+        let x = puli.ternary.random_floats(mut seed, n * cols)
+        let out: Vec<f32> = Vec.filled(2 * n * rows, 0.0)
+        g.mul(mut out, ws, x, n)?
+        worst = std.num.max(worst, puli.ternary.rms_error(out, ws, x, n))
+    }
+    worst
+}
+
+/// How far a tiny model's logits on the GPU are from those of the `f64` backend, one token at a time
+/// and in batches.
+pub fn model_error(half: bool) -> f64
+    needs { puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.memory.Win32, std.tasks.Tasks, puli.model.LinearBackend }
+    fails { puli.vulkan.Error, puli.model.Error, puli.model.BackendError }
+{
+    let source = puli.model.Tiny.new()
+    let m = source.model()
+    let g = Gpu.open(half)?
+    defer Gpu.close(move g)
+    let tokens = puli.model.TOKENS[0..9]
+    let want = provide { puli.model.LinearBackend.Reference } { m.run(tokens, 9, 9)? }
+    g.plan_model(mut m)?
+    provide { LinearBackend.Gpu(g) } {
+        std.num.max(puli.model.spread(want, m.run(tokens, 9, 9)?), puli.model.spread(want, m.run(tokens, 9, 1)?))
+    }
+}
+
+/// Nanoseconds of the fastest and the median of `runs` products of `count` ternary matrices with `n`
+/// vectors, and the GPU's own share of the median.
+@derive(Copy)
+pub struct Timing { pub best: u64, pub median: u64, pub gpu: u64 }
+
+pub fn time(half: bool, rows: u64, cols: u64, count: u64, n: u64, runs: u64) -> Timing
+    needs { puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.memory.Win32 } fails { puli.vulkan.Error }
+    requires count > 0 && count <= 2 && runs > 0
+{
+    let a = puli.model.Matrix.sample(true, rows, cols, 1)
+    let b = puli.model.Matrix.sample(true, rows, cols, 2)
+    let both = [a.view_of(), b.view_of()]
+    let ws = both[0..count]
+    let g = Gpu.open(half)?
+    defer Gpu.close(move g)
+    let _ = g.plan(ws)?
+    let seed: u64 = 3
+    let x = puli.ternary.random_floats(mut seed, n * cols)
+    let out: Vec<f32> = Vec.filled(count * n * rows, 0.0)
+    let times: Vec<u64> = []
+    for _ in 0..runs {
+        let start = std.perf.now_ns()
+        g.mul(mut out, ws, x, n)?
+        times.push(std.perf.now_ns() - start)
+    }
+    times.sort()
+    Timing { best: times[0], median: times[runs / 2], gpu: g.usage().gpu_ns / runs }
+}

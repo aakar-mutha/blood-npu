@@ -1,0 +1,74 @@
+/// How much memory the machine has free and how much this process uses, straight from Win32.
+namespace puli.memory
+
+/// `MEMORYSTATUSEX`, 64 bytes. `length` must hold that size before the call.
+@repr(C) @derive(Copy)
+pub struct Status {
+    pub length: u32 = 64
+    pub load: u32 = 0
+    pub total_phys: u64 = 0
+    pub avail_phys: u64 = 0
+    pub total_page_file: u64 = 0
+    pub avail_page_file: u64 = 0
+    pub total_virtual: u64 = 0
+    pub avail_virtual: u64 = 0
+    pub avail_extended_virtual: u64 = 0
+}
+
+/// `PROCESS_MEMORY_COUNTERS`, 72 bytes. The working set counts touched pages of mapped files too.
+@repr(C) @derive(Copy)
+pub struct Counters {
+    pub length: u32 = 72
+    pub page_faults: u32 = 0
+    pub peak_working_set: u64 = 0
+    pub working_set: u64 = 0
+    pub quota_peak_paged: u64 = 0
+    pub quota_paged: u64 = 0
+    pub quota_peak_nonpaged: u64 = 0
+    pub quota_nonpaged: u64 = 0
+    pub commit: u64 = 0
+    pub peak_commit: u64 = 0
+}
+
+/// Each of these may be called from any thread.
+pub shareable extern service Win32 {
+    fn global_memory_status_ex(mut status: Status) -> i32 = "GlobalMemoryStatusEx";
+    fn get_process_memory_info(process: u64, mut counters: Counters, size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    fn get_current_process() -> u64 = "GetCurrentProcess";
+    /// The two are inverses. Together they tell a slice's address, which Blood itself won't.
+    fn encode_pointer(@ptr xs: [f32]) -> u64 = "EncodePointer";
+    fn decode_pointer(code: u64) -> u64 = "DecodePointer";
+}
+
+/// Physical memory free now, in bytes, or 0 if Windows won't say.
+pub fn available() -> u64 needs { Win32 } {
+    let s = Status {}
+    if Win32.global_memory_status_ex(mut s) == 0 { 0 } else { s.avail_phys }
+}
+
+/// This process's counters, all 0 if Windows won't say.
+pub fn usage() -> Counters needs { Win32 } {
+    let c = Counters {}
+    let _ = Win32.get_process_memory_info(Win32.get_current_process(), mut c, 72)
+    c
+}
+
+/// Whether both calls work and their structures line up.
+pub fn self_check() -> bool needs { Win32 } {
+    let s = Status {}
+    if Win32.global_memory_status_ex(mut s) == 0 { return false }
+    let c = usage()
+    s.avail_phys > 0 && s.avail_phys <= s.total_phys && c.working_set > 0 && c.peak_working_set >= c.working_set && c.peak_working_set < s.total_phys
+}
+
+/// Where `xs` lies. It stays there for as long as its owner lives and isn't resized.
+pub fn address(xs: [f32]) -> u64 needs { Win32 } { Win32.decode_pointer(Win32.encode_pointer(xs)) }
+
+test "a vector keeps its address when it moves" {
+    provide { Win32 } {
+        let v: Vec<f32> = [1.0, 2.0]
+        let at = address(v)
+        let moved = move v
+        assert at != 0 && address(moved) == at && address(moved[1..2]) == at + 4
+    }
+}

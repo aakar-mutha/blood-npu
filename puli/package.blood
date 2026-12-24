@@ -1,0 +1,25 @@
+Package {
+    name: "puli"
+    version: "0.1.0"
+    entry: "puli.main"
+    ffi: Ffi {
+        symbols: [
+            "GlobalMemoryStatusEx"
+            "K32GetProcessMemoryInfo"
+            "GetCurrentProcess"
+            "EncodePointer"
+            "DecodePointer"
+            "LoadLibraryA"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "RtlMoveMemory"
+            "VirtualAlloc"
+            "VirtualFree"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk).
+            "@indirect"
+        ]
+    }
+}

@@ -1,0 +1,940 @@
+/// The `glimmer-ternary-v1` weight codec and its matrix kernels.
+///
+/// Every matrix was rotated before it was quantized: `W = rot(Q) * diag(d)`, where `rot` applies a
+/// normalized 512-point Hadamard transform to each run of 512 columns. The transform is its own
+/// transpose, so `W x = Q rot(d * x)`: the kernels rotate the activation and never rebuild `W`.
+///
+/// Rotated activations are quantized to 8 bits, one scale per 128. The ternary gains are exact
+/// multiples of 1/50 and the 4-bit codes exact multiples of 1/2, so within a block all arithmetic
+/// is exact in `i32`, and the 8-bit activation is the only approximation.
+namespace puli.ternary
+
+/// Ternary weights per scale byte, and activations per activation scale.
+pub const BLOCK: u64 = 128
+/// Points of the Hadamard transform.
+pub const POINTS: u64 = 512
+/// 4-bit weights per scale.
+pub const GROUP: u64 = 64
+/// The most columns any matrix may have. Sizes the stack buffers.
+pub const MAX_COLS: u64 = 19968
+
+/// The gains `[0.62, 0.86, 1.12, 1.48]` times 50.
+const GAINS: [i32; 4] = [31, 43, 56, 74]
+/// Undoes the 50 in [[GAINS]] and the 64 of a weight held in a byte's top two bits.
+const TERN_UNIT: f32 = 0.0003125
+
+// --- Matrices ----------------------------------------------------------------------------------
+
+/// A ternary matrix whose digits have been repacked by [[repack_row]].
+///
+/// Weights lie in order, four to a byte, the first in the lowest two bits; `01` is +1, `11` is -1
+/// and `00` is 0. A little-endian `u32` is then 16 weights under one gain, which is how the GPU's
+/// kernels read the same memory.
+@derive(Copy)
+pub struct Tern {
+    pub rows: u64
+    pub cols: u64
+    pub bits: [u8]
+    /// Four 2-bit gain indices a byte, each for 16 weights.
+    pub gain: [u8]
+    /// One log-scale byte per 128 weights; see [[exp2_table]].
+    pub scale: [u8]
+    /// One factor per row.
+    pub row: [f32]
+    pub diag: [f32]
+}
+
+/// A 4-bit matrix: weight `(code - 7.5) * scale`, the even column of a pair in the low nibble.
+@derive(Copy)
+pub struct Quant {
+    pub rows: u64
+    pub cols: u64
+    pub codes: [u8]
+    /// One little-endian `f16` per 64 weights.
+    pub scale: [u8]
+    pub diag: [f32]
+}
+
+@derive(Copy)
+pub enum Weight {
+    Tern(Tern)
+    Quant(Quant)
+}
+
+pub fn Weight.rows(w: Weight) -> u64 {
+    match w {
+        .Tern(t) => t.rows
+        .Quant(q) => q.rows
+    }
+}
+
+pub fn Weight.cols(w: Weight) -> u64 {
+    match w {
+        .Tern(t) => t.cols
+        .Quant(q) => q.cols
+    }
+}
+
+/// Whether every slice has the length its shape implies. The kernels rely on this.
+pub fn Weight.is_sound(w: Weight) -> bool {
+    match w {
+        .Tern(t) => t.cols % POINTS == 0 && t.cols > 0 && t.cols <= MAX_COLS && t.bits.len() == t.rows * t.cols / 4
+            && t.gain.len() == t.rows * t.cols / 64 && t.scale.len() == t.rows * t.cols / BLOCK
+            && t.row.len() == t.rows && t.diag.len() == t.cols
+        .Quant(q) => q.cols % POINTS == 0 && q.cols > 0 && q.cols <= MAX_COLS && q.codes.len() == q.rows * q.cols / 2
+            && q.scale.len() == q.rows * q.cols / GROUP * 2 && q.diag.len() == q.cols
+    }
+}
+
+// --- Lookup tables -----------------------------------------------------------------------------
+
+/// `2^((code - 128) / 24)` for each scale byte.
+pub fn exp2_table() -> [f32; 256] {
+    let t: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 { t[i] = std.f64.pow(2.0, (i.to_f64() - 128.0) / 24.0).to_f32() }
+    t
+}
+
+/// The four [[GAINS]] named by each gain byte.
+priv fn gain_table() -> [i32; 1024] {
+    let t: [i32; 1024] = [0; 1024]
+    for i in 0..256u64 {
+        for k in 0..4u64 { t[i * 4 + k] = GAINS[(i >> (2 * k)) & 3] }
+    }
+    t
+}
+
+/// The four [[GAINS]] named by each gain byte as `i8`, four copies of each.
+priv fn wide_gain_table() -> [u8; 4096] {
+    let t: [u8; 4096] = [0; 4096]
+    for i in 0..256u64 {
+        for k in 0..16u64 { t[i * 16 + k] = GAINS[(i >> (2 * (k / 4))) & 3].to_u8() }
+    }
+    t
+}
+
+/// The five digits of each base-3 byte as 2-bit weights, the first in the lowest bits.
+priv fn trit_table() -> [u16; 256] {
+    // Digit 0 is -1, digit 1 is 0 and digit 2 is +1.
+    let code: [u16; 3] = [3, 0, 1]
+    let t: [u16; 256] = [0; 256]
+    for i in 0..256u64 {
+        let rest = i
+        for p in 0..5u16 {
+            t[i] |= code[rest % 3] << (2 * p)
+            rest /= 3
+        }
+    }
+    t
+}
+
+pub const EXP2: [f32; 256] = exp2_table()
+const GAIN_LUT: [i32; 1024] = gain_table()
+const WIDE_GAIN_LUT: [u8; 4096] = wide_gain_table()
+const TRIT_LUT: [u16; 256] = trit_table()
+
+// --- Repacking ---------------------------------------------------------------------------------
+
+/// Repacks row `row` of a base-3 matrix of `cols` columns into the layout [[Tern]] describes. The
+/// digits run on from row to row, so a row can start in the middle of a byte.
+@overflow(wrap)
+pub fn repack_row(mut out: [u8], q: [u8], row: u64, cols: u64)
+    requires cols % 64 == 0 && cols <= MAX_COLS && out.len() == cols / 4
+{
+    let start = row * cols
+    let src = q[start / 5..(start + cols + 4) / 5]
+    // The first byte's leading digits belong to the row before.
+    let skip = 2 * (start % 5)
+    let held = TRIT_LUT[src[0].to_u64()].to_u64() >> skip
+    let bits = 10 - skip
+    let at: u64 = 0
+    for i in 1..src.len() {
+        held |= TRIT_LUT[src[i].to_u64()].to_u64() << bits
+        bits += 10
+        if bits >= 32 {
+            std.bytes.store_u32_le_slice(mut out, at, held.to_u32())
+            held >>= 32
+            bits -= 32
+            at += 4
+            if at == out.len() { return }
+        }
+    }
+}
+
+/// Weight `col` of a repacked row, as -1, 0 or 1.
+pub fn trit_at(bits: [u8], col: u64) -> i32 {
+    let field = bits[col / 4] << (6 - 2 * (col % 4)).to_u8()
+    (field & 0xc0).to_i8().to_i32() / 64
+}
+
+// --- Rotation ----------------------------------------------------------------------------------
+
+/// The normalized 512-point Hadamard transform of every run of 512 values, in natural order.
+pub fn rot(mut x: [f32]) requires x.len() % POINTS == 0 {
+    for b in 0..x.len() / POINTS { rot512(mut x[b * POINTS..(b + 1) * POINTS]) }
+}
+
+@overflow(wrap)
+priv fn rot512(mut x: [f32]) requires x.len() == 512 {
+    // 1 / sqrt(512), applied in the first pass.
+    let unit: f32 = 0.044_194_174
+    for i in 0..128u64 {
+        let a = x[4 * i] * unit
+        let b = x[4 * i + 1] * unit
+        let c = x[4 * i + 2] * unit
+        let d = x[4 * i + 3] * unit
+        let p = a + b
+        let q = a - b
+        let r = c + d
+        let s = c - d
+        x[4 * i] = p + r
+        x[4 * i + 1] = q + s
+        x[4 * i + 2] = p - r
+        x[4 * i + 3] = q - s
+    }
+    radix4(mut x, 4)
+    radix4(mut x, 16)
+    radix4(mut x, 64)
+    let j: u64 = 0
+    while j < 256 {
+        let a = std.simd.f32x4.load_slice(x, j)
+        let b = std.simd.f32x4.load_slice(x, j + 256)
+        std.simd.f32x4.store_slice(a + b, mut x, j)
+        std.simd.f32x4.store_slice(a - b, mut x, j + 256)
+        j += 4
+    }
+}
+
+/// The butterflies of strides `h` and `2h` together. `h` is a multiple of 4.
+@inline(always) @overflow(wrap)
+priv fn radix4(mut x: [f32], h: u64) requires x.len() == 512 {
+    let base: u64 = 0
+    while base < 512 {
+        let j = base
+        while j < base + h {
+            let a = std.simd.f32x4.load_slice(x, j)
+            let b = std.simd.f32x4.load_slice(x, j + h)
+            let c = std.simd.f32x4.load_slice(x, j + 2 * h)
+            let d = std.simd.f32x4.load_slice(x, j + 3 * h)
+            let p = a + b
+            let q = a - b
+            let r = c + d
+            let s = c - d
+            std.simd.f32x4.store_slice(p + r, mut x, j)
+            std.simd.f32x4.store_slice(q + s, mut x, j + h)
+            std.simd.f32x4.store_slice(p - r, mut x, j + 2 * h)
+            std.simd.f32x4.store_slice(q - s, mut x, j + 3 * h)
+            j += 4
+        }
+        base += 4 * h
+    }
+}
+
+// --- Activations -------------------------------------------------------------------------------
+
+/// One rotated activation in 8 bits: `z[i] = q[i] * scale[i / 128]`.
+@derive(Copy)
+pub struct Act {
+    /// `i8` values, reordered to meet the weights as the kernels unpack them. For a [[Quant]] each
+    /// run of 32 holds its even elements, then its odd ones. For a [[Tern]] each run of 64 holds
+    /// elements 0, 4, 8 and so on, then 1, 5, 9, and likewise from 2 and from 3.
+    pub q: [u8]
+    pub scale: [f32]
+    /// The sum of `q` over each run of 64. Only filled in for a [[Quant]].
+    pub sum: [i32]
+}
+
+/// Rotates and quantizes `x` for `w`. `z` is scratch of the same length.
+@overflow(wrap)
+pub fn prepare(mut q: [u8], mut scale: [f32], mut sum: [i32], mut z: [f32], x: [f32], w: Weight)
+    requires x.len() == z.len() && q.len() == x.len() && x.len() % POINTS == 0 && scale.len() == x.len() / BLOCK && sum.len() == x.len() / GROUP
+{
+    let n = x.len()
+    let d = match w {
+        .Tern(t) => t.diag[0..n]
+        .Quant(k) => k.diag[0..n]
+    }
+    for i in 0..n { z[i] = x[i] * d[i] }
+    rot(mut z)
+    let paired = w is .Quant(_)
+    for b in 0..n / BLOCK {
+        let src = z[b * BLOCK..(b + 1) * BLOCK]
+        let peak = peak_abs(src)
+        // A block of zeros, or one too small to divide by, quantizes to zero.
+        let inv: f32 = if peak > 1.0e-30 { 127.0 / peak } else { 0.0 }
+        scale[b] = if peak > 1.0e-30 { peak / 127.0 } else { 0.0 }
+        if paired {
+            quantize_paired(mut q[b * BLOCK..(b + 1) * BLOCK], mut sum[b * 2..b * 2 + 2], src, inv)
+        } else {
+            quantize_quartets(mut q[b * BLOCK..(b + 1) * BLOCK], src, inv)
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn quantize_quartets(mut q: [u8], x: [f32], inv: f32) requires q.len() == 128 && x.len() == 128 {
+    for r in 0..2u64 {
+        for k in 0..16u64 {
+            q[r * 64 + k] = nearest(x[r * 64 + 4 * k] * inv)
+            q[r * 64 + 16 + k] = nearest(x[r * 64 + 4 * k + 1] * inv)
+            q[r * 64 + 32 + k] = nearest(x[r * 64 + 4 * k + 2] * inv)
+            q[r * 64 + 48 + k] = nearest(x[r * 64 + 4 * k + 3] * inv)
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn quantize_paired(mut q: [u8], mut sum: [i32], x: [f32], inv: f32) requires q.len() == 128 && x.len() == 128 && sum.len() == 2 {
+    for r in 0..4u64 {
+        for j in 0..16u64 {
+            q[r * 32 + j] = nearest(x[r * 32 + 2 * j] * inv)
+            q[r * 32 + 16 + j] = nearest(x[r * 32 + 2 * j + 1] * inv)
+        }
+    }
+    for h in 0..2u64 {
+        let s: i32 = 0
+        for j in 0..64u64 { s += q[h * 64 + j].to_i8().to_i32() }
+        sum[h] = s
+    }
+}
+
+/// `x` rounded to the nearest integer, ties to even, as an `i8`'s bits. For `|x| <= 127`: adding
+/// 1.5 * 2^23 leaves the integer in the low mantissa bits.
+@inline(always)
+priv fn nearest(x: f32) -> u8 { (x + 12_582_912.0).to_bits().to_u8() }
+
+@inline @overflow(wrap)
+priv fn peak_abs(x: [f32]) -> f32 requires x.len() == 128 {
+    let m0 = std.simd.f32x4.splat(0.0)
+    let m1 = m0
+    let i: u64 = 0
+    while i < 128 {
+        m0 = std.simd.f32x4.max(m0, std.simd.f32x4.abs(std.simd.f32x4.load_slice(x, i)))
+        m1 = std.simd.f32x4.max(m1, std.simd.f32x4.abs(std.simd.f32x4.load_slice(x, i + 4)))
+        i += 8
+    }
+    std.simd.f32x4.reduce_max(std.simd.f32x4.max(m0, m1))
+}
+
+// --- Ternary kernels ---------------------------------------------------------------------------
+
+/// `out[i] = w[first + i] . a`, straight from the 2-bit weights.
+@overflow(wrap)
+pub fn tern_rows(mut out: [f32], w: Tern, first: u64, a: Act) {
+    let blocks = w.cols / BLOCK
+    for i in 0..out.len() {
+        let r = first + i
+        let bits = w.bits[r * blocks * 32..(r + 1) * blocks * 32]
+        let gain = w.gain[r * blocks * 2..(r + 1) * blocks * 2]
+        let scale = w.scale[r * blocks..(r + 1) * blocks]
+        let acc = std.simd.f32x4.splat(0.0)
+        for b in 0..blocks {
+            let v = bits[b * 32..b * 32 + 32]
+            let z = a.q[b * 128..b * 128 + 128]
+            let s = add_64(std.simd.i32x4.splat(0), v, 0, gain[b * 2], z, 0)
+            s = add_64(s, v, 16, gain[b * 2 + 1], z, 64)
+            acc = std.simd.f32x4.fma(s.to_f32(), std.simd.f32x4.splat(EXP2[scale[b].to_u64()] * a.scale[b]), acc)
+        }
+        out[i] = acc.reduce_add() * (w.row[r] * TERN_UNIT)
+    }
+}
+
+/// Adds 64 weights' products. A shift brings one weight of every byte to its top two bits, where the
+/// masked byte reads as -64, 0 or 64. Lane `i` of the products then covers bytes `4i..4i + 4`, whose
+/// 16 weights share gain `i`.
+@inline(always) @overflow(wrap)
+priv fn add_64(sum: simd<i32, 4>, bits: [u8], at: u64, gain: u8, z: [u8], zat: u64) -> simd<i32, 4> {
+    let v = std.simd.i8x16.load(bits, at)
+    let top = std.simd.i8x16.splat(-64)
+    let s = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), v << std.simd.i8x16.splat(6), std.simd.i8x16.load(z, zat))
+    s = std.simd.i8x16.sdot(s, (v << std.simd.i8x16.splat(4)) & top, std.simd.i8x16.load(z, zat + 16))
+    s = std.simd.i8x16.sdot(s, (v << std.simd.i8x16.splat(2)) & top, std.simd.i8x16.load(z, zat + 32))
+    s = std.simd.i8x16.sdot(s, v & top, std.simd.i8x16.load(z, zat + 48))
+    sum + s * std.simd.i32x4.load_slice(GAIN_LUT, gain.to_u64() * 4)
+}
+
+/// Rows expanded together by [[tern_rows_many]].
+const TILE_ROWS: u64 = 16
+/// Columns per pass of [[tern_rows_many]]: with 32 activations, a pass stays inside the L1 cache.
+const TILE_COLS: u64 = 1024
+
+/// Rows of `w` against `n` activations at once: `out[i * n + t] = w[first + i] . acts[t]`. Weights
+/// are expanded to 8 bits once and shared, which is what makes prefill cheaper than decoding.
+@overflow(wrap)
+pub fn tern_rows_many(mut out: [f32], w: Tern, first: u64, acts: [ActBuf], n: u64) requires n > 0 && acts.len() >= n {
+    let tile: [u8; 16384] = [0; 16384]
+    let k = w.cols
+    std.slice.fill(mut out, 0.0)
+    let i: u64 = 0
+    while i * n < out.len() {
+        let rows = std.num.min(TILE_ROWS, out.len() / n - i)
+        let c: u64 = 0
+        while c < k {
+            let cols = std.num.min(TILE_COLS, k - c)
+            for r in 0..rows {
+                let at = (first + i + r) * k + c
+                expand_row(mut tile[r * TILE_COLS..r * TILE_COLS + cols], w.bits[at / 4..(at + cols) / 4], w.gain[at / 64..(at + cols) / 64])
+            }
+            for r in 0..rows {
+                let at = (first + i + r) * k + c
+                let row = tile[r * TILE_COLS..r * TILE_COLS + cols]
+                let scale = w.scale[at / BLOCK..(at + cols) / BLOCK]
+                let to = (i + r) * n
+                let t: u64 = 0
+                while t + 4 <= n {
+                    dot_4(mut out[to + t..to + t + 4], row, scale, acts[t..t + 4], c)
+                    t += 4
+                }
+                while t < n {
+                    out[to + t] += dot_1(row, scale, acts[t].q[c..c + cols], acts[t].scale[c / BLOCK..(c + cols) / BLOCK])
+                    t += 1
+                }
+            }
+            c += cols
+        }
+        for r in 0..rows {
+            // The expanded weights carry the gains but not the 64 of the packed form.
+            let unit = w.row[first + i + r] * (TERN_UNIT * 64.0)
+            for t in 0..n { out[(i + r) * n + t] *= unit }
+        }
+        i += rows
+    }
+}
+
+/// A repacked row as `trit * GAINS[gain]`, which fits an `i8`, in the order [[Act]] describes.
+@overflow(wrap)
+priv fn expand_row(mut out: [u8], bits: [u8], gain: [u8]) requires bits.len() * 4 == out.len() && gain.len() * 64 == out.len() {
+    let six = std.simd.i8x16.splat(6)
+    for v in 0..gain.len() {
+        let b = std.simd.i8x16.load(bits, v * 16)
+        let g = std.simd.i8x16.load(WIDE_GAIN_LUT, gain[v].to_u64() * 16)
+        let dst = v * 64
+        std.simd.i8x16.store(((b << six) >> six) * g, mut out, dst)
+        std.simd.i8x16.store(((b << std.simd.i8x16.splat(4)) >> six) * g, mut out, dst + 16)
+        std.simd.i8x16.store(((b << std.simd.i8x16.splat(2)) >> six) * g, mut out, dst + 32)
+        std.simd.i8x16.store((b >> six) * g, mut out, dst + 48)
+    }
+}
+
+/// The exact dot product of 128 pairs of `i8`, spread over four lanes.
+@inline(always) @overflow(wrap)
+priv fn dot_128(w: [u8], z: [u8]) -> simd<i32, 4> {
+    let s = std.simd.i32x4.splat(0)
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 0), std.simd.i8x16.load(z, 0))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 16), std.simd.i8x16.load(z, 16))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 32), std.simd.i8x16.load(z, 32))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 48), std.simd.i8x16.load(z, 48))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 64), std.simd.i8x16.load(z, 64))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 80), std.simd.i8x16.load(z, 80))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 96), std.simd.i8x16.load(z, 96))
+    std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 112), std.simd.i8x16.load(z, 112))
+}
+
+@overflow(wrap)
+priv fn dot_1(row: [u8], scale: [u8], q: [u8], zs: [f32]) -> f32 {
+    let acc = std.simd.f32x4.splat(0.0)
+    for b in 0..scale.len() {
+        let s = dot_128(row[b * 128..b * 128 + 128], q[b * 128..b * 128 + 128])
+        acc = std.simd.f32x4.fma(s.to_f32(), std.simd.f32x4.splat(EXP2[scale[b].to_u64()] * zs[b]), acc)
+    }
+    acc.reduce_add()
+}
+
+/// Adds one row's products with four activations, whose columns start at `from`.
+@overflow(wrap)
+priv fn dot_4(mut out: [f32], row: [u8], scale: [u8], acts: [ActBuf], from: u64) requires out.len() == 4 && acts.len() == 4 {
+    let blocks = scale.len()
+    let q0 = acts[0].q[from..from + blocks * 128]
+    let q1 = acts[1].q[from..from + blocks * 128]
+    let q2 = acts[2].q[from..from + blocks * 128]
+    let q3 = acts[3].q[from..from + blocks * 128]
+    let s0 = acts[0].scale[from / BLOCK..from / BLOCK + blocks]
+    let s1 = acts[1].scale[from / BLOCK..from / BLOCK + blocks]
+    let s2 = acts[2].scale[from / BLOCK..from / BLOCK + blocks]
+    let s3 = acts[3].scale[from / BLOCK..from / BLOCK + blocks]
+    let a0 = std.simd.f32x4.splat(0.0)
+    let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    for b in 0..blocks {
+        let w = row[b * 128..b * 128 + 128]
+        let e = EXP2[scale[b].to_u64()]
+        a0 = std.simd.f32x4.fma(dot_128(w, q0[b * 128..b * 128 + 128]).to_f32(), std.simd.f32x4.splat(e * s0[b]), a0)
+        a1 = std.simd.f32x4.fma(dot_128(w, q1[b * 128..b * 128 + 128]).to_f32(), std.simd.f32x4.splat(e * s1[b]), a1)
+        a2 = std.simd.f32x4.fma(dot_128(w, q2[b * 128..b * 128 + 128]).to_f32(), std.simd.f32x4.splat(e * s2[b]), a2)
+        a3 = std.simd.f32x4.fma(dot_128(w, q3[b * 128..b * 128 + 128]).to_f32(), std.simd.f32x4.splat(e * s3[b]), a3)
+    }
+    out[0] += a0.reduce_add()
+    out[1] += a1.reduce_add()
+    out[2] += a2.reduce_add()
+    out[3] += a3.reduce_add()
+}
+
+// --- 4-bit kernel ------------------------------------------------------------------------------
+
+/// `w[r] . a` for a 4-bit matrix. The codes go in unsigned and the 7.5 comes off through the
+/// activation's sums: `2 * sum(code * q) - 15 * sum(q)` is twice the exact product.
+@overflow(wrap)
+pub fn quant_row(w: Quant, r: u64, a: Act) -> f32 {
+    let groups = w.cols / GROUP
+    let codes = w.codes[r * groups * 32..(r + 1) * groups * 32]
+    let scale = w.scale[r * groups * 2..(r + 1) * groups * 2]
+    let low = std.simd.i8x16.splat(15)
+    let zero = std.simd.i32x4.splat(0)
+    let acc: f32 = 0.0
+    for g in 0..groups {
+        let c = codes[g * 32..g * 32 + 32]
+        let z = a.q[g * 64..g * 64 + 64]
+        let s = std.simd.i8x16.sdot(zero, std.simd.i8x16.load(c, 0) & low, std.simd.i8x16.load(z, 0))
+        s = std.simd.i8x16.sdot(s, (std.simd.i8x16.load(c, 0) >> std.simd.i8x16.splat(4)) & low, std.simd.i8x16.load(z, 16))
+        s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(c, 16) & low, std.simd.i8x16.load(z, 32))
+        s = std.simd.i8x16.sdot(s, (std.simd.i8x16.load(c, 16) >> std.simd.i8x16.splat(4)) & low, std.simd.i8x16.load(z, 48))
+        let twice = 2 * s.reduce_add() - 15 * a.sum[g]
+        acc = std.f32.fma(twice.to_f32(), std.f16.from_bits(std.bytes.load_u16_le(scale, g * 2)).to_f32() * a.scale[g / 2], acc)
+    }
+    acc * 0.5
+}
+
+// --- Threaded products -------------------------------------------------------------------------
+
+/// Owned storage for one [[Act]].
+pub struct ActBuf {
+    q: Vec<u8>
+    scale: Vec<f32>
+    sum: Vec<i32>
+    z: Vec<f32>
+}
+
+priv fn ActBuf.new(cols: u64) -> ActBuf {
+    ActBuf {
+        q: Vec.zeroed_u8(cols)
+        scale: Vec.filled(cols / BLOCK, 0.0)
+        sum: Vec.filled(cols / GROUP, 0)
+        z: Vec.filled(cols, 0.0)
+    }
+}
+
+pub fn ActBuf.act(b: ActBuf) -> Act { Act { q: b.q.view_of(), scale: b.scale.view_of(), sum: b.sum.view_of() } }
+
+priv fn ActBuf.fill(mut b: ActBuf, x: [f32], w: Weight) {
+    let n = x.len()
+    prepare(mut b.q[0..n], mut b.scale[0..n / BLOCK], mut b.sum[0..n / GROUP], mut b.z[0..n], x, w)
+}
+
+/// Working memory for [[mul]], allocated once.
+pub struct Scratch {
+    acts: Vec<ActBuf>
+    rows: Vec<f32>
+}
+
+/// Room for `n` activations against up to `group` matrices of `cols` columns, `rows` rows in all.
+pub fn Scratch.new(n: u64, group: u64, cols: u64, rows: u64) -> Scratch {
+    Scratch {
+        acts: Vec.from_fn(n * group) { _ => ActBuf.new(cols) }
+        rows: if n > 1 { Vec.filled(n * rows, 0.0) } else { [] }
+    }
+}
+
+/// Chunks per worker. More than one lets fast threads take work from slow ones.
+const PAR_SPLIT: u64 = 4
+
+/// Multiplies each matrix of `ws` by the same `n` vectors in `x`, on the task pool. The matrices
+/// share a column count. Their outputs follow one another in `out`, each as `[n, rows]`.
+@overflow(wrap)
+pub fn mul(mut out: [f32], ws: [Weight], x: [f32], n: u64, mut s: Scratch) needs { std.tasks.Tasks }
+    requires n > 0 && ws.len() > 0 && s.acts.len() >= n * ws.len()
+{
+    let cols = x.len() / n
+    let total: u64 = 0
+    for w in ws { total += w.rows() }
+    let items = n * ws.len()
+    let threads = std.tasks.Tasks.width()
+    if n == 1 {
+        for i in 0..items { s.acts[i].fill(x, ws[i]) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut s.acts[0..items], 1) { i, mut a =>
+            let t = i % n
+            a[0].fill(x[t * cols..(t + 1) * cols], ws[i / n])
+        }
+    }
+    let acts = s.acts.view_of()
+    let chunk = std.num.max(total / (threads * PAR_SPLIT), 32)
+    if n == 1 {
+        std.tasks.par_for_chunks_mut(mut out[0..total], chunk) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, 1) }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut s.rows[0..total * n], chunk * n) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, n) }
+    // From one row per output to one row per token.
+    let from: u64 = 0
+    for w in ws {
+        let rows = w.rows()
+        let src = s.rows[from * n..(from + rows) * n]
+        std.tasks.par_for_chunks_mut(mut out[from * n..(from + rows) * n], rows) { t, mut part =>
+            for r in 0..part.len() { part[r] = src[r * n + t] }
+        }
+        from += rows
+    }
+}
+
+/// Rows `first..` of the matrices laid end to end, `n` values to a row.
+@overflow(wrap)
+priv fn fill_rows(mut out: [f32], ws: [Weight], first: u64, acts: [ActBuf], n: u64) {
+    let count = out.len() / n
+    let done: u64 = 0
+    let base: u64 = 0
+    for i in 0..ws.len() {
+        let rows = ws[i].rows()
+        if done < count && first + done < base + rows {
+            let from = first + done - base
+            let take = std.num.min(rows - from, count - done)
+            weight_rows(mut out[done * n..(done + take) * n], ws[i], from, acts[i * n..(i + 1) * n], n)
+            done += take
+        }
+        base += rows
+    }
+}
+
+priv fn weight_rows(mut out: [f32], w: Weight, first: u64, acts: [ActBuf], n: u64) {
+    match w {
+        .Tern(t) => {
+            if n == 1 { tern_rows(mut out, t, first, acts[0].act()) } else { tern_rows_many(mut out, t, first, acts, n) }
+        }
+        .Quant(q) => {
+            for i in 0..out.len() / n {
+                for t in 0..n { out[i * n + t] = quant_row(q, first + i, acts[t].act()) }
+            }
+        }
+    }
+}
+
+// --- 3-bit rows --------------------------------------------------------------------------------
+
+/// The embedding's codec: three little-endian bytes hold eight codes, the first in the lowest bits,
+/// and a weight is `(code - 3.5) * scale` with one `f16` scale per 64. Doesn't undo the rotation.
+@overflow(wrap)
+pub fn unpack_3bit(mut out: [f32], codes: [u8], scale: [u8])
+    requires out.len() % GROUP == 0 && codes.len() == out.len() * 3 / 8 && scale.len() == out.len() / GROUP * 2
+{
+    for g in 0..out.len() / GROUP {
+        let s = std.f16.from_bits(std.bytes.load_u16_le(scale, g * 2)).to_f32()
+        for e in 0..8u64 {
+            let at = (g * 8 + e) * 3
+            let y = codes[at].to_u32() | (codes[at + 1].to_u32() << 8) | (codes[at + 2].to_u32() << 16)
+            for i in 0..8u64 { out[g * 64 + e * 8 + i] = (((y >> (3 * i.to_u32())) & 7).to_f32() - 3.5) * s }
+        }
+    }
+}
+
+// --- Reference ---------------------------------------------------------------------------------
+
+/// Weight `(r, c)` before the rotation is undone, straight from the format's definition.
+pub fn weight_at(w: Weight, r: u64, c: u64) -> f64 {
+    match w {
+        .Tern(t) => {
+            let gains: [f64; 4] = [0.62, 0.86, 1.12, 1.48]
+            let at = r * t.cols + c
+            let gain = gains[(t.gain[at / 64].to_u64() >> (2 * (at / 16 % 4))) & 3]
+            let scale = std.f64.pow(2.0, (t.scale[at / BLOCK].to_f64() - 128.0) / 24.0) * t.row[r].to_f64()
+            trit_at(t.bits[r * t.cols / 4..(r + 1) * t.cols / 4], c).to_f64() * gain * scale
+        }
+        .Quant(q) => {
+            let at = r * q.cols + c
+            let code = (q.codes[at / 2] >> (4 * (at % 2)).to_u8()) & 15
+            (code.to_f64() - 7.5) * std.f16.from_bits(std.bytes.load_u16_le(q.scale, at / GROUP * 2)).to_f64()
+        }
+    }
+}
+
+/// `w[r] . x` in `f64`, rebuilding the row of `W` instead of rotating `x`.
+pub fn dot_reference(w: Weight, r: u64, x: [f32]) -> f64 {
+    let diag = match w {
+        .Tern(t) => t.diag
+        .Quant(q) => q.diag
+    }
+    let sum: f64 = 0.0
+    for b in 0..x.len() / POINTS {
+        let v: [f64; 512] = [0.0; 512]
+        for i in 0..POINTS { v[i] = weight_at(w, r, b * POINTS + i) }
+        let h: u64 = 1
+        while h < POINTS {
+            for i in 0..POINTS {
+                if i & h != 0 { continue }
+                let (p, q) = (v[i], v[i + h])
+                v[i] = p + q
+                v[i + h] = p - q
+            }
+            h *= 2
+        }
+        for i in 0..POINTS { sum += v[i] * diag[b * POINTS + i].to_f64() * x[b * POINTS + i].to_f64() }
+    }
+    sum / std.f64.sqrt(512.0)
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// Owned random matrix data in the checkpoint's own encoding, for tests and benchmarks.
+pub struct Sample {
+    rows: u64
+    cols: u64
+    /// Base-3 digits as the file stores them; empty for a 4-bit matrix.
+    pub digits: Vec<u8>
+    codes: Vec<u8>
+    gain: Vec<u8>
+    scale: Vec<u8>
+    row: Vec<f32>
+    diag: Vec<f32>
+}
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn random(mut s: u64) -> u64 {
+    s += 0x9e37_79b9_7f4a_7c15
+    let z = (s ^ (s >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+priv fn random_bytes(mut s: u64, n: u64, limit: u64) -> Vec<u8> { Vec.from_fn(n) { _ => (random(mut s) % limit).to_u8() } }
+
+/// Values between -1 and 1.
+pub fn random_floats(mut s: u64, n: u64) -> Vec<f32> { Vec.from_fn(n) { _ => (random(mut s) >> 40).to_f32() / 8388608.0 - 1.0 } }
+
+/// Between 0.75 and 1.25.
+priv fn factor(mut s: u64) -> f32 { 0.75 + (random(mut s) >> 40).to_f32() / 33554432.0 }
+
+/// Appends `x` as a little-endian `f16`.
+priv fn push_f16(mut b: Vec<u8>, x: f32) {
+    let h = x.to_f16().to_bits()
+    b.push((h & 255).to_u8())
+    b.push((h >> 8).to_u8())
+}
+
+/// A ternary matrix, or a 4-bit one, with factors about as large as the checkpoint's.
+pub fn Sample.new(ternary: bool, rows: u64, cols: u64, seed: u64) -> Sample {
+    let s = seed
+    if ternary {
+        // 243 is 3^5: every byte the packer can write.
+        let digits = random_bytes(mut s, (rows * cols + 4) / 5, 243)
+        let codes = Vec.zeroed_u8(rows * cols / 4)
+        for r in 0..rows { repack_row(mut codes[r * cols / 4..(r + 1) * cols / 4], digits, r, cols) }
+        let gain = random_bytes(mut s, rows * cols / 64, 256)
+        // The checkpoint's scale bytes spread by about 4 within a row. Wider ones would let a few
+        // blocks decide the whole product, and its rounding error.
+        let scale: Vec<u8> = Vec.from_fn(rows * cols / BLOCK) { _ => 128 + (random(mut s) % 16).to_u8() }
+        let row = Vec.from_fn(rows) { _ => factor(mut s) }
+        let diag = Vec.from_fn(cols) { _ => factor(mut s) }
+        return Sample { rows, cols, digits: move digits, codes: move codes, gain: move gain, scale: move scale, row: move row, diag: move diag }
+    }
+    let codes = random_bytes(mut s, rows * cols / 2, 256)
+    let scale = Vec.with_capacity_u8(rows * cols / GROUP * 2)
+    for _ in 0..rows * cols / GROUP { push_f16(mut scale, factor(mut s)) }
+    let diag = Vec.from_fn(cols) { _ => factor(mut s) }
+    Sample { rows, cols, digits: [], codes: move codes, gain: [], scale: move scale, row: [], diag: move diag }
+}
+
+pub fn Sample.weight(s: Sample) -> Weight {
+    let codes = s.codes.view_of()
+    let scale = s.scale.view_of()
+    let diag = s.diag.view_of()
+    if s.digits.is_empty() { return .Quant(Quant { rows: s.rows, cols: s.cols, codes, scale, diag }) }
+    .Tern(Tern { rows: s.rows, cols: s.cols, bits: codes, gain: s.gain.view_of(), scale, row: s.row.view_of(), diag })
+}
+
+/// Whether [[repack_row]] and [[trit_at]] give back every digit, by the format's own arithmetic. The
+/// width is no multiple of 5, so rows start at every phase of a byte.
+pub fn check_digits() -> bool {
+    let s = Sample.new(true, 11, 1536, 1)
+    let powers: [u64; 5] = [1, 3, 9, 27, 81]
+    for r in 0..s.rows {
+        for c in 0..s.cols {
+            let at = r * s.cols + c
+            let want = (s.digits[at / 5].to_u64() / powers[at % 5] % 3).to_i32() - 1
+            if trit_at(s.codes[r * s.cols / 4..(r + 1) * s.cols / 4], c) != want { return false }
+        }
+    }
+    true
+}
+
+/// Whether [[unpack_3bit]] equals the format's formula, bit for bit.
+pub fn check_embedding_codes() -> bool {
+    let s: u64 = 2
+    let codes = random_bytes(mut s, 1536 * 3 / 8, 256)
+    let scale: Vec<u8> = []
+    for f in random_floats(mut s, 24) { push_f16(mut scale, f) }
+    let out: Vec<f32> = Vec.filled(1536, 0.0)
+    unpack_3bit(mut out, codes, scale)
+    for i in 0..1536u64 {
+        // Read code `i` one bit at a time from the little-endian stream.
+        let code: u64 = 0
+        for b in 0..3u64 {
+            let bit = i * 3 + b
+            code |= ((codes[bit / 8].to_u64() >> (bit % 8)) & 1) << b
+        }
+        if out[i] != (code.to_f32() - 3.5) * std.f16.from_bits(std.bytes.load_u16_le(scale, i / 64 * 2)).to_f32() { return false }
+    }
+    true
+}
+
+/// Whether [[rot]] equals the definition: entry `(i, j)` is `(-1)^popcount(i & j) / sqrt(512)`.
+pub fn check_rotation() -> bool {
+    let s: u64 = 3
+    let x = random_floats(mut s, 1024)
+    let y = x.clone()
+    rot(mut y)
+    for b in 0..2u64 {
+        for i in 0..POINTS {
+            let want: f64 = 0.0
+            for j in 0..POINTS {
+                let v = x[b * POINTS + j].to_f64()
+                want += if (i & j).popcount() % 2 == 0 { v } else { -v }
+            }
+            if (y[b * POINTS + i].to_f64() - want / std.f64.sqrt(512.0)).abs() > 2.0e-6 { return false }
+        }
+    }
+    true
+}
+
+/// `w[r] . a` by the kernels' own rules, one weight at a time: exact integers within each block,
+/// then one `f32` step per block and lane. [[tern_rows]] must equal it bit for bit.
+@overflow(wrap)
+priv fn tern_row_scalar(w: Tern, r: u64, a: Act) -> f32 {
+    let bits = w.bits[r * w.cols / 4..(r + 1) * w.cols / 4]
+    let acc: [f32; 4] = [0.0; 4]
+    for b in 0..w.cols / BLOCK {
+        let sum: [i32; 4] = [0; 4]
+        for i in 0..BLOCK {
+            let c = b * BLOCK + i
+            let at = r * w.cols + c
+            let gain = GAINS[(w.gain[at / 64].to_u64() >> (2 * (at / 16 % 4))) & 3]
+            // Undoes the reordering of each run of 64.
+            let q = a.q[c / 64 * 64 + c % 4 * 16 + c % 64 / 4].to_i8().to_i32()
+            sum[i % 64 / 16] += 64 * trit_at(bits, c) * gain * q
+        }
+        let s = EXP2[w.scale[(r * w.cols) / BLOCK + b].to_u64()] * a.scale[b]
+        for l in 0..4u64 { acc[l] = std.f32.fma(sum[l].to_f32(), s, acc[l]) }
+    }
+    std.simd.f32x4.load_slice(acc, 0).reduce_add() * (w.row[r] * TERN_UNIT)
+}
+
+/// The same for [[quant_row]].
+@overflow(wrap)
+priv fn quant_row_scalar(w: Quant, r: u64, a: Act) -> f32 {
+    let acc: f32 = 0.0
+    for g in 0..w.cols / GROUP {
+        let twice: i32 = 0
+        for i in 0..GROUP {
+            let c = g * GROUP + i
+            let at = r * w.cols + c
+            let code = ((w.codes[at / 2].to_u64() >> (4 * (at % 2))) & 15).to_i64().to_i32()
+            // Undoes the de-interleaving of each run of 32.
+            let q = a.q[c / 32 * 32 + c % 2 * 16 + c % 32 / 2].to_i8().to_i32()
+            twice += (2 * code - 15) * q
+        }
+        let s = std.f16.from_bits(std.bytes.load_u16_le(w.scale, (r * w.cols / GROUP + g) * 2)).to_f32()
+        acc = std.f32.fma(twice.to_f32(), s * a.scale[g / 2], acc)
+    }
+    acc * 0.5
+}
+
+/// Whether the NEON rows equal the scalar ones exactly.
+pub fn check_kernels(ternary: bool, rows: u64, cols: u64) -> bool {
+    let m = Sample.new(ternary, rows, cols, 4)
+    let s: u64 = 5
+    let x = random_floats(mut s, cols)
+    let acts = [ActBuf.new(cols)]
+    acts[0].fill(x, m.weight())
+    let out: Vec<f32> = Vec.filled(rows, 0.0)
+    weight_rows(mut out, m.weight(), 0, acts, 1)
+    for r in 0..rows {
+        let want = match m.weight() {
+            .Tern(t) => tern_row_scalar(t, r, acts[0].act())
+            .Quant(q) => quant_row_scalar(q, r, acts[0].act())
+        }
+        if out[r].to_bits() != want.to_bits() { return false }
+    }
+    true
+}
+
+/// The root-mean-square error of [[mul]] against [[dot_reference]], relative to the output, for `n`
+/// vectors times a ternary and a 4-bit matrix in one call.
+pub fn reference_error(rows: u64, cols: u64, n: u64) -> f64 needs { std.tasks.Tasks } {
+    let a = Sample.new(true, rows, cols, 6)
+    let b = Sample.new(false, rows, cols, 7)
+    let seed: u64 = 8
+    let x = random_floats(mut seed, n * cols)
+    let ws = [a.weight(), b.weight()]
+    let out: Vec<f32> = Vec.filled(2 * n * rows, 0.0)
+    let s = Scratch.new(n, 2, cols, 2 * rows)
+    mul(mut out, ws, x, n, mut s)
+    rms_error(out, ws, x, n)
+}
+
+/// The root-mean-square error of `out`, a product of `ws` by the `n` vectors in `x`, against
+/// [[dot_reference]], relative to the output. The worst of the matrices, which share a shape.
+pub fn rms_error(out: [f32], ws: [Weight], x: [f32], n: u64) -> f64 {
+    let rows = ws[0].rows()
+    let cols = ws[0].cols()
+    let worst: f64 = 0.0
+    for i in 0..ws.len() {
+        let err: f64 = 0.0
+        let all: f64 = 0.0
+        for t in 0..n {
+            for r in 0..rows {
+                let want = dot_reference(ws[i], r, x[t * cols..(t + 1) * cols])
+                let d = out[(i * n + t) * rows + r].to_f64() - want
+                err += d * d
+                all += want * want
+            }
+        }
+        worst = std.num.max(worst, std.f64.sqrt(err / all))
+    }
+    worst
+}
+
+/// The largest relative difference between [[mul]] on `n` vectors at once and one at a time. Both
+/// use the same integers and differ only in the order of the `f32` sums.
+pub fn batch_error(rows: u64, cols: u64, n: u64) -> f64 needs { std.tasks.Tasks } {
+    let a = Sample.new(true, rows, cols, 9)
+    let b = Sample.new(false, rows, cols, 10)
+    let seed: u64 = 11
+    let x = random_floats(mut seed, n * cols)
+    let ws = [a.weight(), b.weight()]
+    let many: Vec<f32> = Vec.filled(2 * n * rows, 0.0)
+    let one: Vec<f32> = Vec.filled(2 * rows, 0.0)
+    let s = Scratch.new(n, 2, cols, 2 * rows)
+    mul(mut many, ws, x, n, mut s)
+    let peak: f64 = 0.0
+    let worst: f64 = 0.0
+    for t in 0..n {
+        mul(mut one, ws, x[t * cols..(t + 1) * cols], 1, mut s)
+        for i in 0..2u64 {
+            for r in 0..rows {
+                let want = one[i * rows + r].to_f64()
+                peak = std.num.max(peak, want.abs())
+                worst = std.num.max(worst, (many[(i * n + t) * rows + r].to_f64() - want).abs())
+            }
+        }
+    }
+    worst / peak
+}
+
+test "digits survive repacking" { assert check_digits() }
+test "embedding codes unpack exactly" { assert check_embedding_codes() }
+test "the rotation is the normalized Hadamard matrix" { assert check_rotation() }
+test "ternary rows equal the scalar reference" { assert check_kernels(true, 9, 1536) }
+test "4-bit rows equal the scalar reference" { assert check_kernels(false, 9, 1536) }
+
+/// The most [[reference_error]] may be. A rotated block of 128 is nearly Gaussian and peaks near 2.7
+/// deviations, so rounding it to 127 steps leaves an error of about 2.7 / 127 / sqrt(12) = 0.0061.
+pub const ACT_ERROR: f64 = 0.008
+
+test "products match the f64 reference" {
+    provide { std.tasks.PoolTasks } {
+        assert reference_error(40, 1024, 1) < ACT_ERROR
+        assert reference_error(40, 1536, 6) < ACT_ERROR
+    }
+}
+
+test "batches match single products" {
+    provide { std.tasks.PoolTasks } { assert batch_error(70, 1536, 7) < 1.0e-6 }
+}

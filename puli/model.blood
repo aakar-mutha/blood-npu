@@ -1,0 +1,862 @@
+/// Loyal Puli 1.5 30B: a 52-layer Muse Glimmer 1.5 decoder with ternary weights.
+///
+/// Three layers in four see a sliding window of the last 2048 tokens and use rotary positions; the
+/// fourth sees everything and uses none. Attention shares two key/value heads among 32 query
+/// heads, normalizes queries and keys, and gates its output.
+///
+/// [[Model]] holds the layers and the output matrix in memory, about 7.7 GB, and borrows the embedding from a memory-mapped file. [[State]] holds one sequence's cache and every buffer a
+/// forward pass writes.
+namespace puli.model
+
+// --- The backend -------------------------------------------------------------------------------
+
+/// A device refused or lost a product. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The matrix products, which are nearly all of the work. The model calls nothing else for them, so
+/// moving them to the NPU or the GPU takes one new layer. `puli.gpu_backend` has the GPU's.
+///
+/// `mul` is enough for a backend to work. `between` is for one that loses time each time it hands a
+/// result back.
+pub service LinearBackend default LinearBackend.CpuPool {
+    /// Multiplies each matrix of `ws`, a group such as [[Layer.inputs]], by the same `n` vectors, laid end to end in `x`. The matrices
+    /// share a column count. Their outputs follow one another in `out`, each as `[n, rows]`.
+    fn mul(mut out: [f32], ws: [puli.ternary.Weight], x: [f32], n: u64, mut s: puli.ternary.Scratch) fails { BackendError };
+
+    /// For a single token, everything between two layers' attentions. Step `l` ends layer `l - 1`: it
+    /// takes the attention's mixed values in `x`, before the output matrix, and runs the rest of the
+    /// layer. Then it starts layer `l`, and writes what [[Layer.inputs]] produce to `out`, or, past the
+    /// last layer, the logits. Step 0 takes the embedding instead and only starts layer 0. The backend
+    /// keeps the hidden state from step to step.
+    ///
+    /// Returns false, having done nothing, if the backend leaves all this to the CPU and `mul`.
+    fn between(mut out: [f32], m: Model, l: u64, x: [f32]) -> bool fails { BackendError };
+}
+
+/// NEON on every core.
+pub layer LinearBackend.CpuPool: LinearBackend needs { std.tasks.Tasks } {
+    fn mul(mut out: [f32], ws: [puli.ternary.Weight], x: [f32], n: u64, mut s: puli.ternary.Scratch) {
+        puli.ternary.mul(mut out, ws, x, n, mut s)
+    }
+
+    fn between(mut out: [f32], m: Model, l: u64, x: [f32]) -> bool { false }
+}
+
+/// Rebuilds every weight and sums in `f64`: thousands of times slower, and simple enough to trust.
+pub layer LinearBackend.Reference: LinearBackend {
+    fn mul(mut out: [f32], ws: [puli.ternary.Weight], x: [f32], n: u64, mut s: puli.ternary.Scratch) {
+        let cols = x.len() / n
+        let at: u64 = 0
+        for w in ws {
+            for t in 0..n {
+                for r in 0..w.rows() {
+                    out[at] = puli.ternary.dot_reference(w, r, x[t * cols..(t + 1) * cols]).to_f32()
+                    at += 1
+                }
+            }
+        }
+    }
+
+    fn between(mut out: [f32], m: Model, l: u64, x: [f32]) -> bool { false }
+}
+
+// --- Configuration -----------------------------------------------------------------------------
+
+/// The attention heads' width. The kernels below are written for it.
+const HEAD: u64 = 128
+
+pub struct Config {
+    pub layers: u64
+    pub dim: u64
+    pub hidden: u64
+    pub heads: u64
+    pub kv_heads: u64
+    pub vocab: u64
+    pub window: u64
+    pub max_context: u64
+    pub rope_theta: f64
+    pub norm_eps: f32
+    pub post_norm_eps: f32
+    pub qk_scale: f32
+    pub output_multiplier: f32
+    pub softcap: f32
+    /// Whether each layer sees only the window, and uses rotary positions.
+    pub local: Vec<bool>
+}
+
+@derive(Show)
+pub enum Error {
+    /// `config.json` is malformed, or describes a model this code can't run.
+    BadConfig { what: str }
+    BadFile { path: str, why: puli.safetensors.Error }
+    BadToken { token: u32 }
+    /// The tokens would run past the context the state was made for. The state is unchanged.
+    ContextFull { pos: u64, more: u64 }
+}
+
+pub fn Config.parse(json: [u8]) -> Config fails { Error } {
+    let c = parse_config(json) catch { std.json.Bad { at, .. } => fail Error.BadConfig { what: "bad JSON at byte $at" }, _ => ? }
+    let q = c.heads * HEAD
+    if c.dim % 512 != 0 || c.hidden % 512 != 0 || q % 512 != 0 || c.dim == 0 || c.hidden == 0 || q == 0 {
+        fail Error.BadConfig { what: "widths must be multiples of 512" }
+    }
+    if c.dim > puli.ternary.MAX_COLS || c.hidden > puli.ternary.MAX_COLS { fail Error.BadConfig { what: "too wide" } }
+    if c.kv_heads == 0 || c.heads % c.kv_heads != 0 { fail Error.BadConfig { what: "uneven heads" } }
+    if c.local.len() != c.layers || c.layers == 0 || c.window == 0 { fail Error.BadConfig { what: "layer types" } }
+    c
+}
+
+priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
+    let t = std.json.Cursor.new(json).field("text_config")?
+    if t.field("head_dim")?.as_u64()? != HEAD { fail Error.BadConfig { what: "head_dim must be 128" } }
+    let theta = t.field("rope_parameters")?.field("rope_theta")?.as_f64()?
+    let local: Vec<bool> = []
+    let types = t.field("layer_types")?
+    let thetas = t.field("layer_rope_theta")?
+    while types.next_elem()? is .Some(kind) {
+        let sliding = kind.as_str_raw()?.eq("sliding_attention")
+        let .Some(own) = thetas.next_elem()? else { fail Error.BadConfig { what: "layer_rope_theta is short" } }
+        // Every released model pairs the window with rotary positions, and this code relies on it.
+        if own.as_f64()? != (if sliding { theta } else { 0.0 }) { fail Error.BadConfig { what: "unexpected layer_rope_theta" } }
+        local.push(sliding)
+    }
+    Config {
+        layers: t.field("num_hidden_layers")?.as_u64()?
+        dim: t.field("hidden_size")?.as_u64()?
+        hidden: t.field("intermediate_size")?.as_u64()?
+        heads: t.field("num_attention_heads")?.as_u64()?
+        kv_heads: t.field("num_key_value_heads")?.as_u64()?
+        vocab: t.field("vocab_size")?.as_u64()?
+        window: t.field("sliding_window")?.as_u64()?
+        max_context: t.field("max_position_embeddings")?.as_u64()?
+        rope_theta: theta
+        norm_eps: t.field("rms_norm_eps")?.as_f64()?.to_f32()
+        post_norm_eps: t.field("post_norm_eps")?.as_f64()?.to_f32()
+        qk_scale: t.field("qk_scale_factor")?.as_f64()?.to_f32()
+        output_multiplier: t.field("output_multiplier")?.as_f64()?.to_f32()
+        softcap: t.field("final_logit_softcapping")?.as_f64()?.to_f32()
+        local: move local
+    }
+}
+
+/// About how much memory the model occupies while it runs: the repacked layers and the mapped output
+/// matrix. The cache and buffers add a few hundred megabytes at most.
+pub fn Config.resident_size(c: Config) -> u64 {
+    let q = c.heads * HEAD
+    let kv = c.kv_heads * HEAD
+    let ternary = 3 * c.dim * (c.hidden + q)
+    let four_bit = 2 * c.dim * kv * c.layers + c.dim * c.vocab
+    c.layers * (ternary / 4 + ternary / 64 + ternary / 128) + four_bit / 2 + four_bit / 32
+}
+
+// --- Weights -----------------------------------------------------------------------------------
+
+/// Owned storage behind a [[puli.ternary.Weight]]. `gain` and `row` are empty for a 4-bit matrix.
+pub struct Matrix {
+    ternary: bool
+    rows: u64
+    cols: u64
+    codes: Vec<u8>
+    gain: Vec<u8>
+    scale: Vec<u8>
+    row: Vec<f32>
+    diag: Vec<f32>
+}
+
+/// Frees the codes, gains and scales, once a device has its own copy of them. From then on
+/// [[Matrix.view_of]] gives a weight whose `is_sound` is false, good only for naming the matrix.
+pub fn Matrix.release(mut m: Matrix) {
+    m.codes = []
+    m.gain = []
+    m.scale = []
+}
+
+pub fn Matrix.view_of(m: Matrix) -> puli.ternary.Weight {
+    let (codes, scale, diag) = (m.codes.view_of(), m.scale.view_of(), m.diag.view_of())
+    if m.ternary {
+        .Tern(puli.ternary.Tern { rows: m.rows, cols: m.cols, bits: codes, gain: m.gain.view_of(), scale, row: m.row.view_of(), diag })
+    } else {
+        .Quant(puli.ternary.Quant { rows: m.rows, cols: m.cols, codes, scale, diag })
+    }
+}
+
+/// Bytes of heap the matrix holds.
+pub fn Matrix.size(m: Matrix) -> u64 { m.codes.len() + m.gain.len() + m.scale.len() + 4 * (m.row.len() + m.diag.len()) }
+
+pub struct Layer {
+    local: bool
+    attn_norm: Vec<f32>
+    attn_post_norm: Vec<f32>
+    mlp_norm: Vec<f32>
+    mlp_post_norm: Vec<f32>
+    q: Matrix
+    k: Matrix
+    v: Matrix
+    attn_gate: Matrix
+    o: Matrix
+    mlp_gate: Matrix
+    up: Matrix
+    down: Matrix
+}
+
+pub fn Layer.size(l: Layer) -> u64 {
+    l.q.size() + l.k.size() + l.v.size() + l.attn_gate.size() + l.o.size() + l.mlp_gate.size() + l.up.size() + l.down.size() + 16 * l.attn_norm.len()
+}
+
+/// The matrices multiplied by the same vectors, in the order the forward pass wants their outputs:
+/// queries, gates, keys and values; the attention's output; the MLP's up and gate; the MLP's down.
+pub fn Layer.inputs(l: Layer) -> [puli.ternary.Weight; 4] { [l.q.view_of(), l.attn_gate.view_of(), l.k.view_of(), l.v.view_of()] }
+pub fn Layer.output(l: Layer) -> [puli.ternary.Weight; 1] { [l.o.view_of()] }
+pub fn Layer.widen(l: Layer) -> [puli.ternary.Weight; 2] { [l.up.view_of(), l.mlp_gate.view_of()] }
+pub fn Layer.narrow(l: Layer) -> [puli.ternary.Weight; 1] { [l.down.view_of()] }
+
+/// The weights of the norms before attention, after it, before the MLP, and after it.
+pub fn Layer.norms(l: Layer) -> [[f32]; 4] { [l.attn_norm.view_of(), l.attn_post_norm.view_of(), l.mlp_norm.view_of(), l.mlp_post_norm.view_of()] }
+
+/// [[Matrix.release]] for all of them.
+pub fn Layer.release(mut l: Layer) {
+    l.q.release()
+    l.k.release()
+    l.v.release()
+    l.attn_gate.release()
+    l.o.release()
+    l.mlp_gate.release()
+    l.up.release()
+    l.down.release()
+}
+
+/// A mapped safetensors file and its parsed header.
+@derive(Copy)
+pub struct Shard {
+    file: view puli.safetensors.File
+    data: [u8]
+}
+
+pub fn Shard.new(file: view puli.safetensors.File, data: [u8]) -> Shard { Shard { file, data } }
+
+/// Digits repacked per task: a few hundred microseconds of work.
+const LOAD_ROWS: u64 = 128
+
+/// Loads matrix `name` of layer `l`. Each half of a matrix lives in its own file: the digits, gains
+/// and row factors in the layer's, the scales and diagonal in `scales.st`.
+priv fn load_matrix(own: Shard, scales: Shard, l: u64, name: str, rows: u64, cols: u64) -> Matrix
+    needs { std.tasks.Tasks } fails { puli.safetensors.Error }
+{
+    let diag = scales.file.floats(scales.data, "$l.$name.weight.d", .F16, [cols])?
+    for t in own.file.tensors {
+        if t.name != "$name.weight.g" { continue }
+        let q = own.file.expect(own.data, "$name.weight.q", .U8, [(rows * cols + 4) / 5])?
+        let gain = own.file.expect(own.data, t.name, .U8, [rows, cols / 64])?
+        let scale = scales.file.expect(scales.data, "$l.$name.weight.s", .U8, [rows, cols / 128])?
+        let row = own.file.floats(own.data, "$name.weight.r", .F16, [rows, 1])?
+        let codes = Vec.zeroed_u8(rows * cols / 4)
+        std.tasks.par_for_chunks_mut(mut codes, LOAD_ROWS * cols / 4) { c, mut part =>
+            for i in 0..part.len() / (cols / 4) {
+                puli.ternary.repack_row(mut part[i * cols / 4..(i + 1) * cols / 4], q, c * LOAD_ROWS + i, cols)
+            }
+        }
+        return Matrix { ternary: true, rows, cols, codes: move codes, gain: gain.to_vec(), scale: scale.to_vec(), row: move row, diag: move diag }
+    }
+    let q = own.file.expect(own.data, "$name.weight.q", .U8, [rows, cols / 2])?
+    quant(rows, cols, q, scales.file.expect(scales.data, "$l.$name.weight.s", .F16, [rows, cols / 64])?, move diag)
+}
+
+/// Bytes copied per task.
+const COPY_CHUNK: u64 = 1 << 22
+
+/// A 4-bit matrix, copied out of a mapped file.
+priv fn quant(rows: u64, cols: u64, codes: [u8], scale: [u8], move diag: Vec<f32>) -> Matrix needs { std.tasks.Tasks } {
+    let own = Vec.zeroed_u8(codes.len())
+    std.tasks.par_for_chunks_mut(mut own, COPY_CHUNK) { c, mut part =>
+        let _ = std.slice.copy_from(mut part, codes[c * COPY_CHUNK..c * COPY_CHUNK + part.len()])
+    }
+    Matrix { ternary: false, rows, cols, codes: move own, gain: [], scale: scale.to_vec(), row: [], diag: move diag }
+}
+
+/// The file stores these norms minus one.
+priv fn load_norm(scales: Shard, l: u64, name: str, dim: u64) -> Vec<f32> fails { puli.safetensors.Error } {
+    let v = scales.file.floats(scales.data, "$l.$name.weight", .BF16, [dim])?
+    for x in mut v { x += 1.0 }
+    v
+}
+
+/// Loads and repacks layer `l` from its own shard and `scales.st`. Neither is needed afterwards.
+pub fn Layer.load(c: Config, l: u64, own: Shard, scales: Shard) -> Layer needs { std.tasks.Tasks } fails { puli.safetensors.Error } {
+    let q = c.heads * HEAD
+    let kv = c.kv_heads * HEAD
+    Layer {
+        local: c.local[l]
+        attn_norm: load_norm(scales, l, "input_layernorm", c.dim)?
+        attn_post_norm: load_norm(scales, l, "post_attention_layernorm", c.dim)?
+        mlp_norm: load_norm(scales, l, "pre_feedforward_layernorm", c.dim)?
+        mlp_post_norm: load_norm(scales, l, "post_feedforward_layernorm", c.dim)?
+        q: load_matrix(own, scales, l, "self_attn.q_proj", q, c.dim)?
+        k: load_matrix(own, scales, l, "self_attn.k_proj", kv, c.dim)?
+        v: load_matrix(own, scales, l, "self_attn.v_proj", kv, c.dim)?
+        attn_gate: load_matrix(own, scales, l, "self_attn.gate_proj", q, c.dim)?
+        o: load_matrix(own, scales, l, "self_attn.o_proj", c.dim, q)?
+        mlp_gate: load_matrix(own, scales, l, "mlp.gate_proj", c.hidden, c.dim)?
+        up: load_matrix(own, scales, l, "mlp.up_proj", c.hidden, c.dim)?
+        down: load_matrix(own, scales, l, "mlp.down_proj", c.dim, c.hidden)?
+    }
+}
+
+/// The token embedding: 3-bit weights, borrowed from `embedding.st`.
+pub struct Embedding {
+    codes: [u8]
+    scale: [u8]
+    diag: Vec<f32>
+}
+
+pub fn Embedding.load(c: Config, s: Shard) -> Embedding from { s } fails { puli.safetensors.Error } {
+    Embedding {
+        codes: s.file.expect(s.data, "model.language_model.embed_tokens.weight.q", .U8, [c.vocab, c.dim * 3 / 8])?
+        scale: s.file.expect(s.data, "model.language_model.embed_tokens.weight.s", .F16, [c.vocab, c.dim / 64])?
+        diag: s.file.floats(s.data, "model.language_model.embed_tokens.weight.d", .F16, [c.dim])?
+    }
+}
+
+/// Writes token `id`'s embedding, normalized, to `out`.
+priv fn Embedding.lookup(e: Embedding, mut out: [f32], id: u64, eps: f32) {
+    let dim = out.len()
+    let codes = e.codes[id * dim * 3 / 8..(id + 1) * dim * 3 / 8]
+    let scale = e.scale[id * dim / 32..(id + 1) * dim / 32]
+    puli.ternary.unpack_3bit(mut out, codes, scale)
+    puli.ternary.rot(mut out)
+    for i in 0..dim { out[i] *= e.diag[i] }
+    let s = rms_scale(out, eps)
+    for x in mut out { x *= s }
+}
+
+/// The final norm and the 4-bit output matrix.
+pub struct Head {
+    norm: Vec<f32>
+    out: Matrix
+}
+
+/// Copies the head out of its file, which isn't needed afterwards.
+pub fn Head.load(c: Config, s: Shard) -> Head needs { std.tasks.Tasks } fails { puli.safetensors.Error } {
+    let codes = s.file.expect(s.data, "lm_head.weight.q", .U8, [c.vocab, c.dim / 2])?
+    let scale = s.file.expect(s.data, "lm_head.weight.s", .F16, [c.vocab, c.dim / 64])?
+    Head {
+        norm: s.file.floats(s.data, "model.language_model.norm.weight", .BF16, [c.dim])?
+        out: quant(c.vocab, c.dim, codes, scale, s.file.floats(s.data, "lm_head.weight.d", .F16, [c.dim])?)
+    }
+}
+
+pub fn Head.output(h: Head) -> [puli.ternary.Weight; 1] { [h.out.view_of()] }
+pub fn Head.norm_weights(h: Head) -> [f32] { h.norm.view_of() }
+pub fn Head.release(mut h: Head) { h.out.release() }
+
+pub struct Model {
+    pub config: Config
+    pub embedding: Embedding
+    pub layers: Vec<Layer>
+    pub head: Head
+}
+
+// --- State -------------------------------------------------------------------------------------
+
+/// One layer's keys and values, `[kv head][slot][128]`. Position `p` lives in slot `p % slots`.
+struct Cache {
+    slots: u64
+    k: Vec<f16>
+    v: Vec<f16>
+}
+
+pub struct State {
+    /// Tokens already in the cache.
+    pub pos: u64
+    pub context: u64
+    /// The last token's logits, before the soft cap.
+    pub logits: Vec<f32>
+    batch: u64
+    caches: Vec<Cache>
+    x: Vec<f32>
+    h: Vec<f32>
+    /// Queries, gates, keys and values, laid end to end.
+    qgkv: Vec<f32>
+    mixed: Vec<f32>
+    /// The MLP's gate and up outputs, laid end to end.
+    wide: Vec<f32>
+    delta: Vec<f32>
+    cos: Vec<f32>
+    sin: Vec<f32>
+    scratch: puli.ternary.Scratch
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+/// Room for `context` tokens, prefilled up to `batch` at a time.
+pub fn State.new(c: Config, context: u64, batch: u64) -> State requires context > 0 && batch > 0 {
+    let q = c.heads * HEAD
+    let kv = c.kv_heads * HEAD
+    let caches: Vec<Cache> = []
+    for local in c.local {
+        // A batch is written before its first token looks back, so the window needs a batch to spare.
+        let slots = if local { std.num.min(context, c.window + batch) } else { context }
+        caches.push(Cache { slots, k: Vec.filled(slots * kv, 0.0), v: Vec.filled(slots * kv, 0.0) })
+    }
+    let rows = std.num.max(2 * c.hidden, 2 * q + 2 * kv)
+    State {
+        pos: 0
+        context
+        logits: zeros(c.vocab)
+        batch
+        caches: move caches
+        x: zeros(batch * c.dim)
+        h: zeros(batch * c.dim)
+        qgkv: zeros(batch * (2 * q + 2 * kv))
+        mixed: zeros(batch * q)
+        wide: zeros(batch * 2 * c.hidden)
+        delta: zeros(batch * c.dim)
+        cos: zeros(batch * HEAD / 2)
+        sin: zeros(batch * HEAD / 2)
+        scratch: puli.ternary.Scratch.new(batch, 4, std.num.max(c.hidden, std.num.max(c.dim, q)), rows)
+    }
+}
+
+/// Bytes of key/value cache.
+pub fn State.cache_size(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.caches { n += 2 * (c.k.len() + c.v.len()) }
+    n
+}
+
+// --- Forward -----------------------------------------------------------------------------------
+
+/// Runs `tokens` after whatever the cache holds, and leaves the last one's logits in `s.logits`.
+pub fn forward(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let n = tokens.len()
+    if n > s.context - s.pos { fail Error.ContextFull { pos: s.pos, more: n } }
+    for t in tokens { if t.to_u64() >= m.config.vocab { fail Error.BadToken { token: t } } }
+    if n == 0 { return }
+    let done: u64 = 0
+    let step: u64 = 0
+    while done < n {
+        step = std.num.min(n - done, s.batch)
+        embed(mut s, m, tokens[done..done + step])
+        if step == 1 && forward_one(mut s, m)? {
+            s.pos += 1
+            if done + 1 == n { return }
+            done += 1
+            continue
+        }
+        for l in 0..m.layers.len() {
+            attention(mut s, m.config, m.layers[l], l, step)?
+            feed_forward(mut s, m.config, m.layers[l], step)?
+        }
+        done += step
+        s.pos += step
+    }
+    rms(mut s.h[0..m.config.dim], s.x[(step - 1) * m.config.dim..step * m.config.dim], m.head.norm, m.config.norm_eps)
+    LinearBackend.mul(mut s.logits, m.head.output(), s.h[0..m.config.dim], 1, mut s.scratch)?
+}
+
+/// Runs the token embedded in `s.x` with [[LinearBackend.between]], logits included. Returns false,
+/// having done nothing, if the backend doesn't have it.
+priv fn forward_one(mut s: State, m: Model) -> bool needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let q = c.heads * HEAD
+    let inputs = 2 * (q + c.kv_heads * HEAD)
+    if !LinearBackend.between(mut s.qgkv[0..inputs], m, 0, s.x[0..c.dim])? { return false }
+    for l in 0..c.layers {
+        mix(mut s, c, m.layers[l], l, 1)
+        let _ = if l + 1 < c.layers {
+            LinearBackend.between(mut s.qgkv[0..inputs], m, l + 1, s.mixed[0..q])?
+        } else {
+            LinearBackend.between(mut s.logits, m, l + 1, s.mixed[0..q])?
+        }
+    }
+    true
+}
+
+/// Fills `s.x` with the tokens' embeddings, and the rotary tables with their positions' angles.
+priv fn embed(mut s: State, m: Model, tokens: [u32]) {
+    let dim = m.config.dim
+    let half = HEAD / 2
+    for t in 0..tokens.len() {
+        m.embedding.lookup(mut s.x[t * dim..(t + 1) * dim], tokens[t].to_u64(), m.config.norm_eps)
+        for i in 0..half {
+            let freq = std.f64.pow(m.config.rope_theta, -(i.to_f64()) / half.to_f64())
+            let (sin, cos) = std.f64.sin_cos((s.pos + t).to_f64() * freq)
+            s.cos[t * half + i] = cos.to_f32()
+            s.sin[t * half + i] = sin.to_f32()
+        }
+    }
+}
+
+priv fn attention(mut s: State, c: Config, w: Layer, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let q_dim = c.heads * HEAD
+    for t in 0..n { rms(mut s.h[t * c.dim..(t + 1) * c.dim], s.x[t * c.dim..(t + 1) * c.dim], w.attn_norm, c.norm_eps) }
+    LinearBackend.mul(mut s.qgkv[0..2 * n * (q_dim + c.kv_heads * HEAD)], w.inputs(), s.h[0..n * c.dim], n, mut s.scratch)?
+    mix(mut s, c, w, l, n)
+    LinearBackend.mul(mut s.delta[0..n * c.dim], w.output(), s.mixed[0..n * q_dim], n, mut s.scratch)?
+    for t in 0..n { add_rms(mut s.x[t * c.dim..(t + 1) * c.dim], s.delta[t * c.dim..(t + 1) * c.dim], w.attn_post_norm, c.post_norm_eps) }
+}
+
+/// Attention itself, from the queries, gates, keys and values in `s.qgkv` to the gated mix in `s.mixed`.
+/// The keys and values join the cache.
+priv fn mix(mut s: State, c: Config, w: Layer, l: u64, n: u64) needs { std.tasks.Tasks } {
+    let q_dim = c.heads * HEAD
+    let kv_dim = c.kv_heads * HEAD
+    let gates = n * q_dim
+    let keys = 2 * n * q_dim
+    let values = keys + n * kv_dim
+    for t in 0..n {
+        let cos = s.cos[t * HEAD / 2..(t + 1) * HEAD / 2]
+        let sin = s.sin[t * HEAD / 2..(t + 1) * HEAD / 2]
+        for h in 0..c.heads {
+            let at = t * q_dim + h * HEAD
+            normalize_head(mut s.qgkv[at..at + HEAD], c.norm_eps, c.qk_scale)
+            if w.local { rotate_head(mut s.qgkv[at..at + HEAD], cos, sin) }
+        }
+        let slots = s.caches[l].slots
+        for h in 0..c.kv_heads {
+            let from = t * kv_dim + h * HEAD
+            normalize_head(mut s.qgkv[keys + from..keys + from + HEAD], c.norm_eps, 1.0)
+            if w.local { rotate_head(mut s.qgkv[keys + from..keys + from + HEAD], cos, sin) }
+            let to = (h * slots + (s.pos + t) % slots) * HEAD
+            narrow(mut s.caches[l].k[to..to + HEAD], s.qgkv[keys + from..keys + from + HEAD])
+            narrow(mut s.caches[l].v[to..to + HEAD], s.qgkv[values + from..values + from + HEAD])
+        }
+    }
+    attend_all(mut s.mixed[0..n * q_dim], s.qgkv[0..n * q_dim], s.caches[l], c, s.pos, if w.local { c.window } else { std.u64.MAX })
+    gate_by_sigmoid(mut s.mixed[0..n * q_dim], s.qgkv[gates..gates + n * q_dim])
+}
+
+priv fn feed_forward(mut s: State, c: Config, w: Layer, n: u64) needs { LinearBackend } fails { BackendError } {
+    for t in 0..n { rms(mut s.h[t * c.dim..(t + 1) * c.dim], s.x[t * c.dim..(t + 1) * c.dim], w.mlp_norm, c.norm_eps) }
+    let half = n * c.hidden
+    LinearBackend.mul(mut s.wide[0..2 * half], w.widen(), s.h[0..n * c.dim], n, mut s.scratch)?
+    gate_by_silu(mut s.wide[0..2 * half])
+    LinearBackend.mul(mut s.delta[0..n * c.dim], w.narrow(), s.wide[0..half], n, mut s.scratch)?
+    for t in 0..n { add_rms(mut s.x[t * c.dim..(t + 1) * c.dim], s.delta[t * c.dim..(t + 1) * c.dim], w.mlp_post_norm, c.post_norm_eps) }
+}
+
+// --- Vector pieces -----------------------------------------------------------------------------
+
+/// `1 / sqrt(mean(x^2) + eps)`.
+@overflow(wrap)
+priv fn rms_scale(x: [f32], eps: f32) -> f32 {
+    let a = std.simd.f32x8.splat(0.0)
+    let b = a
+    for i in 0..x.len() / 16 {
+        let u = std.simd.f32x8.load_slice(x, i * 16)
+        let v = std.simd.f32x8.load_slice(x, i * 16 + 8)
+        a = std.simd.f32x8.fma(u, u, a)
+        b = std.simd.f32x8.fma(v, v, b)
+    }
+    1.0 / std.f32.sqrt((a + b).reduce_add() / x.len().to_f32() + eps)
+}
+
+/// `out = rms_norm(x) * w`.
+@overflow(wrap)
+priv fn rms(mut out: [f32], x: [f32], w: [f32], eps: f32) requires out.len() == x.len() && w.len() == x.len() && x.len() % 16 == 0 {
+    let s = rms_scale(x, eps)
+    for i in 0..out.len() { out[i] = x[i] * s * w[i] }
+}
+
+/// `x += rms_norm(y) * w`.
+@overflow(wrap)
+priv fn add_rms(mut x: [f32], y: [f32], w: [f32], eps: f32) requires x.len() == y.len() && w.len() == x.len() && x.len() % 16 == 0 {
+    let s = rms_scale(y, eps)
+    for i in 0..x.len() { x[i] += y[i] * s * w[i] }
+}
+
+@overflow(wrap)
+priv fn normalize_head(mut x: [f32], eps: f32, scale: f32) requires x.len() == HEAD {
+    let s = rms_scale(x, eps) * scale
+    for i in 0..HEAD { x[i] *= s }
+}
+
+/// Rotates each pair `(x[i], x[i + 64])` by its angle.
+@overflow(wrap)
+priv fn rotate_head(mut x: [f32], cos: [f32], sin: [f32]) requires x.len() == HEAD && cos.len() == HEAD / 2 && sin.len() == HEAD / 2 {
+    for i in 0..HEAD / 2 {
+        let (a, b) = (x[i], x[i + HEAD / 2])
+        x[i] = a * cos[i] - b * sin[i]
+        x[i + HEAD / 2] = a * sin[i] + b * cos[i]
+    }
+}
+
+priv fn narrow(mut out: [f16], x: [f32]) requires out.len() == HEAD && x.len() == HEAD {
+    for i in 0..HEAD / 8 { std.simd.f16x8.store_slice(std.simd.f32x8.load_slice(x, i * 8).to_f16(), mut out, i * 8) }
+}
+
+/// `e^x`, to about 2 units in the last place, with no branches so that loops over it vectorize.
+/// Below -87 it stays at `e^-87` rather than underflowing.
+@inline(always) @overflow(wrap)
+priv fn exp(x: f32) -> f32 {
+    let v = std.f32.min(std.f32.max(x, -87.0), 88.0)
+    // Adding 1.5 * 2^23 rounds to an integer and leaves it in the low bits.
+    let k = v * 1.442_695 + 12_582_912.0
+    let n = k - 12_582_912.0
+    let r = v - n * 0.693_359_375 + n * 2.121_944_4e-4
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_67 + r * (0.008_333_334 + r * 0.001_388_889)))))
+    p * std.f32.from_bits((k.to_bits() << 23) + 0x3f80_0000)
+}
+
+/// `x *= sigmoid(g)`.
+@overflow(wrap)
+priv fn gate_by_sigmoid(mut x: [f32], g: [f32]) requires x.len() == g.len() {
+    for i in 0..x.len() { x[i] = x[i] / (1.0 + exp(-g[i])) }
+}
+
+/// Multiplies the first half of `x` by the SiLU of the second.
+@overflow(wrap)
+priv fn gate_by_silu(mut x: [f32]) requires x.len() % 2 == 0 {
+    let n = x.len() / 2
+    for i in 0..n { x[i] = x[i] * x[n + i] / (1.0 + exp(-x[n + i])) }
+}
+
+/// Multiply-adds worth handing to another thread; waking the pool costs about 12 microseconds.
+const ATTEND_GRAIN: u64 = 1 << 19
+
+/// Attention for every query head of every token in `q`, `[token][head][128]`, whose keys and
+/// values are already in `kv`. Token `t` stands at position `pos + t` and sees the last `window`
+/// positions, itself included.
+priv fn attend_all(mut out: [f32], q: [f32], kv: Cache, c: Config, pos: u64, window: u64) needs { std.tasks.Tasks }
+    requires out.len() == q.len()
+{
+    let items = out.len() / HEAD
+    let seen = std.num.min(pos + items / c.heads, window)
+    let chunk = std.num.clamp(ATTEND_GRAIN / (seen * 2 * HEAD), 1, items)
+    std.tasks.par_for_chunks_mut(mut out, chunk * HEAD) { at, mut part =>
+        let scores: Vec<f32> = Vec.filled(seen, 0.0)
+        for i in 0..part.len() / HEAD {
+            let item = at * chunk + i
+            let last = pos + item / c.heads
+            let count = std.num.min(last + 1, window)
+            let head = item % c.heads / (c.heads / c.kv_heads)
+            let base = head * kv.slots * HEAD
+            attend(
+                mut part[i * HEAD..(i + 1) * HEAD]
+                mut scores[0..count]
+                q[item * HEAD..(item + 1) * HEAD]
+                kv.k[base..base + kv.slots * HEAD]
+                kv.v[base..base + kv.slots * HEAD]
+                (last + 1 - count) % kv.slots
+            )
+        }
+    }
+}
+
+/// `out = softmax(q . k / sqrt(128)) . v` over `scores.len()` slots from `first`, wrapping around.
+@overflow(wrap)
+priv fn attend(mut out: [f32], mut scores: [f32], q: [f32], k: [f16], v: [f16], first: u64) requires out.len() == HEAD && q.len() == HEAD {
+    let slots = k.len() / HEAD
+    let peak = std.f32.NEG_INFINITY
+    for i in 0..scores.len() {
+        let slot = if first + i < slots { first + i } else { first + i - slots }
+        scores[i] = dot_head(q, k[slot * HEAD..(slot + 1) * HEAD])
+        peak = std.f32.max(peak, scores[i])
+    }
+    // 1 / sqrt(128).
+    for i in 0..scores.len() { scores[i] = exp((scores[i] - peak) * 0.088_388_35) }
+    let total: f32 = 0.0
+    for s in scores { total += s }
+    std.slice.fill(mut out, 0.0)
+    for i in 0..scores.len() {
+        let slot = if first + i < slots { first + i } else { first + i - slots }
+        add_head(mut out, v[slot * HEAD..(slot + 1) * HEAD], scores[i] / total)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn dot_head(a: [f32], b: [f16]) -> f32 requires a.len() == HEAD && b.len() == HEAD {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let i: u64 = 0
+    while i < HEAD {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f16x8.load_slice(b, i).to_f32(), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f16x8.load_slice(b, i + 8).to_f32(), s1)
+        i += 16
+    }
+    (s0 + s1).reduce_add()
+}
+
+@inline @overflow(wrap)
+priv fn add_head(mut out: [f32], v: [f16], s: f32) requires out.len() == HEAD && v.len() == HEAD {
+    let w = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    while i < HEAD {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f16x8.load_slice(v, i).to_f32(), w, std.simd.f32x8.load_slice(out, i)), mut out, i)
+        i += 8
+    }
+}
+
+/// The model's final squashing of a logit. It keeps their order, so greedy decoding skips it.
+pub fn Config.soft_cap(c: Config, logit: f32) -> f32 { c.softcap * std.f32.tanh(logit * c.output_multiplier / c.softcap) }
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// A two-layer model with random weights and a window of 6, small enough for the slow backend. This
+/// is the part a [[Model]] borrows; [[Tiny.model]] makes the rest.
+pub struct Tiny {
+    config: Config
+    embedding: puli.ternary.Sample
+    embedding_size: u64
+}
+
+pub fn Matrix.sample(ternary: bool, rows: u64, cols: u64, seed: u64) -> Matrix {
+    let s = puli.ternary.Sample.new(ternary, rows, cols, seed)
+    Matrix { ternary, rows, cols, codes: s.codes.clone(), gain: s.gain.clone(), scale: s.scale.clone(), row: s.row.clone(), diag: s.diag.clone() }
+}
+
+pub fn Tiny.new() -> Tiny {
+    let (dim, vocab) = (512u64, 64u64)
+    Tiny {
+        config: Config {
+            layers: 2
+            dim
+            hidden: 1024
+            heads: 4
+            kv_heads: 2
+            vocab
+            window: 6
+            max_context: 64
+            rope_theta: 500000.0
+            norm_eps: 1.0e-5
+            post_norm_eps: 1.0e-8
+            qk_scale: 3.87
+            output_multiplier: 0.2
+            softcap: 20.0
+            local: [true, false]
+        }
+        // Any bytes are valid 3-bit codes, so a 4-bit matrix supplies them.
+        embedding: puli.ternary.Sample.new(false, vocab, dim, 7)
+        embedding_size: vocab * dim * 3 / 8
+    }
+}
+
+pub fn Tiny.model(t: Tiny) -> Model {
+    let (dim, hidden, q, kv) = (t.config.dim, t.config.hidden, t.config.heads * HEAD, t.config.kv_heads * HEAD)
+    let layers: Vec<Layer> = []
+    for l in 0..t.config.layers {
+        let seed = 100 * (l + 1)
+        layers.push(Layer {
+            local: t.config.local[l]
+            attn_norm: Vec.filled(dim, 1.0)
+            attn_post_norm: Vec.filled(dim, 0.5)
+            mlp_norm: Vec.filled(dim, 1.0)
+            mlp_post_norm: Vec.filled(dim, 0.5)
+            q: Matrix.sample(true, q, dim, seed)
+            k: Matrix.sample(false, kv, dim, seed + 1)
+            v: Matrix.sample(false, kv, dim, seed + 2)
+            attn_gate: Matrix.sample(true, q, dim, seed + 3)
+            o: Matrix.sample(true, dim, q, seed + 4)
+            mlp_gate: Matrix.sample(true, hidden, dim, seed + 5)
+            up: Matrix.sample(true, hidden, dim, seed + 6)
+            down: Matrix.sample(true, dim, hidden, seed + 7)
+        })
+    }
+    Model {
+        config: t.config.clone()
+        embedding: Embedding { codes: t.embedding.codes.view_of()[0..t.embedding_size], scale: t.embedding.scale.view_of(), diag: Vec.filled(dim, 1.0) }
+        layers: move layers
+        head: Head { norm: Vec.filled(dim, 1.0), out: Matrix.sample(false, t.config.vocab, dim, 8) }
+    }
+}
+
+/// The logits after `tokens`, fed `step` at a time with room for `batch`.
+pub fn Model.run(m: Model, tokens: [u32], batch: u64, step: u64) -> Vec<f32> needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let s = State.new(m.config, 32, batch)
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(step, tokens.len() - at)
+        forward(mut s, m, tokens[at..at + n])?
+        at += n
+    }
+    s.logits.clone()
+}
+
+/// The largest difference, relative to the largest value.
+pub fn spread(a: [f32], b: [f32]) -> f64 {
+    let peak: f64 = 0.0
+    let worst: f64 = 0.0
+    for i in 0..a.len() {
+        peak = std.num.max(peak, a[i].to_f64().abs())
+        worst = std.num.max(worst, (a[i] - b[i]).to_f64().abs())
+    }
+    worst / peak
+}
+
+pub const TOKENS: [u32; 23] = [1, 5, 9, 63, 2, 2, 30, 41, 17, 8, 0, 55, 12, 33, 21, 60, 7, 7, 19, 44, 3, 28, 50]
+
+/// How far logits move when the same tokens are fed one at a time instead of in batches. The run
+/// passes the window three times over, so the ring wraps at a different size in each.
+pub fn cache_error() -> f64 needs { std.tasks.Tasks } fails { Error, BackendError } {
+    provide { LinearBackend.CpuPool } {
+        let source = Tiny.new()
+        let t = source.model()
+        let one = t.run(TOKENS, 1, 1)?
+        std.num.max(spread(one, t.run(TOKENS, 8, 8)?), spread(one, t.run(TOKENS, 5, 3)?))
+    }
+}
+
+/// How far logits move when every product is computed in `f64` from the format's definition.
+pub fn backend_error() -> f64 needs { std.tasks.Tasks } fails { Error, BackendError } {
+    let source = Tiny.new()
+    let t = source.model()
+    let tokens = TOKENS[0..9]
+    let fast = provide { LinearBackend.CpuPool } { t.run(tokens, 9, 9)? }
+    let slow = provide { LinearBackend.Reference } { t.run(tokens, 9, 9)? }
+    spread(slow, fast)
+}
+
+/// Whether [[attend_all]] matches softmax attention written out in `f64`, over a wrapped cache.
+pub fn check_attention() -> bool needs { std.tasks.Tasks } {
+    let c = Tiny.new().config
+    let (slots, pos, n) = (9u64, 20u64, 3u64)
+    let seed: u64 = 12
+    let q = puli.ternary.random_floats(mut seed, n * c.heads * HEAD)
+    let k = puli.ternary.random_floats(mut seed, slots * 2 * HEAD)
+    let v = puli.ternary.random_floats(mut seed, slots * 2 * HEAD)
+    let kv = Cache { slots, k: Vec.from_fn(k.len()) { i => k[i].to_f16() }, v: Vec.from_fn(v.len()) { i => v[i].to_f16() } }
+    let out: Vec<f32> = Vec.filled(q.len(), 0.0)
+    attend_all(mut out, q, kv, c, pos, c.window)
+    for t in 0..n {
+        for h in 0..c.heads {
+            let want: [f64; 128] = [0.0; 128]
+            let total: f64 = 0.0
+            for p in pos + t + 1 - c.window..pos + t + 1 {
+                let at = (h / 2 * slots + p % slots) * HEAD
+                let dot: f64 = 0.0
+                for i in 0..HEAD { dot += q[(t * c.heads + h) * HEAD + i].to_f64() * kv.k[at + i].to_f64() }
+                let w = std.f64.exp(dot / std.f64.sqrt(128.0))
+                total += w
+                for i in 0..HEAD { want[i] += w * kv.v[at + i].to_f64() }
+            }
+            for i in 0..HEAD {
+                if (out[(t * c.heads + h) * HEAD + i].to_f64() - want[i] / total).abs() > 1.0e-6 { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Whether [[exp]] is within 3e-7 of the truth, relatively, over the range it covers.
+pub fn check_exp() -> bool {
+    for i in 0..17_500u64 {
+        let x = i.to_f32() * 0.01 - 87.0
+        let want = std.f64.exp(x.to_f64())
+        if (exp(x).to_f64() - want).abs() > 3.0e-7 * want { return false }
+    }
+    exp(-1000.0) < 1.0e-37 && exp(0.0) == 1.0
+}
+
+test "exp is accurate" { assert check_exp() }
+test "attention matches the f64 definition" { provide { std.tasks.PoolTasks } { assert check_attention() } }
+test "batching and the ring cache don't change the logits" { provide { std.tasks.PoolTasks } { assert cache_error()? < 1.0e-3 } }
+test "the fast backend matches the f64 one" { provide { std.tasks.PoolTasks } { assert backend_error()? < 0.1 } }
+
+test "tokens past the context are refused" {
+    provide { std.tasks.PoolTasks, LinearBackend.CpuPool } {
+        let long: Vec<u32> = Vec.filled(33, 1)
+        let source = Tiny.new()
+        let refused = try { let _ = source.model().run(long, 4, 33)?; false } catch { Error.ContextFull { more, .. } => more == 33, _ => false }
+        assert refused
+    }
+}

@@ -1,0 +1,40 @@
+namespace puli.vulkan
+
+test "structs have their C sizes" {
+    // sizeof() of each struct in Khronos vulkan_core.h, compiled for arm64 Windows.
+    assert std.mem.size_of<ApplicationInfo>() == 48
+    assert std.mem.size_of<InstanceCreateInfo>() == 64
+    assert std.mem.size_of<DeviceQueueCreateInfo>() == 40
+    assert std.mem.size_of<DeviceCreateInfo>() == 72
+    assert std.mem.size_of<SubgroupSizeControlFeatures>() == 24
+    assert std.mem.size_of<Float16Int8Features>() == 24
+    assert std.mem.size_of<SubgroupSizeControlProperties>() == 32
+    assert std.mem.size_of<SubgroupProperties>() == 32
+    assert std.mem.size_of<ExternalMemoryHostProperties>() == 24
+    assert std.mem.size_of<BufferCreateInfo>() == 56
+    assert std.mem.size_of<ExternalMemoryBufferCreateInfo>() == 24
+    assert std.mem.size_of<MemoryRequirements>() == 24
+    assert std.mem.size_of<MemoryAllocateInfo>() == 32
+    assert std.mem.size_of<ImportMemoryHostPointerInfo>() == 32
+    assert std.mem.size_of<MemoryHostPointerProperties>() == 24
+    assert std.mem.size_of<ShaderModuleCreateInfo>() == 40
+    assert std.mem.size_of<DescriptorSetLayoutBinding>() == 24
+    assert std.mem.size_of<DescriptorSetLayoutCreateInfo>() == 32
+    assert std.mem.size_of<PushConstantRange>() == 12
+    assert std.mem.size_of<PipelineLayoutCreateInfo>() == 48
+    assert std.mem.size_of<RequiredSubgroupSizeCreateInfo>() == 24
+    assert std.mem.size_of<PipelineShaderStageCreateInfo>() == 48
+    assert std.mem.size_of<ComputePipelineCreateInfo>() == 96
+    assert std.mem.size_of<DescriptorPoolSize>() == 8
+    assert std.mem.size_of<DescriptorPoolCreateInfo>() == 40
+    assert std.mem.size_of<DescriptorSetAllocateInfo>() == 40
+    assert std.mem.size_of<DescriptorBufferInfo>() == 24
+    assert std.mem.size_of<WriteDescriptorSet>() == 64
+    assert std.mem.size_of<CommandPoolCreateInfo>() == 24
+    assert std.mem.size_of<CommandBufferAllocateInfo>() == 32
+    assert std.mem.size_of<CommandBufferBeginInfo>() == 32
+    assert std.mem.size_of<MemoryBarrier>() == 24
+    assert std.mem.size_of<SubmitInfo>() == 72
+    assert std.mem.size_of<FenceCreateInfo>() == 24
+    assert std.mem.size_of<QueryPoolCreateInfo>() == 32
+}

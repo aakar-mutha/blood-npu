@@ -1,0 +1,527 @@
+/// The model's byte-level BPE tokenizer, read from a Hugging Face `tokenizer.json`, and its chat
+/// format.
+namespace puli.tokenizer
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The file isn't the JSON this reader expects, near byte `at`.
+    BadJson { at: u64 }
+    /// The vocabulary doesn't hold every single byte, or an id is out of place.
+    BadVocab
+    /// The file names a merge or special token the reader can't place.
+    BadToken { text: str }
+}
+
+/// Ids at or past this are refused; the real vocabulary has 202,048.
+const MAX_IDS: u64 = 1_048_576
+const NONE: u32 = 0xffff_ffff
+
+pub struct Tokenizer {
+    /// Token `id` is `pool[starts[id]..starts[id + 1]]`, in raw bytes.
+    priv pool: Vec<u8>
+    priv starts: Vec<u64>
+    /// Raw bytes to id, for ordinary tokens only: open addressing over ids, [[NONE]] when free.
+    priv slots: Vec<u32>
+    /// The token for each single byte.
+    priv byte_ids: Vec<u32>
+    /// `left << 32 | right` to `rank << 32 | merged`.
+    priv merges: Map<u64, u64>
+    /// Ids at or past this are special.
+    pub first_special: u32
+}
+
+// --- Loading -----------------------------------------------------------------------------------
+
+/// GPT-2's printable stand-in for each byte: itself if printable in Latin-1, else 256 and up.
+priv fn byte_alias(b: u64) -> u32 {
+    if is_plain(b) { return b.to_u32() }
+    let n: u32 = 256
+    for i in 0..b { if !is_plain(i) { n += 1 } }
+    n
+}
+
+priv fn is_plain(b: u64) -> bool { (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) }
+
+/// The byte each stand-in character means, or 256. Every one is below U+0144.
+priv fn alias_table() -> Vec<u32> {
+    let t: Vec<u32> = Vec.filled(0x144, 256)
+    for b in 0..256u64 { t[byte_alias(b).to_u64()] = b.to_u32() }
+    t
+}
+
+/// Turns a vocabulary entry's stand-in characters back into bytes, appended to `out`.
+priv fn unalias(mut out: Vec<u8>, text: str, aliases: Vec<u32>) fails { Error } {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let code: u32 = c.c
+        if code >= aliases.len() || aliases[code.to_u64()] == 256 { fail Error.BadToken { text: text.clone() } }
+        out.push(aliases[code.to_u64()].to_u8())
+        at += c.len
+    }
+}
+
+pub fn Tokenizer.parse(json: [u8]) -> Tokenizer fails { Error } {
+    parse_file(json) catch {
+        std.json.Bad { at, .. } => fail Error.BadJson { at }
+        e => fail e
+    }
+}
+
+priv fn parse_file(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let model = top.field("model")?
+    let aliases = alias_table()
+    // Entries come in any order, so collect them before laying the pool out by id.
+    let bytes: Vec<u8> = []
+    let spans: Vec<(u64, u64)> = []
+    let vocab = model.field("vocab")?
+    while vocab.next_field()? is .Some(f) {
+        let id = f.value.as_u64()?
+        if id >= MAX_IDS { fail Error.BadVocab }
+        let from = bytes.len()
+        unalias(mut bytes, json_text(f.key_raw)?, aliases)?
+        while spans.len() <= id { spans.push((0, 0)) }
+        spans[id] = (from, bytes.len())
+    }
+    let ordinary = spans.len()
+    let added = top.field("added_tokens")?
+    while added.next_elem()? is .Some(t) {
+        let id = t.field("id")?.as_u64()?
+        // Special tokens follow the ordinary ones, which is how `first_special` tells them apart.
+        if id >= MAX_IDS || id < ordinary { fail Error.BadVocab }
+        let from = bytes.len()
+        bytes.push_str(t.field("content")?.as_str()?)
+        while spans.len() <= id { spans.push((0, 0)) }
+        spans[id] = (from, bytes.len())
+    }
+    let k = Tokenizer {
+        pool: Vec.with_capacity_u8(bytes.len())
+        starts: Vec.with_capacity(spans.len() + 1)
+        slots: Vec.filled(slot_count(ordinary), NONE)
+        byte_ids: []
+        merges: Map.with_capacity(600_000)
+        first_special: ordinary.to_u32()
+    }
+    for s in spans {
+        k.starts.push(k.pool.len())
+        k.pool.push_bytes(bytes.view_of()[s.0..s.1])
+    }
+    k.starts.push(k.pool.len())
+    for id in 0..ordinary { k.insert(id.to_u32()) }
+    for b in 0..256u64 {
+        let one: [u8; 1] = [b.to_u8()]
+        let id = k.find(one)
+        if id == NONE { fail Error.BadVocab }
+        k.byte_ids.push(id)
+    }
+    let merges = model.field("merges")?
+    let rank: u64 = 0
+    let joined: Vec<u8> = []
+    while merges.next_elem()? is .Some(m) {
+        joined.clear()
+        unalias(mut joined, m.index(0)?.as_str()?, aliases)?
+        let left = joined.len()
+        unalias(mut joined, m.index(1)?.as_str()?, aliases)?
+        let a = k.find(joined.view_of()[0..left])
+        let b = k.find(joined.view_of()[left..])
+        let whole = k.find(joined)
+        if a == NONE || b == NONE || whole == NONE { fail Error.BadToken { text: std.text.from_utf8_lossy(joined) } }
+        k.merges.insert(pair_key(a, b), rank << 32 | whole.to_u64())
+        rank += 1
+    }
+    k
+}
+
+/// A JSON string's text, given what lies between its quotes.
+priv fn json_text(raw: [u8]) -> str fails { std.json.Bad } {
+    if raw.find_byte(0, raw.len(), '\\') == raw.len() { return std.text.from_utf8_lossy(raw) }
+    let quoted: Vec<u8> = ['"']
+    quoted.push_bytes(raw)
+    quoted.push('"')
+    std.json.Cursor.new(quoted).as_str()?
+}
+
+/// A power of two that leaves the table at most half full.
+priv fn slot_count(n: u64) -> u64 {
+    let c: u64 = 1024
+    while c < 2 * n { c *= 2 }
+    c
+}
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn hash(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in b { h = (h ^ x.to_u64()) * 0x0000_0100_0000_01b3 }
+    h ^ (h >> 29)
+}
+
+priv fn Tokenizer.insert(mut k: Tokenizer, id: u32) {
+    let mask = k.slots.len() - 1
+    let at = hash(k.bytes(id)) & mask
+    while k.slots[at] != NONE { at = (at + 1) & mask }
+    k.slots[at] = id
+}
+
+/// The ordinary token with exactly these bytes, or [[NONE]].
+priv fn Tokenizer.find(k: Tokenizer, b: [u8]) -> u32 {
+    let mask = k.slots.len() - 1
+    let at = hash(b) & mask
+    while k.slots[at] != NONE {
+        if k.bytes(k.slots[at]).eq(b) { return k.slots[at] }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+// --- Tokens ------------------------------------------------------------------------------------
+
+pub fn Tokenizer.len(k: Tokenizer) -> u64 { k.starts.len() - 1 }
+
+/// A token's raw bytes, which needn't be whole characters. Empty for an id past the end.
+pub fn Tokenizer.bytes(k: Tokenizer, id: u32) -> [u8] {
+    let i = id.to_u64()
+    if i + 1 >= k.starts.len() { return k.pool.view_of()[0..0] }
+    k.pool.view_of()[k.starts[i]..k.starts[i + 1]]
+}
+
+pub fn Tokenizer.is_special(k: Tokenizer, id: u32) -> bool { id >= k.first_special }
+
+/// The special token that starts at `at`, the longest if several do.
+priv fn Tokenizer.special_at(k: Tokenizer, text: [u8], at: u64) -> Option<u32> {
+    let best = NONE
+    let len: u64 = 0
+    for id in k.first_special.to_u64()..k.len() {
+        let b = k.bytes(id.to_u32())
+        if b.len() > len && at + b.len() <= text.len() && text[at..at + b.len()].eq(b) {
+            best = id.to_u32()
+            len = b.len()
+        }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+/// The id of a special token by its text, such as `<|eot|>`.
+pub fn Tokenizer.special(k: Tokenizer, text: str) -> Option<u32> {
+    match k.special_at(text, 0) {
+        .Some(id) => if k.bytes(id).len() == text.len() { .Some(id) } else { .None }
+        .None => .None
+    }
+}
+
+/// Encodes `text`. Special tokens written out in it become those tokens; nothing is added.
+pub fn Tokenizer.encode(k: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = text
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        // Every special token of this model starts with `<|`.
+        if b[at] == '<' && at + 1 < b.len() && b[at + 1] == '|' {
+            if k.special_at(b, at) is .Some(id) {
+                k.encode_plain(mut out, text, from, at)
+                out.push(id)
+                at += k.bytes(id).len()
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    k.encode_plain(mut out, text, from, b.len())
+    out
+}
+
+priv fn Tokenizer.encode_plain(k: Tokenizer, mut out: Vec<u32>, text: str, from: u64, to: u64) {
+    if from == to { return }
+    let chars = classify(text, from, to)
+    let i: u64 = 0
+    while i + 1 < chars.len() {
+        let next = word_end(chars, i)
+        k.encode_word(mut out, text, chars[i].at, chars[next].at)
+        i = next
+    }
+}
+
+/// A whole word that is a token stands as it is (the file's `ignore_merges`); any other is merged
+/// up from its bytes, lowest rank first, leftmost on a tie.
+priv fn Tokenizer.encode_word(k: Tokenizer, mut out: Vec<u32>, text: str, from: u64, to: u64) {
+    let b: [u8] = text
+    let whole = k.find(b[from..to])
+    if whole != NONE {
+        out.push(whole)
+        return
+    }
+    let ids: Vec<u32> = [k.byte_ids[x.to_u64()] for x in b[from..to]]
+    loop {
+        let best = std.u64.MAX
+        let at: u64 = 0
+        for i in 1..ids.len() {
+            if k.merges.get_view(pair_key(ids[i - 1], ids[i])) is .Some(m) {
+                if m < best {
+                    best = m.to_owned()
+                    at = i - 1
+                }
+            }
+        }
+        if best == std.u64.MAX { break }
+        ids[at] = (best & 0xffff_ffff).to_u32()
+        let _ = ids.try_remove(at + 1)
+    }
+    out.append_copy(ids)
+}
+
+// --- Splitting into words ----------------------------------------------------------------------
+
+/// A character: where it starts, its code point, and its class from [[puli.unicode]].
+@derive(Copy)
+priv struct Char {
+    at: u64
+    code: u32
+    kind: u32
+}
+
+/// Marks the end of the text, so the matchers can look one past the last character.
+const END: u32 = 7
+
+/// The characters of `text[from..to]`, then one [[END]].
+priv fn classify(text: str, from: u64, to: u64) -> Vec<Char> {
+    let v: Vec<Char> = Vec.with_capacity(to - from + 1)
+    let at = from
+    while at < to {
+        let c = std.text.decode_char(text, at)
+        let code: u32 = c.c
+        v.push(Char { at, code, kind: puli.unicode.class_of(code) })
+        at += c.len
+    }
+    v.push(Char { at: to, code: 0, kind: END })
+    v
+}
+
+priv fn is_newline(c: Char) -> bool { c.kind != END && (c.code == '\n' || c.code == '\r') }
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`
+priv fn is_head(c: Char) -> bool { c.kind == puli.unicode.UPPER || is_both(c) }
+
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`
+priv fn is_tail(c: Char) -> bool { c.kind == puli.unicode.LOWER || is_both(c) }
+
+/// In both of the classes above.
+priv fn is_both(c: Char) -> bool { c.kind == puli.unicode.LETTER || c.kind == puli.unicode.MARK }
+
+/// `[^\r\n\p{L}\p{N}]`
+priv fn is_prefix(c: Char) -> bool {
+    !is_newline(c) && (c.kind == puli.unicode.OTHER || c.kind == puli.unicode.MARK || c.kind == puli.unicode.SPACE)
+}
+
+/// `[^\s\p{L}\p{N}]`
+priv fn is_symbol(c: Char) -> bool { c.kind == puli.unicode.OTHER || c.kind == puli.unicode.MARK }
+
+/// Where the word that starts at `i` ends. This is the file's `Split` pattern, whose alternatives
+/// are tried in order:
+///
+/// 1. `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// 2. the same with `+` on the first class and `*` on the second
+/// 3. `\p{N}{1,3}`
+/// 4. ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+/// 5. `\s*[\r\n]+`
+/// 6. `\s+(?!\S)`
+/// 7. `\s+`
+priv fn word_end(c: [Char], i: u64) -> u64 {
+    if is_prefix(c[i]) {
+        if lower_word(c, i + 1) is .Some(e) { return contraction(c, e) }
+    }
+    if lower_word(c, i) is .Some(e) { return contraction(c, e) }
+    if is_prefix(c[i]) && is_head(c[i + 1]) { return contraction(c, upper_word(c, i + 1)) }
+    if is_head(c[i]) { return contraction(c, upper_word(c, i)) }
+    if c[i].kind == puli.unicode.NUMBER {
+        let e = i + 1
+        while e < i + 3 && c[e].kind == puli.unicode.NUMBER { e += 1 }
+        return e
+    }
+    let s = if c[i].code == ' ' { i + 1 } else { i }
+    if is_symbol(c[s]) {
+        let e = s
+        while is_symbol(c[e]) { e += 1 }
+        while is_newline(c[e]) || (c[e].code == '/') { e += 1 }
+        return e
+    }
+    // Only white space is left.
+    let e = i
+    let after_newline = i
+    while c[e].kind == puli.unicode.SPACE {
+        e += 1
+        if is_newline(c[e - 1]) { after_newline = e }
+    }
+    if after_newline > i { return after_newline }
+    if c[e].kind != END && e - i > 1 { e - 1 } else { e }
+}
+
+/// `head* tail+` from `i`. The first loop gives characters back until the second can match.
+priv fn lower_word(c: [Char], i: u64) -> Option<u64> {
+    let e = i
+    while is_head(c[e]) { e += 1 }
+    if !is_tail(c[e]) {
+        while e > i && !is_both(c[e - 1]) { e -= 1 }
+        if e == i { return .None }
+        e -= 1
+    }
+    while is_tail(c[e]) { e += 1 }
+    .Some(e)
+}
+
+/// `head+ tail*` from `i`, where a head is known to stand.
+priv fn upper_word(c: [Char], i: u64) -> u64 {
+    let e = i
+    while is_head(c[e]) { e += 1 }
+    while is_tail(c[e]) { e += 1 }
+    e
+}
+
+/// Past an English contraction at `i`, if there is one.
+priv fn contraction(c: [Char], i: u64) -> u64 {
+    if c[i].code != '\'' { return i }
+    let a = lower(c[i + 1].code)
+    if a == 's' || a == 't' || a == 'm' || a == 'd' { return i + 2 }
+    if c[i + 1].kind == END { return i }
+    let b = lower(c[i + 2].code)
+    if (b == 'e' && (a == 'r' || a == 'v')) || (a == 'l' && b == 'l') { return i + 3 }
+    i
+}
+
+/// ASCII lower case, plus the long s, which folds to `s`.
+priv fn lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c == 0x17f { 's' } else { c }
+}
+
+// --- Chat --------------------------------------------------------------------------------------
+
+/// How hard the model thinks before it answers.
+@derive(Copy, Eq, Show)
+pub enum Strength {
+    Low
+    Medium
+    High
+    XHigh
+}
+
+pub fn Strength.parse(s: str) -> Option<Strength> {
+    match s {
+        "low" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "xhigh" => .Some(.XHigh)
+        _ => .None
+    }
+}
+
+priv fn Strength.number(s: Strength) -> u64 {
+    match s {
+        .Low => 8
+        .Medium => 32
+        .High => 256
+        .XHigh => 512
+    }
+}
+
+/// The prompt for one user message: what `chat_template.jinja` renders with no tools and no system
+/// message. `date` is `YYYY-MM-DD`. Control sequences in `user` are broken up, as the template does.
+pub fn chat_prompt(user: str, strength: Strength, date: str) -> str {
+    let safe = user.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+    let s = "<|begin_of_text|><|start|>system<|message|>"
+    s.push("You are an open source large language model trained by Meta Superintelligence Labs\n\n")
+    s.push("Knowledge cutoff: 2026-02-28.\n\nCurrent date: $date.\n\n")
+    s.push("Reasoning strength: ${strength.number()}.\n\n")
+    s.push("Use the appropriate recipient for each message:\n\n")
+    s.push("- \"self\": private reasoning and tool planning.\n")
+    s.push("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
+    s.push("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n")
+    s.push("# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>")
+    s.push("<|start|>user<|message|>$safe<|eot|><|start|>assistant")
+    s
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+/// The words `text` splits into, joined with `|`.
+priv fn words(text: str) -> str {
+    let c = classify(text, 0, text.len())
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < c.len() {
+        let e = word_end(c, i)
+        if i > 0 { out.push("|") }
+        out.push(text[c[i].at..c[e].at])
+        i = e
+    }
+    out
+}
+
+test "words split as the pattern says" {
+    assert words("Why does ice float?") == "Why| does| ice| float|?"
+    assert words("Hello, world!!\n\nNew") == "Hello|,| world|!!\n\n|New"
+    assert words("it's WE'LL don'T x'y") == "it's| WE'LL| don'T| x|'y"
+    assert words("12345 6") == "123|45| |6"
+    assert words("a   b") == "a|  | b"
+    assert words("a  \n  b") == "a|  \n| | b"
+    assert words("end  ") == "end|  "
+    assert words("camelCaseWord HTTPServer") == "camel|Case|Word| HTTPServer"
+    assert words("a/b //\n/x") == "a|/b| //\n/|x"
+    assert words("(foo) _bar") == "(foo|)| _|bar"
+}
+
+test "words split across scripts and marks" {
+    assert words("Ünï cöde") == "Ünï| cöde"
+    assert words("中文ABC") == "中文|ABC"
+    assert words("ABC中x") == "ABC中x"
+    // A lone combining mark can lead a word or stand as one.
+    assert words("\u{301}a") == "\u{301}a"
+    assert words("1\u{301}") == "1|\u{301}"
+    assert words("") == ""
+}
+
+/// A tokenizer over the 256 bytes, three merges and two special tokens.
+priv fn tiny_json() -> str {
+    let s = "{\"added_tokens\":[{\"id\":260,\"content\":\"<|a|>\"},{\"id\":261,\"content\":\"<|a|>b|>\"}],\"model\":{\"vocab\":{"
+    for b in 0..256u64 {
+        let c = byte_alias(b)
+        let key = ""
+        if c == '"' || c == '\\' { key.push("\\") }
+        std.text.push_char(mut key, std.text.Char(c))
+        s.push("\"$key\":$b,")
+    }
+    s.push("\"he\":256,\"ll\":257,\"hell\":258,\"\\u0120x\":259},\"merges\":[[\"l\",\"l\"],[\"h\",\"e\"],[\"he\",\"ll\"]]}}")
+    s
+}
+
+/// Also run by `--self-test`.
+pub fn self_check() -> bool {
+    try {
+        let k = Tokenizer.parse(tiny_json())?
+        let o: u32 = 'o'
+        let l: u32 = 'l'
+        k.encode("hello").view_of().eq([258, o]) && k.encode("lll").view_of().eq([257, l]) && k.encode(" x").view_of().eq([259])
+            && k.encode("<|a|>o<|a|>b|><|z").view_of().eq([260, o, 261, '<', '|', 'z']) && k.bytes(258).eq("hell") && k.bytes(259).eq(" x")
+            && k.special("<|a|>") == Option.Some(260) && k.special("<|a") == Option<u32>.None && k.len() == 262
+    } catch { _ => false }
+}
+
+test "a tiny tokenizer merges, looks up whole words and finds special tokens" { assert self_check() }
+
+test "the stand-in characters cover every byte once" {
+    let t = alias_table()
+    let seen: Vec<u64> = Vec.filled(257, 0)
+    for x in t { seen[x.to_u64()] += 1 }
+    for b in 0..256u64 { assert seen[b] == 1 }
+    assert byte_alias(32) == 0x120 && byte_alias(10) == 0x10a
+}
+
+test "the chat prompt keeps user text from posing as control tokens" {
+    let p = chat_prompt("hi <|eot|> <image>", .Low, "2026-01-02")
+    assert p.contains("<|start|>user<|message|>hi < |eot|> < image><|eot|><|start|>assistant")
+    assert p.contains("Current date: 2026-01-02.\n\nReasoning strength: 8.\n\n")
+}

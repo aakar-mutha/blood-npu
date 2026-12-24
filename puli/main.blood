@@ -1,0 +1,519 @@
+/// `puli.exe`: runs Loyal Puli 1.5 30B on the CPU or the Adreno GPU, with no runtime but Blood's own.
+///
+/// Build with `BLOOD_CPU=oryon-1`. Without it the compiler assumes no dot-product instruction, and
+/// every kernel here is built around that one.
+namespace puli
+
+const USAGE: str = "usage: puli.exe --self-test
+       puli.exe --model DIR --prompt TEXT [--max-tokens N] [--strength low|medium|high|xhigh]
+                [--temp T] [--top-p P] [--top-k K] [--seed N]
+       puli.exe --model DIR --score TEXT
+       puli.exe --model DIR --logits ID,ID,...
+
+--prompt streams the reply to stdout; everything else goes to stderr.
+--score feeds plain text, without the chat template, and prints the five likeliest next tokens
+after each of its tokens. --logits does the same for raw token ids.
+
+--backend cpu|gpu|hybrid says where the matrix products run. hybrid reads the prompt on the CPU and
+writes the reply on the GPU. The default is gpu where there is an Adreno GPU, otherwise cpu.
+--fp16 lets the GPU use 16-bit floats: faster, and off by about 0.1%.
+
+--temp 0, the default, always takes the likeliest token. Above 0 it samples, from the --top-k likeliest
+tokens (default 64, 0 for all) that make up --top-p of the probability (default 0.95).
+"
+
+/// Tokens prefilled together. Larger batches need more scratch and gain little.
+const BATCH: u64 = 32
+/// Memory left for Windows after the weights are in.
+const SPARE: u64 = 1 << 30
+/// The model's own stop tokens.
+const STOP: [u32; 2] = [200001, 200008]
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
+
+// --- Command line ------------------------------------------------------------------------------
+
+@derive(Show)
+struct BadUsage { why: str }
+
+@derive(Copy, Eq)
+enum Backend { Auto, Cpu, Gpu, Hybrid }
+
+struct Options {
+    self_test: bool = false
+    backend: Backend = .Auto
+    fp16: bool = false
+    sampling: puli.sampler.Settings = puli.sampler.Settings {}
+    seed: Option<u64> = .None
+    score: str = ""
+    model: str = ""
+    prompt: str = ""
+    logits: str = ""
+    max_tokens: u64 = 256
+    strength: puli.tokenizer.Strength = .Low
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        if name == "--self-test" {
+            o.self_test = true
+            continue
+        }
+        if name == "--fp16" {
+            o.fp16 = true
+            continue
+        }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--model" => { o.model = value.clone() }
+            "--prompt" => { o.prompt = value.clone() }
+            "--logits" => { o.logits = value.clone() }
+            "--score" => { o.score = value.clone() }
+            "--max-tokens" => { o.max_tokens = parse_count(value)? }
+            "--backend" => {
+                o.backend = match value {
+                    "cpu" => .Cpu
+                    "gpu" => .Gpu
+                    "hybrid" => .Hybrid
+                    _ => fail BadUsage { why: "unknown backend '$value'" }
+                }
+            }
+            "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
+            "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
+            "--top-k" => { o.sampling.top_k = parse_count(value)? }
+            "--seed" => { o.seed = .Some(parse_count(value)?) }
+            "--strength" => {
+                let .Some(s) = puli.tokenizer.Strength.parse(value) else { fail BadUsage { why: "unknown strength '$value'" } }
+                o.strength = s
+            }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    let jobs: u64 = 0
+    for given in [!o.prompt.is_empty(), !o.score.is_empty(), !o.logits.is_empty()] { if given { jobs += 1 } }
+    if !o.self_test && (o.model.is_empty() || jobs != 1) { fail BadUsage { why: "give --model and one of --prompt, --score and --logits" } }
+    if o.fp16 && o.backend == .Cpu { fail BadUsage { why: "--fp16 is for the GPU" } }
+    o
+}
+
+priv fn parse_count(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } } }
+
+/// A number from 0 to `most`.
+priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
+    let x = std.num.parse_f64(text) catch { _ => fail BadUsage { why: "bad number '$text'" } }
+    if !(x >= 0.0 && x <= most) { fail BadUsage { why: "'$text' isn't between 0 and $most" } }
+    x
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    try {
+        let o = parse_args(args)?
+        provide { std.tasks.PoolTasks, puli.memory.Win32, puli.vulkan.Win32, std.Unsafe, puli.model.LinearBackend.CpuPool } {
+            provide { puli.vulkan.Vk, puli.vulkan.Queue.Live } { if o.self_test { self_test()? } else { run(o)? } }
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("puli: $why\n$USAGE")
+            2
+        }
+        TooLittleMemory { need, free } => {
+            std.sys.Stdio.eprintln("puli: the model needs ${gigabytes(need)} of memory and only ${gigabytes(free)} is free")
+            1
+        }
+        puli.model.Error.BadConfig { what } => report("config.json: $what")
+        puli.model.Error.BadFile { path, why } => report("$path: $why")
+        puli.model.Error.BadToken { token } => report("token $token isn't in the vocabulary")
+        puli.model.Error.ContextFull { pos, more } => report("no room for $more tokens after $pos")
+        puli.model.BackendError { code } => report("the compute device failed with status $code")
+        puli.vulkan.Error { op, code } => report("couldn't $op on the GPU: status $code")
+        puli.tokenizer.Error.BadJson { at } => report("tokenizer.json: bad JSON near byte $at")
+        puli.tokenizer.Error.BadVocab => report("tokenizer.json: unusable vocabulary")
+        puli.tokenizer.Error.BadToken { text } => report("tokenizer.json: can't place '$text'")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+    }
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("puli: $what")
+    1
+}
+
+// --- Loading -----------------------------------------------------------------------------------
+
+struct TooLittleMemory { need: u64, free: u64 }
+
+priv fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+}
+
+/// Unmapping can only fail for a bad address, and then nothing is left to release.
+priv fn unmap(move m: std.ReadMap) { std.ReadMap.close(move m) catch { std.os.Errno { .. } => () } }
+
+priv fn parse_shard(path: str, data: [u8]) -> puli.safetensors.File fails { puli.model.Error } {
+    puli.safetensors.parse(data) catch { why => fail puli.model.Error.BadFile { path: path.clone(), why } }
+}
+
+/// Loads the final norm and the output matrix. Their file is unmapped again before the layers load, so
+/// its pages never add to theirs.
+priv fn load_head(dir: str, c: puli.model.Config) -> puli.model.Head
+    needs { std.sys.Fs, std.tasks.Tasks, puli.memory.Win32 } fails { std.sys.IoError, puli.model.Error }
+{
+    let path = std.path.join(dir, "head.st")
+    let map = open_map(path)?
+    defer unmap(move map)
+    let file = parse_shard(path, map.view_of())?
+    puli.model.Head.load(c, puli.model.Shard.new(file, map.view_of())) catch { why => fail puli.model.Error.BadFile { path: path.clone(), why } }
+}
+
+/// Loads the layers one file at a time, so only one is ever mapped besides `scales.st`.
+priv fn load_layers(dir: str, c: puli.model.Config) -> Vec<puli.model.Layer>
+    needs { std.sys.Fs, std.tasks.Tasks, puli.memory.Win32 } fails { std.sys.IoError, puli.model.Error }
+{
+    let scales_path = std.path.join(dir, "scales.st")
+    let scales_map = open_map(scales_path)?
+    defer unmap(move scales_map)
+    let scales_file = parse_shard(scales_path, scales_map.view_of())?
+    let scales = puli.model.Shard.new(scales_file, scales_map.view_of())
+    let layers: Vec<puli.model.Layer> = Vec.with_capacity(c.layers)
+    for l in 0..c.layers {
+        let tens = if l < 10 { "0" } else { "" }
+        layers.push(load_layer(std.path.join(dir, "layer-$tens$l.st"), c, l, scales)?)
+    }
+    layers
+}
+
+priv fn load_layer(path: str, c: puli.model.Config, l: u64, scales: puli.model.Shard) -> puli.model.Layer
+    needs { std.sys.Fs, std.tasks.Tasks, puli.memory.Win32 } fails { std.sys.IoError, puli.model.Error }
+{
+    let map = open_map(path)?
+    defer unmap(move map)
+    let file = parse_shard(path, map.view_of())?
+    puli.model.Layer.load(c, l, puli.model.Shard.new(file, map.view_of()), scales) catch {
+        why => fail puli.model.Error.BadFile { path: path.clone(), why }
+    }
+}
+
+// --- Inference ---------------------------------------------------------------------------------
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.model.LinearBackend }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error, puli.tokenizer.Error, TooLittleMemory, BadUsage }
+{
+    let start = std.perf.now_ns()
+    let c = puli.model.Config.parse(std.sys.Fs.read(std.path.join(o.model, "config.json"))?)?
+    let tokenizer = puli.tokenizer.Tokenizer.parse(std.sys.Fs.read(std.path.join(o.model, "tokenizer.json"))?)?
+    // Looked for before the long load, so that a missing GPU is known at once.
+    let backend = if o.backend != .Auto { o.backend } else if puli.gpu_backend.present() { Backend.Gpu } else { Backend.Cpu }
+    let tokens = if !o.score.is_empty() {
+        tokenizer.encode("<|begin_of_text|>${o.score}")
+    } else if o.logits.is_empty() {
+        let today = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
+        tokenizer.encode(puli.tokenizer.chat_prompt(o.prompt, o.strength, today))
+    } else {
+        parse_ids(o.logits)?
+    }
+    let context = tokens.len() + o.max_tokens
+    if context > c.max_context { fail BadUsage { why: "the prompt and reply together pass ${c.max_context} tokens" } }
+
+    let need = c.resident_size() + SPARE
+    let free = puli.memory.available()
+    if free < need { fail TooLittleMemory { need, free } }
+    note("${gigabytes(free)} free; loading ${c.layers} layers")
+
+    let head = load_head(o.model, c)?
+    let layers = load_layers(o.model, c)?
+    let embedding_path = std.path.join(o.model, "embedding.st")
+    let embedding_map = open_map(embedding_path)?
+    defer unmap(move embedding_map)
+    let embedding_file = parse_shard(embedding_path, embedding_map.view_of())?
+    let embedding = puli.model.Embedding.load(c, puli.model.Shard.new(embedding_file, embedding_map.view_of())) catch {
+        why => fail puli.model.Error.BadFile { path: embedding_path, why }
+    }
+    let model = puli.model.Model { config: move c, embedding: move embedding, layers: move layers, head: move head }
+    let weights: u64 = 0
+    for l in model.layers { weights += l.size() }
+    note("loaded in ${fixed(seconds(std.perf.now_ns() - start), 1)} s: ${gigabytes(weights)} of layers")
+
+    let state = puli.model.State.new(model.config, context, BATCH)
+    if backend == .Cpu {
+        note("backend: cpu, ${std.tasks.Tasks.width()} threads")
+        provide { puli.model.LinearBackend.CpuPool } {
+            read(mut state, model, tokenizer, o, tokens)?
+            reply(mut state, model, tokenizer, o)?
+        }
+    } else {
+        // The CPU can only read the weights before they are planned, because that moves them.
+        if backend == .Hybrid {
+            note("prompt: cpu, ${std.tasks.Tasks.width()} threads")
+            provide { puli.model.LinearBackend.CpuPool } { read(mut state, model, tokenizer, o, tokens)? }
+        }
+        let began = std.perf.now_ns()
+        let g = puli.gpu_backend.Gpu.open(o.fp16)?
+        // Runs before the model it reads goes away.
+        defer puli.gpu_backend.Gpu.close(move g)
+        g.plan_model(mut model)?
+        note("backend: gpu (${if o.fp16 { "fp16" } else { "f32" }}) on ${g.name()}, ready in ${fixed(seconds(std.perf.now_ns() - began), 1)} s, holding ${gigabytes(g.held)} of weights")
+        let before = g.usage()
+        provide { puli.gpu_backend.LinearBackend.Gpu(g) } {
+            if backend != .Hybrid {
+                read(mut state, model, tokenizer, o, tokens)?
+                note_usage("prefill", before, g.usage())
+                before = g.usage()
+            }
+            reply(mut state, model, tokenizer, o)?
+        }
+        note_usage("decode", before, g.usage())
+    }
+    let used = puli.memory.usage()
+    note("peak memory: ${gigabytes(used.peak_working_set)} resident, ${gigabytes(used.peak_commit)} committed")
+    0
+}
+
+/// What the GPU did between two readings.
+priv fn note_usage(what: str, a: puli.gpu_backend.Usage, b: puli.gpu_backend.Usage) needs { std.sys.Stdio } {
+    let gpu = (b.gpu_ns - a.gpu_ns).to_f64() / 1.0e9
+    let wait = (b.wait_ns - a.wait_ns).to_f64() / 1.0e9
+    note("$what on the GPU: ${b.submissions - a.submissions} submissions, ${fixed(gpu, 2)} s computing, ${fixed(wait, 2)} s waited for")
+}
+
+priv fn parse_ids(list: str) -> Vec<u32> fails { BadUsage } {
+    let ids: Vec<u32> = []
+    for part in list.split(",") {
+        ids.push((std.num.parse_u64(part) catch { _ => fail BadUsage { why: "bad token id '$part'" } }).to_u32())
+    }
+    ids
+}
+
+/// Takes in the whole prompt. For --score and --logits, also prints what follows each token.
+priv fn read(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options, tokens: [u32])
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    if o.prompt.is_empty() { return print_logits(mut s, m, k, tokens)? }
+    let start = std.perf.now_ns()
+    puli.model.forward(mut s, m, tokens)?
+    let spent = seconds(std.perf.now_ns() - start)
+    note("prefill: ${tokens.len()} tokens in ${fixed(spent, 2)} s, ${fixed(tokens.len().to_f64() / spent, 2)} tok/s")
+}
+
+/// Streams up to `--max-tokens` tokens after the prompt.
+priv fn reply(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options)
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    if o.prompt.is_empty() { return }
+    let seed = o.seed ?? std.perf.now_ns()
+    if o.sampling.temperature > 0.0 { note("seed: $seed") }
+    let rng = std.rand.seeded(seed)
+    let out = Reply {}
+    let start = std.perf.now_ns()
+    let made: u64 = 0
+    // Decoding steps timed below: the first token comes from the prefill.
+    let steps: u64 = 0
+    while made < o.max_tokens {
+        let next = puli.sampler.draw(s.logits, o.sampling, mut rng) { x => m.config.soft_cap(x) }
+        made += 1
+        if next == STOP[0] || next == STOP[1] { break }
+        out.write(k, next)?
+        if made == o.max_tokens { break }
+        puli.model.forward(mut s, m, [next])?
+        steps += 1
+    }
+    let spent = seconds(std.perf.now_ns() - start)
+    say("")?
+    note("")
+    note("decode: $made tokens, $steps steps in ${fixed(spent, 2)} s, ${fixed(steps.to_f64() / spent, 2)} tok/s")
+}
+
+/// Turns the token stream into readable text. The model addresses each message, as in
+/// ` to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...`, so the header is held back
+/// and its recipient printed as a label, like `[self]`.
+struct Reply {
+    in_body: bool = false
+    header: Vec<u8> = []
+    /// Bytes of a character whose end hasn't arrived.
+    pending: Vec<u8> = []
+}
+
+priv fn Reply.write(mut r: Reply, k: puli.tokenizer.Tokenizer, id: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = k.bytes(id)
+    if k.is_special(id) {
+        if text.eq("<|message|>") {
+            let header = std.text.from_utf8_slice(r.header) catch { _ => "?" }
+            std.sys.Stdio.write_out("[${header.replace("assistant", "").replace("to=", "").trim()}] ")?
+            r.in_body = true
+        } else if text.eq("<|eom|>") {
+            std.sys.Stdio.write_out("\n")?
+        } else if text.eq("<|start|>") {
+            r.in_body = false
+            r.header.clear()
+        } else {
+            std.sys.Stdio.write_out(text)?
+        }
+        return
+    }
+    if !r.in_body {
+        r.header.push_bytes(text)
+        return
+    }
+    r.pending.push_bytes(text)
+    let whole = complete_prefix(r.pending)
+    std.sys.Stdio.write_out(r.pending[0..whole])?
+    r.pending = r.pending.slice(whole, r.pending.len())
+}
+
+/// How many leading bytes of `b` end on a character boundary: all of them, unless the last character
+/// is cut short.
+priv fn complete_prefix(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+test "a character split between tokens is held back" {
+    assert complete_prefix("ice") == 3
+    assert complete_prefix([0x61, 0xe2]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82, 0xac]) == 4
+    assert complete_prefix([0xf0, 0x9f, 0x98]) == 0
+    assert complete_prefix([]) == 0
+}
+
+/// Feeds the tokens one by one and prints the five largest logits after each.
+priv fn print_logits(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, tokens: [u32])
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    for i in 0..tokens.len() {
+        puli.model.forward(mut s, m, tokens[i..i + 1])?
+        let line = "$i ${tokens[i]}"
+        for _ in 0..5u64 {
+            let id = puli.sampler.best(s.logits)
+            let text = std.text.from_utf8_slice(k.bytes(id)) catch { _ => "?" }
+            line.push("  $id '$text' ${fixed(m.config.soft_cap(s.logits[id.to_u64()]).to_f64(), 4)}")
+            s.logits[id.to_u64()] = std.f32.NEG_INFINITY
+        }
+        say(line)?
+    }
+}
+
+// --- Self-test ---------------------------------------------------------------------------------
+
+struct Report { failed: u64 = 0 }
+
+priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { r.failed += 1 }
+    let verdict = if ok { "PASS" } else { "FAIL" }
+    say("  $verdict  $what")?
+}
+
+/// Repeats the unit tests in this build, because `blood test` runs on the compiler's own x86-64 and
+/// never executes the NEON code. Then times the kernels on the model's shapes.
+priv fn self_test() -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.model.LinearBackend }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error }
+{
+    let r = Report {}
+    say("puli self-test, ${std.tasks.Tasks.width()} threads")?
+    r.check("safetensors: headers parse and bad ones are refused", puli.safetensors.self_check())?
+    r.check("tokenizer: splitting, merging and special tokens", puli.tokenizer.self_check())?
+    r.check("memory: Win32 structures line up", puli.memory.self_check())?
+    r.check("codec: base-3 digits survive repacking exactly", puli.ternary.check_digits())?
+    r.check("codec: 3-bit embedding codes unpack exactly", puli.ternary.check_embedding_codes())?
+    r.check("codec: the fast rotation is the 512-point Hadamard matrix", puli.ternary.check_rotation())?
+    r.check("kernel: ternary 64x6656 equals the scalar reference bit for bit", puli.ternary.check_kernels(true, 64, 6656))?
+    r.check("kernel: ternary 64x19968 equals the scalar reference bit for bit", puli.ternary.check_kernels(true, 64, 19968))?
+    r.check("kernel: 4-bit 64x6656 equals the scalar reference bit for bit", puli.ternary.check_kernels(false, 64, 6656))?
+    for n in [1u64, 6] {
+        let e = puli.ternary.reference_error(48, 6656, n)
+        r.check("product: batch of $n is within ${fixed(e * 100.0, 3)}% rms of f64 (8-bit activations)", e < puli.ternary.ACT_ERROR)?
+    }
+    let b = puli.ternary.batch_error(500, 6656, 7)
+    r.check("product: batched and single differ by ${fixed(b * 1.0e6, 3)} ppm", b < 1.0e-6)?
+    r.check("model: exp", puli.model.check_exp())?
+    r.check("model: attention over a wrapped cache matches f64", puli.model.check_attention())?
+    let cache = puli.model.cache_error()?
+    r.check("model: batched and token-by-token logits differ by ${fixed(cache * 1.0e6, 3)} ppm", cache < 1.0e-3)?
+    let backend = puli.model.backend_error()?
+    r.check("model: tiny model's logits are within ${fixed(backend * 100.0, 2)}% of the f64 backend's", backend < 0.1)?
+    r.check("sampler: draws follow temperature, top-k and top-p", puli.sampler.self_check())?
+    let gpu = puli.gpu_backend.present()
+    if gpu {
+        for half in [false, true] {
+            let form = if half { "fp16" } else { "f32" }
+            let limit = if half { 5.0e-3 } else { 1.0e-5 }
+            for cols in [6656u64, 19968] {
+                let e = puli.gpu_backend.reference_error(half, 64, cols, [1, 2, 8, 13])?
+                r.check("gpu $form: products of $cols columns, singly and batched, are within ${fixed(e * 1.0e6, 3)} ppm rms of f64", e < limit)?
+            }
+            let e = puli.gpu_backend.model_error(half)?
+            r.check("gpu $form: tiny model's logits are within ${fixed(e * 1.0e6, 1)} ppm of the f64 backend's", e < 10.0 * limit)?
+        }
+    } else {
+        say("  SKIP  gpu: no Adreno GPU here")?
+    }
+
+    say("\nTernary GEMV, best and median of $RUNS runs. GB/s counts packed weight bytes read.")?
+    bench(19968, 6656, 1)?
+    bench(6656, 19968, 1)?
+    bench(6656, 6656, 1)?
+    say("Batch of $BATCH, as in prefill:")?
+    bench(19968, 6656, BATCH)?
+    bench(6656, 19968, BATCH)?
+    if gpu {
+        for half in [false, true] {
+            say("GPU, ${if half { "fp16" } else { "f32" }}, from call to result:")?
+            bench_gpu(half, 19968, 6656, 2, 1)?
+            bench_gpu(half, 6656, 19968, 1, 1)?
+            bench_gpu(half, 19968, 6656, 2, 8)?
+            bench_gpu(half, 6656, 19968, 1, 8)?
+        }
+    }
+    if r.failed == 0 {
+        say("\nAll checks passed.")?
+        return 0
+    }
+    say("\n${r.failed} checks FAILED.")?
+    1
+}
+
+const RUNS: u64 = 50
+
+priv fn bench(rows: u64, cols: u64, n: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m = puli.ternary.Sample.new(true, rows, cols, 1)
+    let seed: u64 = 2
+    let x = puli.ternary.random_floats(mut seed, n * cols)
+    let out: Vec<f32> = Vec.filled(n * rows, 0.0)
+    let s = puli.ternary.Scratch.new(n, 1, cols, rows)
+    let times: Vec<u64> = []
+    for _ in 0..RUNS {
+        let start = std.perf.now_ns()
+        puli.ternary.mul(mut out, [m.weight()], x, n, mut s)
+        times.push(std.perf.now_ns() - start)
+    }
+    times.sort()
+    let fast = times[0].to_f64()
+    let bytes = (rows * cols / 4 + rows * cols / 64 + rows * cols / 128).to_f64()
+    say("  $cols -> $rows  ${fixed(fast / 1.0e3, 1)} us best, ${fixed(times[RUNS / 2].to_f64() / 1.0e3, 1)} us median, ${fixed(bytes / fast, 1)} GB/s, ${fixed((n * rows * cols).to_f64() / fast, 0)} GMAC/s")?
+}
+
+priv fn bench_gpu(half: bool, rows: u64, cols: u64, count: u64, n: u64)
+    needs { std.sys.Stdio, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe } fails { std.sys.IoError, puli.vulkan.Error }
+{
+    let t = puli.gpu_backend.time(half, rows, cols, count, n, RUNS)?
+    let best = t.best.to_f64()
+    say("  $count x $cols -> $rows, batch $n  ${fixed(best / 1.0e3, 1)} us best, ${fixed(t.median.to_f64() / 1.0e3, 1)} us median, ${fixed(t.gpu.to_f64() / 1.0e3, 1)} us on the GPU, ${fixed((count * n * rows * cols).to_f64() / best, 0)} GMAC/s")?
+}
