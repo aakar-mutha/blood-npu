@@ -1,0 +1,527 @@
+/// `dory2.exe`: runs Nemotron Labs Dory 2.0 4B from a GGUF file on the CPU, with no runtime but Blood's own.
+///
+/// Build with `BLOOD_CPU=oryon-1`. Without it the compiler assumes no dot-product instruction, and
+/// every kernel here is built around that one.
+namespace dory2
+
+const USAGE: str = "usage: dory2.exe --inspect FILE.gguf
+       dory2.exe --self-test
+       dory2.exe --model FILE.gguf --prompt TEXT [--loops 1..4] [--max-tokens N] [--no-think] [--raw]
+                 [--temp T] [--top-p P] [--top-k K] [--seed N]
+       dory2.exe --model FILE.gguf --prompt TEXT --bench [--max-tokens N]
+       dory2.exe --model FILE.gguf --prompt TEXT --top [--loops 1..4]
+
+--prompt streams the reply to stdout; everything else goes to stderr.
+--loops says how often the middle block runs. More loops are slower and more accurate. The default is
+the file's own setting.
+--no-think closes the model's reasoning before it starts. --raw continues the text as it is, without the
+chat format.
+--bench writes the reply at 1 loop, then at 4, and compares their speeds.
+--top prints the five likeliest next tokens after each token of the prompt.
+
+--temp 0, the default, always takes the likeliest token. Above 0 it samples, from the --top-k likeliest
+tokens (default 0, for all) that make up --top-p of the probability (default 0.95).
+"
+
+/// Tokens prefilled together. Larger batches need more scratch and gain little.
+const BATCH: u64 = 32
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+priv fn megabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e6, 1)} MB" }
+priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
+
+/// `text` with spaces after it up to `width`.
+priv fn padded(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+// --- Command line ------------------------------------------------------------------------------
+
+@derive(Show)
+struct BadUsage { why: str }
+
+struct Options {
+    self_test: bool = false
+    bench: bool = false
+    raw: bool = false
+    top: bool = false
+    think: bool = true
+    sampling: dory2.sampler.Settings = dory2.sampler.Settings { top_k: 0 }
+    seed: Option<u64> = .None
+    inspect: str = ""
+    model: str = ""
+    prompt: str = ""
+    max_tokens: u64 = 256
+    /// 0 for the file's own.
+    loops: u64 = 0
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        let flag = true
+        match name {
+            "--self-test" => { o.self_test = true }
+            "--bench" => { o.bench = true }
+            "--raw" => { o.raw = true }
+            "--top" => { o.top = true }
+            "--no-think" => { o.think = false }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--inspect" => { o.inspect = value.clone() }
+            "--model" => { o.model = value.clone() }
+            "--prompt" => { o.prompt = value.clone() }
+            "--max-tokens" => { o.max_tokens = parse_count(value)? }
+            "--loops" => {
+                o.loops = parse_count(value)?
+                if o.loops == 0 { fail BadUsage { why: "--loops starts at 1" } }
+            }
+            "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
+            "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
+            "--top-k" => { o.sampling.top_k = parse_count(value)? }
+            "--seed" => { o.seed = .Some(parse_count(value)?) }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    if !o.self_test && o.inspect.is_empty() && (o.model.is_empty() || o.prompt.is_empty()) {
+        fail BadUsage { why: "give --inspect, --self-test, or --model and --prompt" }
+    }
+    o
+}
+
+priv fn parse_count(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } } }
+
+/// A number from 0 to `most`.
+priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
+    let x = std.num.parse_f64(text) catch { _ => fail BadUsage { why: "bad number '$text'" } }
+    if !(x >= 0.0 && x <= most) { fail BadUsage { why: "'$text' isn't between 0 and $most" } }
+    x
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    try {
+        let o = parse_args(args)?
+        provide { std.tasks.PoolTasks, dory2.memory.Win32, dory2.model.LinearBackend.CpuPool } {
+            if o.self_test { self_test()? } else if !o.inspect.is_empty() { inspect(o.inspect)? } else { run(o)? }
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("dory2: $why\n$USAGE")
+            2
+        }
+        dory2.gguf_mmap.Error.BadOffset { tensor } => report("the file ends before tensor $tensor does: it is damaged, or still downloading")
+        dory2.gguf_mmap.Error.Truncated { at, .. } => report("the file ends at byte $at, inside its header: it is damaged, or still downloading")
+        dory2.gguf_mmap.Error.BadMagic => report("this isn't a GGUF file")
+        dory2.gguf_mmap.Error.BadKey { key } => report("this engine can't run a file whose $key is missing or has this value")
+        dory2.gguf_mmap.Error.MissingKey { key } => report("the file has no $key")
+        dory2.gguf_mmap.Error.MissingTensor { name } => report("the file has no tensor $name")
+        dory2.gguf_mmap.Error.BadTensor { name, why } => report("tensor $name $why")
+        dory2.tokenizer.Error.BadKey { key } => report("no usable $key")
+        dory2.tokenizer.Error.BadVocab => report("the vocabulary lacks some single bytes")
+        dory2.tokenizer.Error.BadToken { text } => report("the tokenizer can't place '$text'")
+        dory2.model.Error.BadToken { token } => report("token $token isn't in the vocabulary")
+        dory2.model.Error.ContextFull { pos, more } => report("no room for $more tokens after $pos")
+        dory2.model.BackendError { code } => report("the compute device failed with status $code")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+        // The rest are the ways a GGUF header can be malformed.
+        e => report("bad GGUF file: $e")
+    }
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("dory2: $what")
+    1
+}
+
+// --- Inspection --------------------------------------------------------------------------------
+
+/// Prints the file's settings, metadata and tensors.
+priv fn inspect(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.tokenizer.Error }
+{
+    let map = dory2.gguf_mmap.open_map(path)?
+    defer dory2.gguf_mmap.close_map(move map)
+    let data = map.view_of()
+    let g = dory2.gguf_mmap.parse(data)?
+    say("$path\nGGUF v${g.version}, ${gigabytes(data.len())}, ${g.tensor_count()} tensors, ${g.metadata_kv_count()} metadata keys, data from byte ${g.data_offset}, aligned to ${g.alignment}")?
+
+    let c = g.config(data)?
+    say("\nArchitecture")?
+    say("  width ${c.dim}, MLP ${c.hidden}, vocabulary ${c.vocab}, trained context ${c.context}, norm epsilon ${fixed(c.norm_eps.to_f64(), 6)}")?
+    say("  ${c.layers} sublayers: ${c.count(.Gdp)} gated delta product (M), ${c.count(.Attention)} attention (*), ${c.count(.Mlp)} MLP (-)")?
+    let blocks = [("input block, once", 0u64, c.input), ("recurrent block, once per loop", c.input, c.recurrent), ("output block, once", c.input + c.recurrent, c.output)]
+    for (what, from, count) in blocks {
+        let line = ""
+        for l in from..from + count { line.push(match c.pattern[l] { .Gdp => "M", .Attention => "*", .Mlp => "-" }) }
+        say("    ${padded(line, 26)} $what")?
+    }
+    say("  loops: ${c.loops} by default, up to ${c.max_loops}; condition ${c.cond}, adapter rank ${c.rank}, input mixing ${if c.input_mixing { "on" } else { "off" }}")?
+    say("  gated delta product: ${c.value_heads} value heads of ${c.value_dim}, ${c.key_heads} key heads of ${c.key_dim}, ${c.steps} Householder steps, convolution over ${c.conv}")?
+    say("  attention: ${c.heads} heads of ${c.head_dim}, ${c.kv_heads} key/value heads, no positions, ${if c.kv_per_loop { "a cache per loop" } else { "one cache for all loops" }}")?
+
+    say("\nMetadata")?
+    for kv in g.kvs { say("  ${padded(std.text.from_utf8_lossy(kv.key.bytes(data)), 42)} ${shown(kv.value, data)}")? }
+
+    let k = dory2.tokenizer.Tokenizer.load(g, data)?
+    say("\nTokenizer: ${k.len()} tokens, ${k.special_count()} of them special, ${k.merge_count()} merges, ${if k.scores.is_empty() { "no" } else { "with" }} scores")?
+    for (name, id) in [("start", k.bos), ("end", k.eos)] {
+        if id is .Some(t) { say("  $name of sequence: $t ${std.text.from_utf8_lossy(k.bytes(t))}")? }
+    }
+
+    say("\nTensor formats")?
+    let done: Vec<dory2.gguf_mmap.GgmlType> = []
+    for t in g.tensors {
+        let seen = false
+        for d in done { if d == t.ggml_type { seen = true } }
+        if seen { continue }
+        done.push(t.ggml_type)
+        let (count, elements, bytes) = (0u64, 0u64, 0u64)
+        for u in g.tensors {
+            if u.ggml_type != t.ggml_type { continue }
+            count += 1
+            elements += u.n_elements()
+            bytes += u.n_bytes
+        }
+        say("  ${padded(bare("${t.ggml_type}"), 6)} $count tensors, ${fixed(elements.to_f64() / 1.0e6, 1)} M values, ${megabytes(bytes)}")?
+    }
+
+    let m = dory2.model.Model.load(g, data)?
+    say("\nEvery tensor the engine needs is there, in a format it can run. Weights read per decoded token:")?
+    for loops in 1..c.max_loops + 1 { say("  $loops loops: ${gigabytes(m.bytes_per_token(loops))}")? }
+
+    say("\nTensors")?
+    for t in g.tensors {
+        let dims = "${t.dims[0]}"
+        for d in 1..4u64 { if t.dims[d] > 1 { dims.push(" x ${t.dims[d]}") } }
+        say("  ${padded(std.text.from_utf8_lossy(t.name.bytes(data)), 34)} ${padded(bare("${t.ggml_type}"), 6)} ${padded(dims, 16)} ${t.n_bytes} bytes at ${t.offset}")?
+    }
+    0
+}
+
+/// An enum value without its type's name.
+priv fn bare(shown: str) -> str {
+    let parts = shown.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// A metadata value on one line, long ones cut short.
+priv fn shown(v: dory2.gguf_mmap.Value, data: [u8]) -> str {
+    match v {
+        .Str(s) => {
+            let text = std.text.from_utf8_lossy(s.bytes(data)[0..std.num.min(s.len, 72)]).replace("\n", "\\n")
+            if s.len > 72 { "\"$text\"... (${s.len} bytes)" } else { "\"$text\"" }
+        }
+        .Array(a) => "${a.count} x ${bare("${a.elem}")}"
+        .Bool(b) => "$b"
+        .F32(_) | .F64(_) => fixed(v.as_f64() ?? 0.0, 6)
+        .I8(x) => "$x"
+        .I16(x) => "$x"
+        .I32(x) => "$x"
+        .I64(x) => "$x"
+        .U8(_) | .U16(_) | .U32(_) | .U64(_) => "${v.as_u64() ?? 0}"
+    }
+}
+
+// --- Inference ---------------------------------------------------------------------------------
+
+priv fn run(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
+    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, BadUsage }
+{
+    let start = std.perf.now_ns()
+    let map = dory2.gguf_mmap.open_map(o.model)?
+    defer dory2.gguf_mmap.close_map(move map)
+    let data = map.view_of()
+    let g = dory2.gguf_mmap.parse(data)?
+    let m = dory2.model.Model.load(g, data)?
+    let k = dory2.tokenizer.Tokenizer.load(g, data)?
+    if o.loops > m.config.max_loops { fail BadUsage { why: "this model runs at most ${m.config.max_loops} loops" } }
+    let free = dory2.memory.available()
+    if free < data.len() { note("warning: only ${gigabytes(free)} of memory is free for ${gigabytes(data.len())} of weights; Windows will reread them from disk") }
+    let _ = dory2.gguf_mmap.warm(data).black_box()
+    note("loaded ${gigabytes(data.len())} in ${fixed(seconds(std.perf.now_ns() - start), 1)} s, ${std.tasks.Tasks.width()} threads")
+
+    let tokens: Vec<u32> = []
+    if o.raw || o.top { k.encode(mut tokens, o.prompt) } else { tokens = k.chat(o.prompt, o.think)? }
+    if tokens.len() + o.max_tokens > m.config.context { fail BadUsage { why: "the prompt and reply together pass ${m.config.context} tokens" } }
+    let runs: Vec<u64> = if o.bench { [1, m.config.max_loops] } else if o.loops > 0 { [o.loops] } else { [m.config.loops] }
+    let speeds: Vec<Speed> = []
+    for loops in runs {
+        note("")
+        if o.top { top(m, k, tokens, loops)? } else { speeds.push(reply(m, k, o, tokens, loops)?) }
+    }
+    if o.bench {
+        note("\nloops  prefill tok/s  decode tok/s  weights read/token  effective bandwidth")
+        for s in speeds {
+            let bytes = m.bytes_per_token(s.loops)
+            note("  ${padded("${s.loops}", 5)}${padded(fixed(s.prefill, 1), 15)}${padded(fixed(s.decode, 2), 14)}${padded(gigabytes(bytes), 20)}${fixed(bytes.to_f64() * s.decode / 1.0e9, 1)} GB/s")
+        }
+    }
+    let used = dory2.memory.usage()
+    note("peak memory: ${gigabytes(used.peak_working_set)} resident with the mapped weights, ${gigabytes(used.peak_commit)} committed")
+    0
+}
+
+@derive(Copy)
+struct Speed { loops: u64, prefill: f64, decode: f64 }
+
+/// Reads the prompt and streams the reply.
+priv fn reply(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, tokens: [u32], loops: u64) -> Speed
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.model.Error, dory2.model.BackendError }
+{
+    let start = std.perf.now_ns()
+    let s = dory2.model.State.new(m, loops, tokens.len() + o.max_tokens, BATCH)
+    let (recurrent, cache) = s.memory_size()
+    note("$loops loops: ${megabytes(recurrent)} of recurrent state, ${megabytes(cache)} of attention cache for ${s.context} tokens, ready in ${fixed(seconds(std.perf.now_ns() - start), 2)} s")
+    let began = std.perf.now_ns()
+    dory2.model.forward(mut s, m, tokens)?
+    let read = seconds(std.perf.now_ns() - began)
+    let seed = o.seed ?? std.perf.now_ns()
+    if o.sampling.temperature > 0.0 { note("seed: $seed") }
+    let rng = std.rand.seeded(seed)
+    let out = Text {}
+    let written = std.perf.now_ns()
+    let made: u64 = 0
+    // Decoding steps timed below: the first token comes from the prefill.
+    let steps: u64 = 0
+    let allocs: u64 = 0
+    while made < o.max_tokens {
+        let next = dory2.sampler.draw(s.logits, o.sampling, mut rng) { x => x }
+        made += 1
+        if k.is_stop(next) { break }
+        out.write(k.bytes(next))?
+        if made == o.max_tokens { break }
+        let before = std.perf.heap_allocs()
+        dory2.model.forward(mut s, m, [next])?
+        allocs += std.perf.heap_allocs() - before
+        steps += 1
+    }
+    let spent = seconds(std.perf.now_ns() - written)
+    say("")?
+    let speed = Speed { loops, prefill: tokens.len().to_f64() / read, decode: steps.to_f64() / spent }
+    note("prefill: ${tokens.len()} tokens in ${fixed(read, 2)} s, ${fixed(speed.prefill, 1)} tok/s")
+    note("decode: $made tokens, $steps steps in ${fixed(spent, 2)} s, ${fixed(speed.decode, 2)} tok/s, $allocs heap allocations in the forward passes")
+    speed
+}
+
+/// Writes tokens as they come, holding back a character whose end hasn't arrived.
+struct Text { pending: Vec<u8> = [] }
+
+priv fn Text.write(mut r: Text, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    r.pending.push_bytes(bytes)
+    let whole = complete_prefix(r.pending)
+    std.sys.Stdio.write_out(r.pending[0..whole])?
+    r.pending = r.pending.slice(whole, r.pending.len())
+}
+
+/// How many leading bytes of `b` end on a character boundary: all of them, unless the last character
+/// is cut short.
+priv fn complete_prefix(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+test "a character split between tokens is held back" {
+    assert complete_prefix("ice") == 3
+    assert complete_prefix([0x61, 0xe2]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82, 0xac]) == 4
+    assert complete_prefix([0xf0, 0x9f, 0x98]) == 0
+    assert complete_prefix([]) == 0
+}
+
+/// Feeds the tokens one by one and prints the five largest logits after each.
+priv fn top(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, tokens: [u32], loops: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.model.Error, dory2.model.BackendError }
+{
+    let s = dory2.model.State.new(m, loops, tokens.len() + 1, 1)
+    for i in 0..tokens.len() {
+        dory2.model.forward(mut s, m, tokens[i..i + 1])?
+        let line = "$i ${tokens[i]} '${std.text.from_utf8_lossy(k.bytes(tokens[i]))}' ->"
+        for _ in 0..5u64 {
+            let id = dory2.sampler.best(s.logits)
+            line.push("  $id '${std.text.from_utf8_lossy(k.bytes(id))}' ${fixed(s.logits[id.to_u64()].to_f64(), 3)}")
+            s.logits[id.to_u64()] = std.f32.NEG_INFINITY
+        }
+        say(line)?
+    }
+}
+
+// --- Self-test ---------------------------------------------------------------------------------
+
+struct Report { failed: u64 = 0 }
+
+priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { r.failed += 1 }
+    say("  ${if ok { "PASS" } else { "FAIL" }}  $what")?
+}
+
+/// The real model's recurrent mixer.
+const FULL: dory2.gdp.Shape = dory2.gdp.Shape { heads: 96, rows: 32, keys: 8, steps: 3, eps: 1.0e-5 }
+
+/// Repeats the unit tests in this build, because `blood test` runs on the compiler's own x86-64 and
+/// never executes the NEON code. Then times the model's own shapes.
+priv fn self_test() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
+    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    let r = Report {}
+    say("dory2 self-test, ${std.tasks.Tasks.width()} threads")?
+    for f in [dory2.kernels.Form.Q8_0, .Q4_0, .Q4_K] {
+        r.check("kernel ${f.name()}: SDOT rows equal the format's definition", dory2.kernels.check_exact(f))?
+    }
+    for f in dory2.kernels.FORMS {
+        for n in [1u64, 6] {
+            let e = dory2.kernels.mul_error(f, 48, 3072, n)
+            r.check("product ${f.name()}: batch of $n is within ${fixed(e * 1.0e6, 2)} ppm rms of f64", e < f.tolerance())?
+        }
+    }
+    let pieces = dory2.gdp.pieces_error()
+    r.check("pieces: relu2, SiLU, exp, RMS norm and modulation are within ${fixed(pieces * 1.0e6, 2)} ppm of f64", pieces < 1.0e-5)?
+    let wr = dory2.gdp.write_read_error()
+    r.check("gated delta product: a full write along a key reads back within ${fixed(wr * 1.0e6, 2)} ppm", wr < 1.0e-4)?
+    let single = dory2.gdp.step_error(FULL, [1, 1, 1, 1, 1])
+    r.check("gated delta product: token by token at full size, within ${fixed(single * 1.0e6, 2)} ppm of f64", single < 2.0e-4)?
+    let mixed = dory2.gdp.step_error(FULL, [5, 1, 2])
+    r.check("gated delta product: in batches at full size, within ${fixed(mixed * 1.0e6, 2)} ppm of f64", mixed < 2.0e-4)?
+    let whole = dory2.model.definition_error()?
+    r.check("model: loops, conditions, adapters and attention are within ${fixed(whole * 1.0e6, 2)} ppm of f64 at 1 to 4 loops", whole < 1.0e-4)?
+    let batch = std.num.max(dory2.model.batch_error(.Q8_0)?, dory2.model.batch_error(.F32)?)
+    r.check("model: batched and token-by-token logits differ by ${fixed(batch * 1.0e6, 2)} ppm", batch < 1.0e-6)?
+    let backend = dory2.model.backend_error(.Q8_0)?
+    r.check("model: Q8_0 logits are within ${fixed(backend * 100.0, 2)}% of the f64 backend's", backend < 0.1)?
+    r.check("tokenizer: splitting, merging and the chat format", dory2.tokenizer.self_check())?
+    r.check("sampler: draws follow temperature, top-k and top-p", dory2.sampler.self_check())?
+    r.check("memory: Win32 structures line up", dory2.memory.self_check())?
+
+    say("\nQ8_0 products, best and median of $RUNS runs. GB/s counts weight bytes read.")?
+    let shapes = [("GDP projections", 14720u64, 3072u64), ("GDP output", 3072, 3072), ("MLP up", 12288, 3072), ("MLP down", 3072, 12288), ("adapter down", 256, 3072), ("adapter up", 3072, 256), ("output", 131072, 3072)]
+    for (name, rows, cols) in shapes { bench(name, rows, cols, 1)? }
+    say("Batch of $BATCH, as in prefill:")?
+    for (name, rows, cols) in shapes[0..4] { bench(name, rows, cols, BATCH)? }
+
+    say("\nGated delta product without its projections:")?
+    bench_gdp(1)?
+    bench_gdp(BATCH)?
+    bench_loops()?
+    if r.failed == 0 {
+        say("\nAll checks passed.")?
+        return 0
+    }
+    say("\n${r.failed} checks FAILED.")?
+    1
+}
+
+const RUNS: u64 = 40
+
+priv fn bench(name: str, rows: u64, cols: u64, n: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seed: u64 = 2
+    let data = dory2.kernels.random_matrix(.Q8_0, rows, cols, 1.0, mut seed)
+    let w = dory2.kernels.Weight { form: .Q8_0, rows, cols, data: data.view_of() }
+    let x = dory2.kernels.random_floats(mut seed, n * cols, 1.0)
+    let out: Vec<f32> = Vec.filled(n * rows, 0.0)
+    let s = dory2.kernels.Scratch.new(n, cols, rows)
+    let times: Vec<u64> = []
+    for _ in 0..RUNS {
+        let start = std.perf.now_ns()
+        dory2.kernels.mul(mut out, [w], x, n, mut s)
+        times.push(std.perf.now_ns() - start)
+    }
+    times.sort()
+    let fast = times[0].to_f64()
+    say("  ${padded(name, 16)} ${padded("$cols -> $rows", 15)} ${fixed(fast / 1.0e3, 1)} us best, ${fixed(times[RUNS / 2].to_f64() / 1.0e3, 1)} us median, ${fixed(data.len().to_f64() / fast, 1)} GB/s, ${fixed((n * rows * cols).to_f64() / fast, 0)} GMAC/s")?
+}
+
+priv fn bench_gdp(n: u64) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seed: u64 = 3
+    let l = dory2.gdp.random_params(FULL, mut seed)
+    let p = dory2.kernels.random_floats(mut seed, n * FULL.projected(), 2.0)
+    let y: Vec<f32> = Vec.filled(n * FULL.inner(), 0.0)
+    let s = dory2.gdp.State.new(FULL, n)
+    let w = dory2.gdp.Work.new(FULL, n)
+    let times: Vec<u64> = []
+    for _ in 0..RUNS {
+        let start = std.perf.now_ns()
+        dory2.gdp.step(mut y, p, l, mut s, FULL, n, mut w)
+        times.push(std.perf.now_ns() - start)
+    }
+    times.sort()
+    say("  batch of ${padded("$n", 3)} ${fixed(times[0].to_f64() / 1.0e3, 1)} us best, ${fixed(times[RUNS / 2].to_f64() / 1.0e3, 1)} us median")?
+}
+
+/// What one decoded token costs at 1 and at 4 loops, with every matrix of the real shape but shared
+/// between sublayers, so that it needs no model file.
+priv fn bench_loops() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    say("\nOne decoded token's products and recurrent steps, by loop count (matrices shared, not a full model):")?
+    let seed: u64 = 4
+    // One buffer larger than the caches holds every matrix, so the reads go to memory as in the real thing.
+    let data = dory2.kernels.random_matrix(.Q8_0, 131072, 3072, 1.0, mut seed)
+    let x = dory2.kernels.random_floats(mut seed, 12288, 1.0)
+    let out: Vec<f32> = Vec.filled(131072, 0.0)
+    let s = dory2.kernels.Scratch.new(1, 12288, 131072)
+    let l = dory2.gdp.random_params(FULL, mut seed)
+    let state = dory2.gdp.State.new(FULL, 1)
+    let work = dory2.gdp.Work.new(FULL, 1)
+    let y: Vec<f32> = Vec.filled(FULL.inner(), 0.0)
+    for loops in [1u64, 4] {
+        // Sublayers per pass: 23 recurrent, 6 attention and 23 MLP, of which 11, 3 and 10 loop.
+        let gdps = 12 + 11 * loops
+        let attentions = 3 + 3 * loops
+        let mlps = 13 + 10 * loops
+        let adapters = 14 + 24 * loops
+        let best = std.u64.MAX
+        for _ in 0..5u64 {
+            let at: u64 = 0
+            let start = std.perf.now_ns()
+            for i in 0..gdps {
+                shared_mul(mut out, data, mut at, 14720, 3072, x, mut s)
+                dory2.gdp.step(mut y, out.view_of()[0..FULL.projected()], l, mut state, FULL, 1, mut work)
+                shared_mul(mut out, data, mut at, 3072, 3072, x, mut s)
+            }
+            for i in 0..attentions {
+                shared_mul(mut out, data, mut at, 5120, 3072, x, mut s)
+                shared_mul(mut out, data, mut at, 3072, 3072, x, mut s)
+            }
+            for i in 0..mlps {
+                shared_mul(mut out, data, mut at, 12288, 3072, x, mut s)
+                shared_mul(mut out, data, mut at, 3072, 12288, x, mut s)
+            }
+            for i in 0..adapters {
+                shared_mul(mut out, data, mut at, 256, 3072, x, mut s)
+                shared_mul(mut out, data, mut at, 3072, 256, x, mut s)
+            }
+            for i in 0..loops { shared_mul(mut out, data, mut at, 3072, 3072, x, mut s) }
+            at = 0
+            shared_mul(mut out, data, mut at, 131072, 3072, x, mut s)
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        say("  $loops loops: ${fixed(best.to_f64() / 1.0e6, 1)} ms, at most ${fixed(1.0e9 / best.to_f64(), 1)} tok/s")?
+    }
+}
+
+/// A product with the next `rows` by `cols` matrix of `data`, starting over at its end.
+priv fn shared_mul(mut out: [f32], data: [u8], mut at: u64, rows: u64, cols: u64, x: [f32], mut s: dory2.kernels.Scratch) needs { std.tasks.Tasks } {
+    let len = rows * dory2.kernels.Form.row_bytes(.Q8_0, cols)
+    if at + len > data.len() { at = 0 }
+    let w = dory2.kernels.Weight { form: .Q8_0, rows, cols, data: data[at..at + len] }
+    dory2.kernels.mul(mut out[0..rows], [w], x[0..cols], 1, mut s)
+    at += len
+}

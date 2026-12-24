@@ -1,0 +1,1013 @@
+/// Nemotron Labs Dory 2.0: a stack of gated delta products, attention and squared-ReLU MLPs whose middle
+/// block runs once per loop, 1 to 4 times, before the output block reads the result.
+///
+/// [[Model]] borrows every matrix from the mapped GGUF file. [[State]] holds one sequence: the recurrent
+/// states, the attention caches and every buffer a forward pass writes, so that a token allocates nothing.
+///
+/// Each loop knows where it stands through a condition, a vector that depends only on the loop's index and
+/// on how many loops there are. Everything derived from it is computed once, in [[Plan]].
+namespace dory2.model
+
+// --- The backend -------------------------------------------------------------------------------
+
+/// A device refused or lost a product. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The matrix products, which are nearly all of the work. The model calls nothing else for them, so
+/// moving them to the NPU or the GPU takes one new layer.
+pub service LinearBackend default LinearBackend.CpuPool {
+    /// Multiplies each matrix of `ws` by the same `n` vectors, laid end to end in `x`. The matrices share a
+    /// column count. Their outputs follow one another in `out`, each as `[n, rows]`.
+    fn mul(mut out: [f32], ws: [dory2.kernels.Weight], x: [f32], n: u64, mut s: dory2.kernels.Scratch) fails { BackendError };
+}
+
+/// NEON on every core.
+pub layer LinearBackend.CpuPool: LinearBackend needs { std.tasks.Tasks } {
+    fn mul(mut out: [f32], ws: [dory2.kernels.Weight], x: [f32], n: u64, mut s: dory2.kernels.Scratch) {
+        dory2.kernels.mul(mut out, ws, x, n, mut s)
+    }
+}
+
+/// Rebuilds every weight and sums in `f64`: thousands of times slower, and simple enough to trust.
+pub layer LinearBackend.Reference: LinearBackend {
+    fn mul(mut out: [f32], ws: [dory2.kernels.Weight], x: [f32], n: u64, mut s: dory2.kernels.Scratch) {
+        let cols = x.len() / n
+        let at: u64 = 0
+        for w in ws {
+            for t in 0..n {
+                for r in 0..w.rows {
+                    out[at] = w.dot_reference(r, x[t * cols..(t + 1) * cols]).to_f32()
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+// --- Weights -----------------------------------------------------------------------------------
+
+@derive(Show)
+pub enum Error {
+    BadToken { token: u32 }
+    /// The tokens would run past the context the state was made for. The state is unchanged.
+    ContextFull { pos: u64, more: u64 }
+}
+
+/// A map from the condition to one vector.
+pub struct Affine {
+    w: dory2.kernels.Slot
+    bias: Vec<f32>
+}
+
+/// What a sublayer after the input block adds to its mixer: a scale, a shift and an output gate from the
+/// condition, and a low-rank adapter with a conditioned gate of its own.
+pub struct Conditioned {
+    gamma: Affine
+    beta: Affine
+    gate: Affine
+    adapter_gate: Affine
+    down: dory2.kernels.Slot
+    up: dory2.kernels.Slot
+}
+
+pub struct Layer {
+    kind: dory2.gguf_mmap.Kind
+    norm: Vec<f32>
+    /// What the normalized input goes through first. For a [[dory2.gguf_mmap.Kind.Gdp]]: values, keys, queries,
+    /// decays, betas and gates. For attention: queries, keys and values. For an MLP: the widening matrix.
+    input: Vec<dory2.kernels.Slot>
+    /// What brings the result back to the model's width.
+    output: Vec<dory2.kernels.Slot>
+    /// Only for a recurrent mixer.
+    gdp: Option<dory2.gdp.Params>
+    /// Only after the input block.
+    conditioned: Option<Conditioned>
+}
+
+/// What happens between loops.
+pub struct Seam {
+    cond_up: Affine
+    cond_down: Affine
+    entry_norm: Vec<f32>
+    entry_gamma: Affine
+    entry_beta: Affine
+    input_mix: Option<Affine>
+    exit_gate: Affine
+    update: dory2.kernels.Slot
+    update_bias: Vec<f32>
+    /// The largest share of the state each channel may replace, after its softplus.
+    alpha: Vec<f32>
+}
+
+pub struct Model {
+    /// The whole file. Every [[dory2.kernels.Slot]] points into it.
+    file: [u8]
+    pub config: dory2.gguf_mmap.Config
+    embedding: dory2.kernels.Slot
+    layers: Vec<Layer>
+    seam: Seam
+    norm: Vec<f32>
+    head: dory2.kernels.Slot
+}
+
+priv fn affine(g: dory2.gguf_mmap.Gguf, data: [u8], name: str, rows: u64, cols: u64) -> Affine fails { dory2.gguf_mmap.Error } {
+    Affine { w: g.slot(data, "$name.weight", rows, cols)?, bias: g.floats(data, "$name.bias", rows)? }
+}
+
+/// Finds and checks every tensor. The big ones stay in the file; only the small vectors are copied.
+pub fn Model.load(g: dory2.gguf_mmap.Gguf, data: [u8]) -> Model from { data } fails { dory2.gguf_mmap.Error } {
+    let c = g.config(data)?
+    let layers: Vec<Layer> = []
+    for l in 0..c.layers { layers.push(load_layer(g, data, c, l)?) }
+    let alpha = g.floats(data, "state_alpha.weight", c.dim)?
+    for a in mut alpha { a = dory2.gdp.softplus(a.to_f64()).to_f32() }
+    let seam = Seam {
+        cond_up: affine(g, data, "loop_cond_up", c.cond, 2 * c.cond)?
+        cond_down: affine(g, data, "loop_cond_down", c.cond, c.cond)?
+        entry_norm: g.floats(data, "loop_entry_norm.weight", c.dim)?
+        entry_gamma: affine(g, data, "loop_entry_gamma", c.dim, c.cond)?
+        entry_beta: affine(g, data, "loop_entry_beta", c.dim, c.cond)?
+        input_mix: if c.input_mixing { .Some(affine(g, data, "loop_input_mix", c.dim, c.cond)?) } else { .None }
+        exit_gate: affine(g, data, "loop_exit_gate", c.dim, c.cond)?
+        update: g.slot(data, "state_update.weight", c.dim, c.dim)?
+        update_bias: g.floats(data, "state_update.bias", c.dim)?
+        alpha: move alpha
+    }
+    Model {
+        file: data
+        embedding: g.slot(data, "token_embd.weight", c.vocab, c.dim)?
+        layers: move layers
+        seam: move seam
+        norm: g.floats(data, "output_norm.weight", c.dim)?
+        head: g.slot(data, "output.weight", c.vocab, c.dim)?
+        config: move c
+    }
+}
+
+priv fn load_layer(g: dory2.gguf_mmap.Gguf, data: [u8], c: dory2.gguf_mmap.Config, l: u64) -> Layer fails { dory2.gguf_mmap.Error } {
+    let sh = shape(c)
+    let kind = c.pattern[l]
+    let input: Vec<dory2.kernels.Slot> = []
+    let output: Vec<dory2.kernels.Slot> = []
+    let gdp: Option<dory2.gdp.Params> = .None
+    match kind {
+        .Gdp => {
+            input.push(g.slot(data, "blk.$l.attn_v.weight", sh.values(), c.dim)?)
+            input.push(g.slot(data, "blk.$l.attn_k.weight", sh.key_width(), c.dim)?)
+            input.push(g.slot(data, "blk.$l.attn_q.weight", sh.query_width(), c.dim)?)
+            input.push(g.slot(data, "blk.$l.ssm_alpha.weight", sh.heads, c.dim)?)
+            input.push(g.slot(data, "blk.$l.ssm_beta.weight", sh.steps * sh.heads, c.dim)?)
+            input.push(g.slot(data, "blk.$l.attn_gate.weight", sh.inner(), c.dim)?)
+            output.push(g.slot(data, "blk.$l.ssm_out.weight", c.dim, sh.inner())?)
+            // The file keeps each channel's four taps together; the kernel wants each tap's channels together.
+            let conv = g.slot(data, "blk.$l.ssm_conv1d.weight", sh.channels(), dory2.gdp.TAPS)?.weight(data)
+            let taps: Vec<f32> = Vec.filled(dory2.gdp.TAPS * sh.channels(), 0.0)
+            let four: [f32; 4] = [0.0; 4]
+            for i in 0..sh.channels() {
+                conv.row_floats(mut four, i)
+                for t in 0..dory2.gdp.TAPS { taps[t * sh.channels() + i] = four[t] }
+            }
+            gdp = .Some(dory2.gdp.Params {
+                taps: move taps
+                rate: g.floats(data, "blk.$l.ssm_a", sh.heads)?
+                rate_bias: g.floats(data, "blk.$l.ssm_dt.bias", sh.heads)?
+                norm: g.floats(data, "blk.$l.ssm_norm.weight", sh.inner())?
+            })
+        }
+        .Attention => {
+            input.push(g.slot(data, "blk.$l.attn_q.weight", c.heads * HEAD, c.dim)?)
+            input.push(g.slot(data, "blk.$l.attn_k.weight", c.kv_heads * HEAD, c.dim)?)
+            input.push(g.slot(data, "blk.$l.attn_v.weight", c.kv_heads * HEAD, c.dim)?)
+            output.push(g.slot(data, "blk.$l.attn_output.weight", c.dim, c.heads * HEAD)?)
+        }
+        .Mlp => {
+            input.push(g.slot(data, "blk.$l.ffn_up.weight", c.hidden, c.dim)?)
+            output.push(g.slot(data, "blk.$l.ffn_down.weight", c.dim, c.hidden)?)
+        }
+    }
+    let conditioned: Option<Conditioned> = if l < c.input { .None } else {
+        .Some(Conditioned {
+            gamma: affine(g, data, "blk.$l.loop_gamma", c.dim, c.cond)?
+            beta: affine(g, data, "blk.$l.loop_beta", c.dim, c.cond)?
+            gate: affine(g, data, "blk.$l.loop_gate", c.dim, c.cond)?
+            adapter_gate: affine(g, data, "blk.$l.loop_adapter_gate", c.rank, c.cond)?
+            down: g.slot(data, "blk.$l.loop_adapter_down.weight", c.rank, c.dim)?
+            up: g.slot(data, "blk.$l.loop_adapter_up.weight", c.dim, c.rank)?
+        })
+    }
+    Layer { kind, norm: g.floats(data, "blk.$l.attn_norm.weight", c.dim)?, input: move input, output: move output, gdp: move gdp, conditioned: move conditioned }
+}
+
+/// A recurrent mixer's six matrices, in the order [[dory2.gdp.step]] wants their outputs.
+priv fn Layer.gdp_inputs(l: Layer, file: [u8]) -> [dory2.kernels.Weight; 6] from { file } {
+    [l.input[0].weight(file), l.input[1].weight(file), l.input[2].weight(file), l.input[3].weight(file), l.input[4].weight(file), l.input[5].weight(file)]
+}
+
+pub fn shape(c: dory2.gguf_mmap.Config) -> dory2.gdp.Shape {
+    dory2.gdp.Shape { heads: c.value_heads, rows: c.value_dim, keys: c.key_heads, steps: c.steps, eps: c.norm_eps }
+}
+
+/// Bytes of matrices that one decoded token reads at `loops` loops.
+pub fn Model.bytes_per_token(m: Model, loops: u64) -> u64 {
+    let n = m.head.len + loops * m.seam.update.len
+    for l in 0..m.layers.len() {
+        let w = m.layers[l]
+        let own: u64 = 0
+        for x in w.input { own += x.len }
+        for x in w.output { own += x.len }
+        if w.conditioned is .Some(a) { own += a.down.len + a.up.len }
+        let inside = l >= m.config.input && l < m.config.input + m.config.recurrent
+        n += if inside { loops * own } else { own }
+    }
+    n
+}
+
+// --- The loop condition ------------------------------------------------------------------------
+
+/// The condition of loop `k` of `loops`: how far along it is and how large the budget is, each as sines and
+/// cosines at spaced frequencies, through a small network.
+pub fn Seam.condition(s: Seam, file: [u8], c: dory2.gguf_mmap.Config, k: u64, loops: u64) -> Vec<f64> {
+    let x: Vec<f64> = []
+    for v in [(k + 1).to_f64() / loops.to_f64(), std.num.min(loops, c.max_loops).to_f64() / c.max_loops.to_f64()] {
+        let half = c.cond / 2
+        for i in 0..c.cond {
+            let angle = 100.0 * v * std.f64.exp(-((i % half).to_f64()) * std.f64.ln(100.0) / half.to_f64())
+            let (sin, cos) = std.f64.sin_cos(angle)
+            x.push(if i < half { cos } else { sin })
+        }
+    }
+    let up = s.cond_up.at(file, x)
+    for v in mut up { v = v * dory2.gdp.sigmoid(v) }
+    s.cond_down.at(file, up)
+}
+
+/// `w c + bias`, summed in `f64`.
+pub fn Affine.at(a: Affine, file: [u8], c: [f64]) -> Vec<f64> {
+    let w = a.w.weight(file)
+    let row: Vec<f32> = Vec.filled(w.cols, 0.0)
+    let out: Vec<f64> = Vec.with_capacity(w.rows)
+    for r in 0..w.rows {
+        w.row_floats(mut row, r)
+        let s = a.bias[r].to_f64()
+        for i in 0..c.len() { s += row[i].to_f64() * c[i] }
+        out.push(s)
+    }
+    out
+}
+
+/// `(x + more) times`, as floats.
+priv fn narrowed(x: Vec<f64>, more: f64, times: Option<view Vec<f32>>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for i in 0..x.len() { out.push(((x[i] + more) * (if times is .Some(t) { t[i].to_f64() } else { 1.0 })).to_f32()) }
+    out
+}
+
+/// One sublayer's vectors for one loop. All but `scale` are empty in the input block.
+struct Step {
+    /// The norm's weights, times one plus the condition's scale.
+    scale: Vec<f32> = []
+    shift: Vec<f32> = []
+    adapter_gate: Vec<f32> = []
+    gate: Vec<f32> = []
+}
+
+/// The seam's vectors for one loop.
+struct Turn {
+    entry_scale: Vec<f32>
+    entry_shift: Vec<f32>
+    /// Empty when the model doesn't mix its input back in.
+    input_mix: Vec<f32>
+    exit: Vec<f32>
+}
+
+/// Everything the loop count decides, computed once.
+struct Plan {
+    turns: Vec<Turn>
+    /// One per sublayer run: the input block, then the recurrent block once per loop, then the output block.
+    steps: Vec<Step>
+}
+
+/// Where sublayer `l` stands in loop `k` among all the runs of a pass.
+priv fn run_index(c: dory2.gguf_mmap.Config, loops: u64, l: u64, k: u64) -> u64 {
+    if l < c.input { return l }
+    if l < c.input + c.recurrent { return l + k * c.recurrent }
+    l + (loops - 1) * c.recurrent
+}
+
+/// The sublayer and loop of run `r`. The output block keeps the last loop's condition.
+priv fn run_at(c: dory2.gguf_mmap.Config, loops: u64, r: u64) -> (u64, u64) {
+    if r < c.input { return (r, 0) }
+    if r < c.input + loops * c.recurrent { return (c.input + (r - c.input) % c.recurrent, (r - c.input) / c.recurrent) }
+    (r - (loops - 1) * c.recurrent, loops - 1)
+}
+
+priv fn Plan.new(m: Model, loops: u64) -> Plan needs { std.tasks.Tasks } {
+    let c = m.config
+    let conditions: Vec<Vec<f64>> = []
+    let turns: Vec<Turn> = []
+    for k in 0..loops {
+        let v = m.seam.condition(m.file, c, k, loops)
+        turns.push(Turn {
+            entry_scale: narrowed(m.seam.entry_gamma.at(m.file, v), 1.0, .Some(m.seam.entry_norm))
+            entry_shift: narrowed(m.seam.entry_beta.at(m.file, v), 0.0, .None)
+            input_mix: if m.seam.input_mix is .Some(a) { narrowed(a.at(m.file, v), 0.0, .None) } else { [] }
+            // The first loop's exit starts out open.
+            exit: narrowed(m.seam.exit_gate.at(m.file, v), if k == 0 { 1.0 } else { 0.0 }, .None)
+        })
+        conditions.push(move v)
+    }
+    let steps: Vec<Step> = []
+    for _ in 0..c.input + loops * c.recurrent + c.output { steps.push(Step {}) }
+    std.tasks.par_for_chunks_mut(mut steps, 1) { r, mut part =>
+        let (l, k) = run_at(c, loops, r)
+        let w = m.layers[l]
+        if w.conditioned is .Some(a) {
+            let v = conditions[k]
+            part[0].scale = narrowed(a.gamma.at(m.file, v), 1.0, .Some(w.norm))
+            part[0].shift = narrowed(a.beta.at(m.file, v), 0.0, .None)
+            part[0].adapter_gate = narrowed(a.adapter_gate.at(m.file, v), 0.0, .None)
+            part[0].gate = narrowed(a.gate.at(m.file, v), 1.0, .None)
+        } else {
+            part[0].scale = w.norm.clone()
+        }
+    }
+    Plan { turns: move turns, steps: move steps }
+}
+
+// --- State -------------------------------------------------------------------------------------
+
+const HEAD: u64 = dory2.kernels.HEAD
+
+/// One attention sublayer's keys and values for one loop, `[kv head][position][128]`.
+struct Cache {
+    k: Vec<f16>
+    v: Vec<f16>
+}
+
+pub struct State {
+    /// Tokens already taken in.
+    pub pos: u64
+    pub context: u64
+    pub loops: u64
+    /// The last token's logits.
+    pub logits: Vec<f32>
+    batch: u64
+    plan: Plan
+    /// For each run of a sublayer, which of `recurrent` or `caches` is its memory.
+    memory: Vec<u64>
+    recurrent: Vec<dory2.gdp.State>
+    caches: Vec<Cache>
+    x: Vec<f32>
+    h: Vec<f32>
+    /// The input block's result, which every loop sees again.
+    fresh: Vec<f32>
+    /// What the loops have made so far.
+    carry: Vec<f32>
+    /// How much of `carry` each loop may replace.
+    rate: Vec<f32>
+    /// The adapter's narrow middle.
+    low: Vec<f32>
+    /// Outputs of a sublayer's first group of matrices.
+    wide: Vec<f32>
+    mixed: Vec<f32>
+    delta: Vec<f32>
+    /// For each query head, its scores over the context, then its output over a batch.
+    heads: Vec<f32>
+    work: dory2.gdp.Work
+    scratch: dory2.kernels.Scratch
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+/// Room for `context` tokens at `loops` loops, taken in up to `batch` at a time.
+pub fn State.new(m: Model, loops: u64, context: u64, batch: u64) -> State needs { std.tasks.Tasks }
+    requires loops > 0 && loops <= m.config.max_loops && context > 0 && batch > 0
+{
+    let c = m.config
+    let sh = shape(c)
+    let memory: Vec<u64> = []
+    let recurrent: Vec<dory2.gdp.State> = []
+    let caches: Vec<Cache> = []
+    for r in 0..c.input + loops * c.recurrent + c.output {
+        let (l, k) = run_at(c, loops, r)
+        let inside = l >= c.input && l < c.input + c.recurrent
+        match c.pattern[l] {
+            .Gdp => {
+                memory.push(recurrent.len())
+                recurrent.push(dory2.gdp.State.new(sh, batch))
+            }
+            .Attention => {
+                if inside && k > 0 && !c.kv_per_loop {
+                    // Every loop overwrites the one before, so the last one's entries stay.
+                    memory.push(memory[r - k * c.recurrent])
+                } else {
+                    memory.push(caches.len())
+                    let size = c.kv_heads * context * HEAD
+                    caches.push(Cache { k: Vec.filled(size, 0.0), v: Vec.filled(size, 0.0) })
+                }
+            }
+            .Mlp => { memory.push(0) }
+        }
+    }
+    let q = c.heads * HEAD
+    let rows = std.num.max(std.num.max(sh.projected(), q + 2 * c.kv_heads * HEAD), std.num.max(c.hidden, c.dim))
+    let cols = std.num.max(std.num.max(c.dim, c.hidden), std.num.max(q, sh.inner()))
+    State {
+        pos: 0
+        context
+        loops
+        logits: zeros(c.vocab)
+        batch
+        plan: Plan.new(m, loops)
+        memory: move memory
+        recurrent: move recurrent
+        caches: move caches
+        x: zeros(batch * c.dim)
+        h: zeros(batch * c.dim)
+        fresh: zeros(batch * c.dim)
+        carry: zeros(batch * c.dim)
+        rate: zeros(batch * c.dim)
+        low: zeros(batch * c.rank)
+        wide: zeros(batch * rows)
+        mixed: zeros(batch * std.num.max(q, sh.inner()))
+        delta: zeros(batch * c.dim)
+        heads: zeros(c.heads * (context + batch * HEAD))
+        work: dory2.gdp.Work.new(sh, batch)
+        scratch: dory2.kernels.Scratch.new(batch, cols, rows)
+    }
+}
+
+/// Forgets the sequence, and keeps the memory.
+pub fn State.clear(mut s: State) {
+    s.pos = 0
+    for r in mut s.recurrent { r.clear() }
+}
+
+/// Bytes of recurrent state, and of attention cache.
+pub fn State.memory_size(s: State) -> (u64, u64) {
+    let a: u64 = 0
+    for r in s.recurrent { a += r.byte_len() }
+    let b: u64 = 0
+    for c in s.caches { b += 2 * (c.k.len() + c.v.len()) }
+    (a, b)
+}
+
+// --- Forward -----------------------------------------------------------------------------------
+
+/// Takes in `tokens` after whatever came before, and leaves the last one's logits in `s.logits`.
+pub fn forward(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let n = tokens.len()
+    if n > s.context - s.pos { fail Error.ContextFull { pos: s.pos, more: n } }
+    for t in tokens { if t.to_u64() >= m.config.vocab { fail Error.BadToken { token: t } } }
+    if n == 0 { return }
+    let dim = m.config.dim
+    let done: u64 = 0
+    let step: u64 = 0
+    while done < n {
+        step = std.num.min(n - done, s.batch)
+        for t in 0..step { m.embedding.weight(m.file).row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[done + t].to_u64()) }
+        pass(mut s, m, step)?
+        done += step
+        s.pos += step
+    }
+    let _ = std.slice.copy_from(mut s.h[0..dim], s.x[(step - 1) * dim..step * dim])
+    dory2.gdp.rms_scale(mut s.h[0..dim], m.norm, m.config.norm_eps)
+    LinearBackend.mul(mut s.logits, [m.head.weight(m.file)], s.h[0..dim], 1, mut s.scratch)?
+}
+
+/// All the blocks over the `n` tokens in `s.x`.
+priv fn pass(mut s: State, m: Model, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let all = n * c.dim
+    let last = s.loops - 1
+    for l in 0..c.input { sublayer(mut s, m, l, 0, n)? }
+    let _ = std.slice.copy_from(mut s.fresh[0..all], s.x[0..all])
+    let _ = std.slice.copy_from(mut s.carry[0..all], s.x[0..all])
+    for k in 0..s.loops {
+        let _ = std.slice.copy_from(mut s.x[0..all], s.carry[0..all])
+        dory2.gdp.add(mut s.x[0..all], s.fresh[0..all])
+        LinearBackend.mul(mut s.rate[0..all], [m.seam.update.weight(m.file)], s.x[0..all], n, mut s.scratch)?
+        for t in 0..n {
+            let (from, to) = (t * c.dim, (t + 1) * c.dim)
+            open_gate(mut s.rate[from..to], m.seam.update_bias, m.seam.alpha)
+            if k > 0 { enter(mut s.x[from..to], s.fresh[from..to], s.plan.turns[k], c.norm_eps) }
+        }
+        for l in c.input..c.input + c.recurrent { sublayer(mut s, m, l, k, n)? }
+        for t in 0..n {
+            let (from, to) = (t * c.dim, (t + 1) * c.dim)
+            leave(mut s.carry[from..to], s.x[from..to], s.rate[from..to], s.plan.turns[k].exit)
+        }
+    }
+    let _ = std.slice.copy_from(mut s.x[0..all], s.carry[0..all])
+    for l in c.input + c.recurrent..c.layers { sublayer(mut s, m, l, last, n)? }
+}
+
+/// `z = sigmoid(z + bias) alpha`
+@overflow(wrap)
+priv fn open_gate(mut z: [f32], bias: [f32], alpha: [f32]) requires z.len() == bias.len() && z.len() == alpha.len() {
+    for i in 0..z.len() { z[i] = alpha[i] / (1.0 + dory2.gdp.exp(-(z[i] + bias[i]))) }
+}
+
+/// What a loop after the first does to its input before its first sublayer.
+priv fn enter(mut x: [f32], fresh: [f32], t: Turn, eps: f32) {
+    dory2.gdp.rms_scale(mut x, t.entry_scale, eps)
+    dory2.gdp.add(mut x, t.entry_shift)
+    if t.input_mix.len() > 0 { dory2.gdp.add_scaled(mut x, fresh, t.input_mix) }
+}
+
+/// `carry += exit rate (x - carry)`
+priv fn leave(mut carry: [f32], x: [f32], rate: [f32], exit: [f32])
+    requires carry.len() == x.len() && carry.len() == rate.len() && carry.len() == exit.len()
+{
+    for i in 0..carry.len() { carry[i] += exit[i] * (rate[i] * (x[i] - carry[i])) }
+}
+
+/// Adds sublayer `l`, in loop `k`, to `s.x`.
+priv fn sublayer(mut s: State, m: Model, l: u64, k: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let w = m.layers[l]
+    let r = run_index(c, s.loops, l, k)
+    let all = n * c.dim
+    let _ = std.slice.copy_from(mut s.h[0..all], s.x[0..all])
+    for t in 0..n {
+        let (from, to) = (t * c.dim, (t + 1) * c.dim)
+        dory2.gdp.rms_scale(mut s.h[from..to], s.plan.steps[r].scale, c.norm_eps)
+        if w.conditioned.is_some() { dory2.gdp.add(mut s.h[from..to], s.plan.steps[r].shift) }
+    }
+    if w.conditioned is .Some(a) {
+        LinearBackend.mul(mut s.low[0..n * c.rank], [a.down.weight(m.file)], s.h[0..all], n, mut s.scratch)?
+        for t in 0..n { dory2.gdp.scale(mut s.low[t * c.rank..(t + 1) * c.rank], s.plan.steps[r].adapter_gate) }
+        LinearBackend.mul(mut s.delta[0..all], [a.up.weight(m.file)], s.low[0..n * c.rank], n, mut s.scratch)?
+        dory2.gdp.add(mut s.h[0..all], s.delta[0..all])
+    }
+    match w.kind {
+        .Gdp => {
+            let sh = shape(c)
+            let p = n * sh.projected()
+            let y = n * sh.inner()
+            LinearBackend.mul(mut s.wide[0..p], w.gdp_inputs(m.file), s.h[0..all], n, mut s.scratch)?
+            if w.gdp is .Some(g) {
+                dory2.gdp.step(mut s.mixed[0..y], s.wide[0..p], g, mut s.recurrent[s.memory[r]], sh, n, mut s.work)
+            }
+            LinearBackend.mul(mut s.delta[0..all], [w.output[0].weight(m.file)], s.mixed[0..y], n, mut s.scratch)?
+        }
+        .Attention => attention(mut s, m, w, s.memory[r], n)?
+        .Mlp => {
+            let y = n * c.hidden
+            LinearBackend.mul(mut s.wide[0..y], [w.input[0].weight(m.file)], s.h[0..all], n, mut s.scratch)?
+            dory2.gdp.relu2(mut s.wide[0..y])
+            LinearBackend.mul(mut s.delta[0..all], [w.output[0].weight(m.file)], s.wide[0..y], n, mut s.scratch)?
+        }
+    }
+    if w.conditioned.is_none() { return dory2.gdp.add(mut s.x[0..all], s.delta[0..all]) }
+    for t in 0..n {
+        let (from, to) = (t * c.dim, (t + 1) * c.dim)
+        dory2.gdp.add_scaled(mut s.x[from..to], s.delta[from..to], s.plan.steps[r].gate)
+    }
+}
+
+/// Leaves the attention's output in `s.delta`.
+priv fn attention(mut s: State, m: Model, w: Layer, at: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let q = c.heads * HEAD
+    let kv = c.kv_heads * HEAD
+    LinearBackend.mul(mut s.wide[0..n * (q + 2 * kv)], [w.input[0].weight(m.file), w.input[1].weight(m.file), w.input[2].weight(m.file)], s.h[0..n * c.dim], n, mut s.scratch)?
+    for t in 0..n {
+        for h in 0..c.kv_heads {
+            let from = n * q + t * kv + h * HEAD
+            let to = (h * s.context + s.pos + t) * HEAD
+            to_half(mut s.caches[at].k[to..to + HEAD], s.wide[from..from + HEAD])
+            to_half(mut s.caches[at].v[to..to + HEAD], s.wide[from + n * kv..from + n * kv + HEAD])
+        }
+    }
+    attend_all(mut s.mixed[0..n * q], mut s.heads, s.wide[0..n * q], s.caches[at], c, s.context, s.pos, n)
+    LinearBackend.mul(mut s.delta[0..n * c.dim], [w.output[0].weight(m.file)], s.mixed[0..n * q], n, mut s.scratch)?
+}
+
+@overflow(wrap)
+priv fn to_half(mut out: [f16], x: [f32]) requires out.len() == 128 && x.len() == 128 {
+    for i in 0..16u64 { std.simd.f16x8.store_slice(std.simd.f32x8.load_slice(x, i * 8).to_f16(), mut out, i * 8) }
+}
+
+/// Multiply-adds worth handing to another thread.
+const ATTEND_GRAIN: u64 = 1 << 18
+
+/// Attention for the queries `q`, `[token][head][128]`, whose keys and values are already in `kv`. Token `t`
+/// stands at position `pos + t` and sees every position up to its own.
+@overflow(wrap)
+priv fn attend_all(mut out: [f32], mut heads: [f32], q: [f32], kv: Cache, c: dory2.gguf_mmap.Config, context: u64, pos: u64, n: u64) needs { std.tasks.Tasks } {
+    let len = heads.len() / c.heads
+    let per = std.num.clamp(ATTEND_GRAIN / (n * (pos + n) * 2 * HEAD), 1, c.heads)
+    std.tasks.par_for_chunks_mut(mut heads, per * len) { at, mut part =>
+        for i in 0..part.len() / len {
+            let h = at * per + i
+            let base = h / (c.heads / c.kv_heads) * context * HEAD
+            for t in 0..n {
+                let from = (t * c.heads + h) * HEAD
+                attend(mut part[i * len..(i + 1) * len], context, t, q[from..from + HEAD], kv.k[base..base + context * HEAD], kv.v[base..base + context * HEAD], pos + t + 1)
+            }
+        }
+    }
+    for t in 0..n {
+        for h in 0..c.heads {
+            let from = h * len + context + t * HEAD
+            let to = (t * c.heads + h) * HEAD
+            let _ = std.slice.copy_from(mut out[to..to + HEAD], heads[from..from + HEAD])
+        }
+    }
+}
+
+/// `softmax(q . k / sqrt(128)) . v` over the first `seen` positions. `b` holds the scores, then from
+/// `context` on the outputs, of which this is number `t`.
+@overflow(wrap)
+priv fn attend(mut b: [f32], context: u64, t: u64, q: [f32], k: [f16], v: [f16], seen: u64) requires q.len() == 128 {
+    let peak = std.f32.NEG_INFINITY
+    for i in 0..seen {
+        let s = dot_head(q, k[i * HEAD..(i + 1) * HEAD])
+        b[i] = s
+        peak = std.f32.max(peak, s)
+    }
+    // 1 / sqrt(128)
+    for i in 0..seen { b[i] = dory2.gdp.exp((b[i] - peak) * 0.088_388_35) }
+    let total: f32 = 0.0
+    for i in 0..seen { total += b[i] }
+    let inv = 1.0 / total
+    let at = context + t * HEAD
+    std.slice.fill(mut b[at..at + HEAD], 0.0)
+    for i in 0..seen {
+        let w = std.simd.f32x8.splat(b[i] * inv)
+        let row = v[i * HEAD..(i + 1) * HEAD]
+        for e in 0..16u64 {
+            let sum = std.simd.f32x8.fma(std.simd.f16x8.load_slice(row, e * 8).to_f32(), w, std.simd.f32x8.load_slice(b, at + e * 8))
+            std.simd.f32x8.store_slice(sum, mut b, at + e * 8)
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn dot_head(a: [f32], b: [f16]) -> f32 requires a.len() == 128 && b.len() == 128 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = s0
+    let i: u64 = 0
+    while i < 128 {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f16x8.load_slice(b, i).to_f32(), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f16x8.load_slice(b, i + 8).to_f32(), s1)
+        i += 16
+    }
+    (s0 + s1).reduce_add()
+}
+
+// --- The definition, for the tests -------------------------------------------------------------
+
+/// The last token's logits, computed the plain way: the whole sequence at once through every sublayer, in
+/// `f64`, with no caches, no batches and nothing planned ahead. Only the attention's keys and values are rounded,
+/// to the 16 bits the cache holds.
+pub fn Model.reference(m: Model, loops: u64, tokens: [u32]) -> Vec<f64> {
+    let c = m.config
+    let total = tokens.len()
+    let x: Vec<Vec<f64>> = []
+    for t in tokens { x.push(m.embedding.weight(m.file).wide_row(t.to_u64())) }
+    let cond = m.seam.condition(m.file, c, 0, loops)
+    for l in 0..c.input { m.reference_sublayer(mut x, l, cond) }
+    let fresh = x.clone()
+    let state = x.clone()
+    let alpha = m.seam.alpha
+    for k in 0..loops {
+        cond = m.seam.condition(m.file, c, k, loops)
+        let gamma = m.seam.entry_gamma.at(m.file, cond)
+        let beta = m.seam.entry_beta.at(m.file, cond)
+        let exit = m.seam.exit_gate.at(m.file, cond)
+        let rates: Vec<Vec<f64>> = []
+        for t in 0..total {
+            for i in 0..c.dim { x[t][i] = state[t][i] + fresh[t][i] }
+            let z = matvec(m.seam.update.weight(m.file), x[t])
+            for i in 0..c.dim { z[i] = dory2.gdp.sigmoid(z[i] + m.seam.update_bias[i].to_f64()) * alpha[i].to_f64() }
+            rates.push(move z)
+            if k == 0 { continue }
+            let h = normed(x[t], m.seam.entry_norm, c.norm_eps)
+            for i in 0..c.dim { x[t][i] = h[i] * (1.0 + gamma[i]) + beta[i] }
+            if m.seam.input_mix is .Some(a) {
+                let mix = a.at(m.file, cond)
+                for i in 0..c.dim { x[t][i] += mix[i] * fresh[t][i] }
+            }
+        }
+        for l in c.input..c.input + c.recurrent { m.reference_sublayer(mut x, l, cond) }
+        for t in 0..total {
+            for i in 0..c.dim {
+                let new = state[t][i] + rates[t][i] * (x[t][i] - state[t][i])
+                let g = exit[i] + (if k == 0 { 1.0 } else { 0.0 })
+                state[t][i] += g * (new - state[t][i])
+            }
+        }
+    }
+    x = move state
+    for l in c.input + c.recurrent..c.layers { m.reference_sublayer(mut x, l, cond) }
+    matvec(m.head.weight(m.file), normed(x[total - 1], m.norm, c.norm_eps))
+}
+
+priv fn dory2.kernels.Weight.wide_row(w: dory2.kernels.Weight, r: u64) -> Vec<f64> {
+    let row = zeros(w.cols)
+    w.row_floats(mut row, r)
+    [v.to_f64() for v in row]
+}
+
+priv fn matvec(w: dory2.kernels.Weight, x: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in 0..w.rows {
+        let row = w.wide_row(r)
+        let s: f64 = 0.0
+        for i in 0..x.len() { s += row[i] * x[i] }
+        out.push(s)
+    }
+    out
+}
+
+priv fn halved(x: Vec<f64>) -> Vec<f64> { [v.to_f32().to_f16().to_f32().to_f64() for v in x] }
+
+priv fn normed(x: Vec<f64>, w: Vec<f32>, eps: f32) -> Vec<f64> {
+    let sum: f64 = 0.0
+    for v in x { sum += v * v }
+    let inv = 1.0 / std.f64.sqrt(sum / x.len().to_f64() + eps.to_f64())
+    let out: Vec<f64> = []
+    for i in 0..x.len() { out.push(x[i] * inv * w[i].to_f64()) }
+    out
+}
+
+priv fn Model.reference_sublayer(m: Model, mut x: Vec<Vec<f64>>, l: u64, cond: Vec<f64>) {
+    let c = m.config
+    let w = m.layers[l]
+    let total = x.len()
+    let hs: Vec<Vec<f64>> = []
+    for t in 0..total {
+        let h = normed(x[t], w.norm, c.norm_eps)
+        if w.conditioned is .Some(a) {
+            let gamma = a.gamma.at(m.file, cond)
+            let beta = a.beta.at(m.file, cond)
+            for i in 0..c.dim { h[i] = h[i] * (1.0 + gamma[i]) + beta[i] }
+            let low = matvec(a.down.weight(m.file), h)
+            let gate = a.adapter_gate.at(m.file, cond)
+            for i in 0..c.rank { low[i] *= gate[i] }
+            let up = matvec(a.up.weight(m.file), low)
+            for i in 0..c.dim { h[i] += up[i] }
+        }
+        hs.push(move h)
+    }
+    let mixed: Vec<Vec<f64>> = []
+    match w.kind {
+        .Mlp => {
+            for t in 0..total {
+                let z = matvec(w.input[0].weight(m.file), hs[t])
+                for v in mut z { v = if v > 0.0 { v * v } else { 0.0 } }
+                mixed.push(move z)
+            }
+        }
+        .Gdp => {
+            let p: Vec<f32> = []
+            for a in w.input { for t in 0..total { for v in matvec(a.weight(m.file), hs[t]) { p.push(v.to_f32()) } } }
+            let inner = shape(c).inner()
+            if w.gdp is .Some(g) {
+                let y = dory2.gdp.reference(p, g, shape(c), total)
+                for t in 0..total {
+                    let row: Vec<f64> = []
+                    for i in 0..inner { row.push(y[t * inner + i]) }
+                    mixed.push(move row)
+                }
+            }
+        }
+        .Attention => {
+            let q: Vec<Vec<f64>> = []
+            let k: Vec<Vec<f64>> = []
+            let v: Vec<Vec<f64>> = []
+            for t in 0..total {
+                q.push(matvec(w.input[0].weight(m.file), hs[t]))
+                k.push(halved(matvec(w.input[1].weight(m.file), hs[t])))
+                v.push(halved(matvec(w.input[2].weight(m.file), hs[t])))
+            }
+            for t in 0..total {
+                let row: Vec<f64> = Vec.filled(c.heads * HEAD, 0.0)
+                for h in 0..c.heads {
+                    let from = h / (c.heads / c.kv_heads) * HEAD
+                    let sum: f64 = 0.0
+                    for p in 0..t + 1 {
+                        let dot: f64 = 0.0
+                        for i in 0..HEAD { dot += q[t][h * HEAD + i] * k[p][from + i] }
+                        let e = std.f64.exp(dot / std.f64.sqrt(HEAD.to_f64()))
+                        sum += e
+                        for i in 0..HEAD { row[h * HEAD + i] += e * v[p][from + i] }
+                    }
+                    for i in 0..HEAD { row[h * HEAD + i] /= sum }
+                }
+                mixed.push(move row)
+            }
+        }
+    }
+    for t in 0..total {
+        let y = matvec(w.output[0].weight(m.file), mixed[t])
+        if w.conditioned is .Some(a) {
+            let gate = a.gate.at(m.file, cond)
+            for i in 0..c.dim { y[i] *= 1.0 + gate[i] }
+        }
+        for i in 0..c.dim { x[t][i] += y[i] }
+    }
+}
+
+// --- A tiny model ------------------------------------------------------------------------------
+
+/// Every metadata key of a nine-sublayer model with the real one's structure.
+pub fn tiny_settings(mut b: dory2.gguf_mmap.Builder) {
+    b.string("general.architecture", "dory2")
+    b.string("dory2.layer_pattern", "M*-M*-M*-")
+    b.string("dory2.recurrent_kv_cache_mode", "per_loop")
+    b.float32("dory2.attention.layer_norm_rms_epsilon", 0.00001)
+    b.raw("dory2.loop_input_mixing", 7, b"\x01")
+    for (key, n) in [
+        ("block_count", 9u32), ("embedding_length", 64), ("feed_forward_length", 96), ("context_length", 512),
+        ("attention.head_count", 2), ("attention.head_count_kv", 1), ("attention.key_length", 128),
+        ("input_layer_count", 3), ("recurrent_layer_count", 3), ("output_layer_count", 3),
+        ("num_loops", 3), ("loop_conditioning.max_loops", 4), ("loop_conditioning.hidden_size", 32), ("loop_adapter_rank", 32),
+        ("ssm.inner_size", 128), ("ssm.time_step_rank", 4), ("ssm.state_size", 64), ("ssm.group_count", 2),
+        ("ssm.householder_count", 3), ("ssm.conv_kernel", 4),
+    ] { b.uint32("dory2.$key", n) }
+}
+
+pub const TINY_VOCAB: u64 = 48
+
+struct Filler {
+    file: dory2.gguf_mmap.Builder
+    seed: u64
+    form: dory2.kernels.Form
+}
+
+/// Adds random values up to `size`: one of the large matrices in the chosen format, or a small one in full.
+priv fn Filler.put(mut b: Filler, name: str, rows: u64, cols: u64, size: f32, large: bool) {
+    let f = if large { b.form } else { dory2.kernels.Form.F32 }
+    let bytes = dory2.kernels.random_matrix(f, rows, cols, size, mut b.seed)
+    let dims: Vec<u64> = if rows == 1 { [cols] } else { [cols, rows] }
+    b.file.tensor(name, dims, file_code(f), bytes)
+}
+
+/// A GGUF file of [[tiny_settings]] with random weights, whose large matrices use `form`.
+pub fn tiny_file(form: dory2.kernels.Form) -> Vec<u8> {
+    let b = Filler { file: dory2.gguf_mmap.Builder.new(3), seed: 77, form }
+    tiny_settings(mut b.file)
+    b.put("token_embd.weight", TINY_VOCAB, 64, 1.0, true)
+    b.put("output.weight", TINY_VOCAB, 64, 0.3, true)
+    b.put("output_norm.weight", 1, 64, 1.5, false)
+    b.put("loop_cond_up.weight", 32, 64, 0.4, false)
+    b.put("loop_cond_up.bias", 1, 32, 0.4, false)
+    b.put("loop_cond_down.weight", 32, 32, 0.4, false)
+    b.put("loop_cond_down.bias", 1, 32, 0.4, false)
+    b.put("loop_entry_norm.weight", 1, 64, 1.5, false)
+    b.put("state_alpha.weight", 1, 64, 1.0, false)
+    b.put("state_update.weight", 64, 64, 0.2, true)
+    b.put("state_update.bias", 1, 64, 1.0, false)
+    for name in ["loop_entry_gamma", "loop_entry_beta", "loop_input_mix", "loop_exit_gate"] {
+        b.put("$name.weight", 64, 32, 0.3, false)
+        b.put("$name.bias", 1, 64, 0.3, false)
+    }
+    for l in 0..9u64 {
+        b.put("blk.$l.attn_norm.weight", 1, 64, 1.5, false)
+        if l % 3 == 0 {
+            b.put("blk.$l.attn_v.weight", 384, 64, 0.3, true)
+            b.put("blk.$l.attn_k.weight", 384, 64, 0.3, true)
+            b.put("blk.$l.attn_q.weight", 128, 64, 0.3, true)
+            b.put("blk.$l.attn_gate.weight", 128, 64, 0.3, true)
+            b.put("blk.$l.ssm_alpha.weight", 4, 64, 0.3, true)
+            b.put("blk.$l.ssm_beta.weight", 12, 64, 0.3, true)
+            b.put("blk.$l.ssm_out.weight", 64, 128, 0.1, true)
+            b.put("blk.$l.ssm_conv1d.weight", 896, 4, 0.8, false)
+            b.put("blk.$l.ssm_dt.bias", 1, 4, 1.0, false)
+            b.put("blk.$l.ssm_norm.weight", 1, 128, 1.5, false)
+            // Decay rates are below zero.
+            let rates: Vec<u8> = []
+            for r in [-0.1f32, -0.4, -0.9, -0.02] { rates.push_u32_le(r.to_bits()) }
+            b.file.tensor("blk.$l.ssm_a", [4], 0, rates)
+        } else if l % 3 == 1 {
+            b.put("blk.$l.attn_q.weight", 256, 64, 0.4, true)
+            b.put("blk.$l.attn_k.weight", 128, 64, 0.4, true)
+            b.put("blk.$l.attn_v.weight", 128, 64, 0.4, true)
+            b.put("blk.$l.attn_output.weight", 64, 256, 0.1, true)
+        } else {
+            b.put("blk.$l.ffn_up.weight", 96, 64, 0.2, true)
+            b.put("blk.$l.ffn_down.weight", 64, 96, 0.1, true)
+        }
+        if l < 3 { continue }
+        for name in ["loop_gamma", "loop_beta", "loop_gate", "loop_adapter_gate"] {
+            let rows: u64 = if name == "loop_adapter_gate" { 32 } else { 64 }
+            b.put("blk.$l.$name.weight", rows, 32, 0.3, false)
+            b.put("blk.$l.$name.bias", 1, rows, 0.3, false)
+        }
+        b.put("blk.$l.loop_adapter_down.weight", 32, 64, 0.3, true)
+        b.put("blk.$l.loop_adapter_up.weight", 64, 32, 0.3, true)
+    }
+    b.file.finish()
+}
+
+priv fn file_code(f: dory2.kernels.Form) -> u32 {
+    match f {
+        .F32 => 0
+        .F16 => 1
+        .Q4_0 => 2
+        .Q8_0 => 8
+        .Q4_K => 12
+        .BF16 => 30
+    }
+}
+
+/// The logits after `tokens`, fed `step` at a time with room for `batch`.
+pub fn Model.run(m: Model, loops: u64, tokens: [u32], batch: u64, step: u64) -> Vec<f32> needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let s = State.new(m, loops, 32, batch)
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(step, tokens.len() - at)
+        forward(mut s, m, tokens[at..at + n])?
+        at += n
+    }
+    s.logits.clone()
+}
+
+/// The largest difference, relative to the largest value.
+pub fn spread(a: [f32], b: [f32]) -> f64 {
+    let peak: f64 = 0.0
+    let worst: f64 = 0.0
+    for i in 0..a.len() {
+        peak = std.num.max(peak, a[i].to_f64().abs())
+        worst = std.num.max(worst, (a[i] - b[i]).to_f64().abs())
+    }
+    worst / peak
+}
+
+pub const TOKENS: [u32; 11] = [1, 5, 9, 47, 2, 2, 30, 41, 17, 8, 0]
+
+/// How far the logits are from [[Model.reference]], at any loop count, with weights stored in full.
+pub fn definition_error() -> f64 needs { std.tasks.Tasks } fails { dory2.gguf_mmap.Error, Error, BackendError } {
+    let d = tiny_file(.F32)
+    let m = Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    let worst: f64 = 0.0
+    for loops in 1..5u64 {
+        let want = [v.to_f32() for v in m.reference(loops, TOKENS)]
+        let got = provide { LinearBackend.CpuPool } { m.run(loops, TOKENS, 4, 4)? }
+        worst = std.num.max(worst, spread(want, got))
+    }
+    worst
+}
+
+/// How far the logits move when tokens come one at a time instead of in batches.
+pub fn batch_error(form: dory2.kernels.Form) -> f64 needs { std.tasks.Tasks } fails { dory2.gguf_mmap.Error, Error, BackendError } {
+    let d = tiny_file(form)
+    let m = Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    provide { LinearBackend.CpuPool } {
+        let worst: f64 = 0.0
+        for loops in [1u64, 4] {
+            let one = m.run(loops, TOKENS, 1, 1)?
+            worst = std.num.max(worst, std.num.max(spread(one, m.run(loops, TOKENS, 11, 11)?), spread(one, m.run(loops, TOKENS, 5, 3)?)))
+        }
+        worst
+    }
+}
+
+/// How far the logits move when every product is computed in `f64` from the format's definition.
+pub fn backend_error(form: dory2.kernels.Form) -> f64 needs { std.tasks.Tasks } fails { dory2.gguf_mmap.Error, Error, BackendError } {
+    let d = tiny_file(form)
+    let m = Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    let fast = provide { LinearBackend.CpuPool } { m.run(4, TOKENS, 11, 11)? }
+    let slow = provide { LinearBackend.Reference } { m.run(4, TOKENS, 11, 11)? }
+    spread(slow, fast)
+}
+
+test "the engine matches the definition at every loop count" { provide { std.tasks.PoolTasks } { assert definition_error()? < 1.0e-4 } }
+
+test "batching doesn't change the logits" {
+    provide { std.tasks.PoolTasks } {
+        for f in [dory2.kernels.Form.F32, .Q8_0, .Q4_0] { assert batch_error(f)? < 1.0e-6 }
+    }
+}
+
+test "quantized products stay close to f64" { provide { std.tasks.PoolTasks } { assert backend_error(.Q8_0)? < 0.1 } }
+
+test "tokens past the context or the vocabulary are refused, and a cleared state starts afresh" {
+    provide { std.tasks.PoolTasks, LinearBackend.CpuPool } {
+        let d = tiny_file(.Q8_0)
+        let m = Model.load(dory2.gguf_mmap.parse(d)?, d)?
+        let s = State.new(m, 2, 12, 4)
+        forward(mut s, m, TOKENS)?
+        let first = s.logits.clone()
+        assert try { forward(mut s, m, [1, 2])?; false } catch { Error.ContextFull { more, .. } => more == 2, _ => false }
+        assert try { forward(mut s, m, [48])?; false } catch { Error.BadToken { token } => token == 48, _ => false }
+        s.clear()
+        forward(mut s, m, TOKENS)?
+        assert spread(first, s.logits) == 0.0
+    }
+}
+
+test "every run of a sublayer has its own place" {
+    let d = tiny_file(.Q8_0)
+    let c = dory2.gguf_mmap.parse(d)?.config(d)?
+    for loops in 1..5u64 {
+        for r in 0..c.input + loops * c.recurrent + c.output {
+            let (l, k) = run_at(c, loops, r)
+            assert run_index(c, loops, l, k) == r
+        }
+    }
+}

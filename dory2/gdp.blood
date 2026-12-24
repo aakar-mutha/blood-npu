@@ -1,0 +1,542 @@
+/// The gated delta product, Dory 2.0's recurrent mixer, and the small elementwise pieces around it.
+///
+/// Each head keeps a matrix `S` of `rows` by 64. A token shrinks it by the head's decay, then rewrites it
+/// along `steps` unit keys in turn, `S += beta (v - S k) k'`, and reads it back with a unit query,
+/// `S q / 8`. The keys, values and queries first pass through a causal convolution over four tokens and a
+/// SiLU. The rows of `S` never mix, so each runs through a whole batch of tokens in registers.
+namespace dory2.gdp
+
+/// Tokens the convolution spans, itself included.
+pub const TAPS: u64 = 4
+/// Width of a key head. The row kernel is written for it.
+pub const KEY: u64 = 64
+/// `1 / sqrt(KEY)`
+const READ_SCALE: f32 = 0.125
+
+@derive(Copy)
+pub struct Shape {
+    pub heads: u64
+    /// Rows of each head's state.
+    pub rows: u64
+    /// Key and query heads. Each serves `heads / keys` state heads in a row.
+    pub keys: u64
+    pub steps: u64
+    pub eps: f32
+}
+
+/// Width of the output, and of the values of one step.
+pub fn Shape.inner(s: Shape) -> u64 { s.heads * s.rows }
+pub fn Shape.values(s: Shape) -> u64 { s.steps * s.heads * s.rows }
+pub fn Shape.key_width(s: Shape) -> u64 { s.steps * s.keys * KEY }
+pub fn Shape.query_width(s: Shape) -> u64 { s.keys * KEY }
+/// What the convolution runs over: values, keys, queries.
+pub fn Shape.channels(s: Shape) -> u64 { s.values() + s.key_width() + s.query_width() }
+/// A token's decays, one per head, then its betas, `[steps, heads]`.
+priv fn Shape.stage(s: Shape) -> u64 { s.channels() + s.heads + s.steps * s.heads }
+/// Floats that [[step]] reads per token: values, keys, queries, decay and beta logits, and gates.
+pub fn Shape.projected(s: Shape) -> u64 { s.stage() + s.inner() }
+
+/// One sublayer's small tensors. The projections are the caller's.
+pub struct Params {
+    /// `[TAPS, channels]`, the oldest token's taps first.
+    pub taps: Vec<f32>
+    /// Each head's decay rate, below zero.
+    pub rate: Vec<f32>
+    pub rate_bias: Vec<f32>
+    /// The output norm's weights.
+    pub norm: Vec<f32>
+}
+
+/// What one sublayer remembers, for one loop.
+pub struct State {
+    /// For each head its `S`, then room for its output over a batch, so that one task owns both.
+    priv heads: Vec<f32>
+    /// The last three tokens' projections before the convolution, oldest first.
+    priv lines: Vec<f32>
+    priv batch: u64
+}
+
+/// An empty memory that takes up to `batch` tokens at a time.
+pub fn State.new(s: Shape, batch: u64) -> State {
+    State {
+        heads: Vec.filled(s.heads * head_len(s, batch), 0.0)
+        lines: Vec.filled((TAPS - 1) * s.channels(), 0.0)
+        batch
+    }
+}
+
+pub fn State.clear(mut s: State) {
+    std.slice.fill(mut s.heads, 0.0)
+    std.slice.fill(mut s.lines, 0.0)
+}
+
+pub fn State.byte_len(s: State) -> u64 { (s.heads.len() + s.lines.len()) * 4 }
+
+priv fn head_len(s: Shape, batch: u64) -> u64 { s.rows * (KEY + batch) }
+
+/// Working memory for [[step]], shared by every sublayer.
+pub struct Work { stage: Vec<f32> }
+
+pub fn Work.new(s: Shape, batch: u64) -> Work { Work { stage: Vec.filled(batch * s.stage(), 0.0) } }
+
+/// Tokens from which a batch is worth spreading over the pool token by token.
+const PAR_TOKENS: u64 = 4
+
+/// Runs `n` tokens. `p` holds the projections, each `[n, width]`, in the order of [[Shape.projected]];
+/// `y` gets `[n, inner]`, ready for the output projection.
+@overflow(wrap)
+pub fn step(mut y: [f32], p: [f32], l: Params, mut s: State, sh: Shape, n: u64, mut w: Work) needs { std.tasks.Tasks }
+    requires n > 0 && n <= s.batch && p.len() == n * sh.projected() && y.len() == n * sh.inner()
+{
+    let wide = sh.stage()
+    std.tasks.par_for_chunks_mut(mut w.stage[0..n * wide], if n < PAR_TOKENS { n * wide } else { wide }) { c, mut part =>
+        for i in 0..part.len() / wide { prepare(mut part[i * wide..(i + 1) * wide], p, l, s.lines, sh, n, c + i) }
+    }
+    s.remember(p, sh, n)
+    let len = head_len(sh, s.batch)
+    let split = std.tasks.Tasks.width() * (if n < PAR_TOKENS { 1 } else { 4 })
+    let group = std.num.max(sh.heads / split, 1)
+    std.tasks.par_for_chunks_mut(mut s.heads, group * len) { c, mut part =>
+        for i in 0..part.len() / len { run_head(mut part[i * len..(i + 1) * len], w.stage, sh, n, c * group + i) }
+    }
+    let inner = sh.inner()
+    let gates = p[n * wide..]
+    std.tasks.par_for_chunks_mut(mut y, if n < PAR_TOKENS { n * inner } else { inner }) { c, mut part =>
+        for i in 0..part.len() / inner {
+            let t = c + i
+            finish(mut part[i * inner..(i + 1) * inner], gates[t * inner..(t + 1) * inner], s.heads, l.norm, sh, len, t)
+        }
+    }
+}
+
+/// Everything about token `t` that its heads share: convolved and unit keys and queries, convolved
+/// values, decays and betas.
+@overflow(wrap)
+priv fn prepare(mut out: [f32], p: [f32], l: Params, lines: [f32], sh: Shape, n: u64, t: u64) {
+    let all = sh.channels()
+    let from: u64 = 0
+    for width in [sh.values(), sh.key_width(), sh.query_width()] {
+        let src = p[from * n..(from + width) * n]
+        convolve(
+            mut out[from..from + width],
+            line(src, lines, all, from, width, t, 3),
+            line(src, lines, all, from, width, t, 2),
+            line(src, lines, all, from, width, t, 1),
+            src[t * width..(t + 1) * width],
+            l.taps[from..],
+            all,
+        )
+        from += width
+    }
+    let at = sh.values()
+    while at < all {
+        unit(mut out[at..at + KEY])
+        at += KEY
+    }
+    let a = p[all * n + t * sh.heads..all * n + (t + 1) * sh.heads]
+    for h in 0..sh.heads { out[all + h] = decay(a[h] + l.rate_bias[h], l.rate[h]) }
+    let betas = sh.steps * sh.heads
+    let b = p[(all + sh.heads) * n + t * betas..(all + sh.heads) * n + (t + 1) * betas]
+    sigmoids(mut out[all + sh.heads..all + sh.heads + betas], b)
+}
+
+@overflow(wrap)
+priv fn sigmoids(mut out: [f32], x: [f32]) requires out.len() == x.len() { for i in 0..x.len() { out[i] = 1.0 / (1.0 + exp(-x[i])) } }
+
+/// The projection `lag` tokens before token `t`, from this batch or from the memory.
+@inline @overflow(wrap)
+priv fn line(src: [f32], lines: [f32], all: u64, from: u64, width: u64, t: u64, lag: u64) -> [f32] from { src, lines } {
+    if t >= lag { return src[(t - lag) * width..(t - lag + 1) * width] }
+    let row = TAPS - 1 + t - lag
+    lines[row * all + from..row * all + from + width]
+}
+
+/// `silu(taps[0] x3 + taps[1] x2 + taps[2] x1 + taps[3] x0)`, channel by channel.
+@overflow(wrap)
+priv fn convolve(mut out: [f32], x3: [f32], x2: [f32], x1: [f32], x0: [f32], taps: [f32], all: u64)
+    requires x3.len() == out.len() && x2.len() == out.len() && x1.len() == out.len() && x0.len() == out.len()
+{
+    let n = out.len()
+    let t3 = taps[0..n]
+    let t2 = taps[all..all + n]
+    let t1 = taps[2 * all..2 * all + n]
+    let t0 = taps[3 * all..3 * all + n]
+    for i in 0..n { out[i] = silu(t3[i] * x3[i] + t2[i] * x2[i] + t1[i] * x1[i] + t0[i] * x0[i]) }
+}
+
+/// Scales `x` to length 1, or a little under when it is tiny.
+@overflow(wrap)
+priv fn unit(mut x: [f32]) requires x.len() == 64 {
+    let s = std.simd.f32x8.splat(0.0)
+    for i in 0..8u64 {
+        let v = std.simd.f32x8.load_slice(x, 8 * i)
+        s = std.simd.f32x8.fma(v, v, s)
+    }
+    let inv = 1.0 / std.f32.sqrt(dory2.kernels.sum8(s) + 1.0e-6)
+    for i in 0..64u64 { x[i] *= inv }
+}
+
+/// Keeps the last three rows of memory and batch together.
+@overflow(wrap)
+priv fn State.remember(mut s: State, p: [f32], sh: Shape, n: u64) {
+    let all = sh.channels()
+    let keep = TAPS - 1
+    if n < keep { std.slice.copy_within(mut s.lines, 0, n * all, (keep - n) * all) }
+    let first = if n < keep { keep - n } else { 0 }
+    let from: u64 = 0
+    for width in [sh.values(), sh.key_width(), sh.query_width()] {
+        for r in first..keep {
+            let t = n + r - keep
+            let _ = std.slice.copy_from(mut s.lines[r * all + from..r * all + from + width], p[from * n + t * width..from * n + (t + 1) * width])
+        }
+        from += width
+    }
+}
+
+/// Head `h` over the batch. `b` is its state, then its output.
+@overflow(wrap)
+priv fn run_head(mut b: [f32], stage: [f32], sh: Shape, n: u64, h: u64) {
+    let wide = sh.stage()
+    let key_head = h / (sh.heads / sh.keys)
+    for r in 0..sh.rows {
+        let at = r * KEY
+        let s0 = std.simd.f32x8.load_slice(b, at)
+        let s1 = std.simd.f32x8.load_slice(b, at + 8)
+        let s2 = std.simd.f32x8.load_slice(b, at + 16)
+        let s3 = std.simd.f32x8.load_slice(b, at + 24)
+        let s4 = std.simd.f32x8.load_slice(b, at + 32)
+        let s5 = std.simd.f32x8.load_slice(b, at + 40)
+        let s6 = std.simd.f32x8.load_slice(b, at + 48)
+        let s7 = std.simd.f32x8.load_slice(b, at + 56)
+        for t in 0..n {
+            let row = stage[t * wide..(t + 1) * wide]
+            let d = std.simd.f32x8.splat(row[sh.channels() + h])
+            s0 = s0 * d
+            s1 = s1 * d
+            s2 = s2 * d
+            s3 = s3 * d
+            s4 = s4 * d
+            s5 = s5 * d
+            s6 = s6 * d
+            s7 = s7 * d
+            for j in 0..sh.steps {
+                let from = sh.values() + (j * sh.keys + key_head) * KEY
+                let k = row[from..from + KEY]
+                let k0 = std.simd.f32x8.load_slice(k, 0)
+                let k1 = std.simd.f32x8.load_slice(k, 8)
+                let k2 = std.simd.f32x8.load_slice(k, 16)
+                let k3 = std.simd.f32x8.load_slice(k, 24)
+                let k4 = std.simd.f32x8.load_slice(k, 32)
+                let k5 = std.simd.f32x8.load_slice(k, 40)
+                let k6 = std.simd.f32x8.load_slice(k, 48)
+                let k7 = std.simd.f32x8.load_slice(k, 56)
+                let a = std.simd.f32x8.fma(s4, k4, s0 * k0)
+                let e = std.simd.f32x8.fma(s5, k5, s1 * k1)
+                let f = std.simd.f32x8.fma(s6, k6, s2 * k2)
+                let g = std.simd.f32x8.fma(s7, k7, s3 * k3)
+                let seen = dory2.kernels.sum8((a + e) + (f + g))
+                let v = row[(j * sh.heads + h) * sh.rows + r]
+                let m = std.simd.f32x8.splat((v - seen) * row[sh.channels() + sh.heads + j * sh.heads + h])
+                s0 = std.simd.f32x8.fma(k0, m, s0)
+                s1 = std.simd.f32x8.fma(k1, m, s1)
+                s2 = std.simd.f32x8.fma(k2, m, s2)
+                s3 = std.simd.f32x8.fma(k3, m, s3)
+                s4 = std.simd.f32x8.fma(k4, m, s4)
+                s5 = std.simd.f32x8.fma(k5, m, s5)
+                s6 = std.simd.f32x8.fma(k6, m, s6)
+                s7 = std.simd.f32x8.fma(k7, m, s7)
+            }
+            let from = sh.values() + sh.key_width() + key_head * KEY
+            let q = row[from..from + KEY]
+            let a = std.simd.f32x8.fma(s4, std.simd.f32x8.load_slice(q, 32), s0 * std.simd.f32x8.load_slice(q, 0))
+            let e = std.simd.f32x8.fma(s5, std.simd.f32x8.load_slice(q, 40), s1 * std.simd.f32x8.load_slice(q, 8))
+            let f = std.simd.f32x8.fma(s6, std.simd.f32x8.load_slice(q, 48), s2 * std.simd.f32x8.load_slice(q, 16))
+            let g = std.simd.f32x8.fma(s7, std.simd.f32x8.load_slice(q, 56), s3 * std.simd.f32x8.load_slice(q, 24))
+            b[sh.rows * KEY + t * sh.rows + r] = dory2.kernels.sum8((a + e) + (f + g)) * READ_SCALE
+        }
+        std.simd.f32x8.store_slice(s0, mut b, at)
+        std.simd.f32x8.store_slice(s1, mut b, at + 8)
+        std.simd.f32x8.store_slice(s2, mut b, at + 16)
+        std.simd.f32x8.store_slice(s3, mut b, at + 24)
+        std.simd.f32x8.store_slice(s4, mut b, at + 32)
+        std.simd.f32x8.store_slice(s5, mut b, at + 40)
+        std.simd.f32x8.store_slice(s6, mut b, at + 48)
+        std.simd.f32x8.store_slice(s7, mut b, at + 56)
+    }
+}
+
+/// Token `t`'s heads side by side, gated, then normalized in groups.
+@overflow(wrap)
+priv fn finish(mut y: [f32], gate: [f32], heads: [f32], norm: [f32], sh: Shape, len: u64, t: u64) {
+    for h in 0..sh.heads {
+        let from = h * len + (KEY + t) * sh.rows
+        let _ = std.slice.copy_from(mut y[h * sh.rows..(h + 1) * sh.rows], heads[from..from + sh.rows])
+    }
+    for i in 0..y.len() { y[i] *= silu(gate[i]) }
+    let group = sh.inner() / sh.keys
+    for g in 0..sh.keys { rms_scale(mut y[g * group..(g + 1) * group], norm[g * group..(g + 1) * group], sh.eps) }
+}
+
+// --- Elementwise pieces ------------------------------------------------------------------------
+
+/// `e^v` to about 2 parts in 10^7, written without branches so that loops over it vectorize.
+@inline(always) @overflow(wrap)
+pub fn exp(v: f32) -> f32 {
+    // Plain comparisons compile to one instruction each. `std.f32.min` and `max` also order NaNs and zeros.
+    let low = if v < -87.0 { -87.0 } else { v }
+    let x = if low > 88.0 { 88.0 } else { low }
+    // Adding 1.5 * 2^23 rounds to an integer and leaves it in the low bits.
+    let k = std.f32.fma(x, 1.442_695, 12_582_912.0)
+    let n = k - 12_582_912.0
+    let r = std.f32.fma(n, 2.121_944_4e-4, std.f32.fma(n, -0.693_359_375, x))
+    let p = std.f32.fma(r, 0.001_388_888_9, 0.008_333_334)
+    p = std.f32.fma(r, p, 0.041_666_67)
+    p = std.f32.fma(r, p, 0.166_666_67)
+    p = std.f32.fma(r, p, 0.5)
+    p = std.f32.fma(r, p, 1.0)
+    p = std.f32.fma(r, p, 1.0)
+    p * std.f32.from_bits((k.to_bits() << 23) + 0x3f80_0000)
+}
+
+@inline(always)
+pub fn silu(x: f32) -> f32 { x / (1.0 + exp(-x)) }
+
+/// `exp(softplus(x) * rate)`
+pub fn decay(x: f32, rate: f32) -> f32 {
+    std.f64.exp(softplus(x.to_f64()) * rate.to_f64()).to_f32()
+}
+
+/// `ln(1 + e^x)`
+pub fn softplus(x: f64) -> f64 { std.f64.max(x, 0.0) + std.f64.log1p(std.f64.exp(-x.abs())) }
+
+pub fn sigmoid(x: f64) -> f64 { 1.0 / (1.0 + std.f64.exp(-x)) }
+
+/// The sum of squares, in eight lanes.
+@overflow(wrap)
+priv fn energy(x: [f32]) -> f32 {
+    let s = std.simd.f32x8.splat(0.0)
+    let t = s
+    let i: u64 = 0
+    while i + 16 <= x.len() {
+        let a = std.simd.f32x8.load_slice(x, i)
+        let b = std.simd.f32x8.load_slice(x, i + 8)
+        s = std.simd.f32x8.fma(a, a, s)
+        t = std.simd.f32x8.fma(b, b, t)
+        i += 16
+    }
+    dory2.kernels.sum8(s + t)
+}
+
+/// `x / rms(x) * w` in place. The width is a multiple of 16.
+@overflow(wrap)
+pub fn rms_scale(mut x: [f32], w: [f32], eps: f32) requires x.len() == w.len() && x.len() % 16 == 0 {
+    let inv = 1.0 / std.f32.sqrt(energy(x) / x.len().to_f32() + eps)
+    for i in 0..x.len() { x[i] *= inv * w[i] }
+}
+
+/// `max(x, 0)^2` in place.
+pub fn relu2(mut x: [f32]) {
+    for i in 0..x.len() {
+        let v = if x[i] > 0.0 { x[i] } else { 0.0 }
+        x[i] = v * v
+    }
+}
+
+/// `x scale + shift` in place, where `scale` already has its 1 added.
+pub fn modulate(mut x: [f32], scale: [f32], shift: [f32]) requires x.len() == scale.len() && x.len() == shift.len() {
+    for i in 0..x.len() { x[i] = x[i] * scale[i] + shift[i] }
+}
+
+/// `x += y`
+pub fn add(mut x: [f32], y: [f32]) requires x.len() == y.len() { for i in 0..x.len() { x[i] += y[i] } }
+
+/// `x += y scale`
+pub fn add_scaled(mut x: [f32], y: [f32], scale: [f32]) requires x.len() == y.len() && x.len() == scale.len() {
+    for i in 0..x.len() { x[i] += y[i] * scale[i] }
+}
+
+/// `x *= y`
+pub fn scale(mut x: [f32], y: [f32]) requires x.len() == y.len() { for i in 0..x.len() { x[i] *= y[i] } }
+
+// --- The definition, for the tests -------------------------------------------------------------
+
+/// `total` tokens from an empty memory, computed the plain way in `f64`, token after token and element
+/// after element. `p` holds the projections as `[total, width]` matrices, as for [[step]].
+pub fn reference(p: [f32], l: Params, sh: Shape, total: u64) -> Vec<f64> {
+    let all = sh.channels()
+    let inner = sh.inner()
+    let y: Vec<f64> = []
+    let s: Vec<f64> = Vec.filled(sh.heads * sh.rows * KEY, 0.0)
+    for t in 0..total {
+        let x: Vec<f64> = []
+        let from: u64 = 0
+        for width in [sh.values(), sh.key_width(), sh.query_width()] {
+            for i in 0..width {
+                let c: f64 = 0.0
+                for lag in 0..TAPS {
+                    if t >= lag { c += l.taps[(TAPS - 1 - lag) * all + from + i].to_f64() * raw(p, total, from, width, t - lag, i) }
+                }
+                x.push(c * sigmoid(c))
+            }
+            from += width
+        }
+        let out: Vec<f64> = []
+        for h in 0..sh.heads {
+            let kh = h / (sh.heads / sh.keys)
+            let d = std.f64.exp(softplus(raw(p, total, all, sh.heads, t, h) + l.rate_bias[h].to_f64()) * l.rate[h].to_f64())
+            for r in 0..sh.rows {
+                let row = (h * sh.rows + r) * KEY
+                for i in 0..KEY { s[row + i] *= d }
+                for j in 0..sh.steps {
+                    let k = unit_of(x, sh.values() + (j * sh.keys + kh) * KEY)
+                    let beta = sigmoid(raw(p, total, all + sh.heads, sh.steps * sh.heads, t, j * sh.heads + h))
+                    let seen: f64 = 0.0
+                    for i in 0..KEY { seen += s[row + i] * k[i] }
+                    for i in 0..KEY { s[row + i] += beta * (x[(j * sh.heads + h) * sh.rows + r] - seen) * k[i] }
+                }
+                let q = unit_of(x, sh.values() + sh.key_width() + kh * KEY)
+                let read: f64 = 0.0
+                for i in 0..KEY { read += s[row + i] * q[i] }
+                let z = raw(p, total, all + sh.heads + sh.steps * sh.heads, inner, t, h * sh.rows + r)
+                out.push(read / std.f64.sqrt(KEY.to_f64()) * z * sigmoid(z))
+            }
+        }
+        let group = inner / sh.keys
+        for i in 0..inner {
+            let sum: f64 = 0.0
+            for e in i / group * group..(i / group + 1) * group { sum += out[e] * out[e] }
+            y.push(out[i] / std.f64.sqrt(sum / group.to_f64() + sh.eps.to_f64()) * l.norm[i].to_f64())
+        }
+    }
+    y
+}
+
+/// Channel `i` of token `t` in the matrix of `width` columns that starts `from` columns into `p`.
+priv fn raw(p: [f32], total: u64, from: u64, width: u64, t: u64, i: u64) -> f64 { p[from * total + t * width + i].to_f64() }
+
+/// The 64 values at `at`, over their length.
+priv fn unit_of(x: [f64], at: u64) -> Vec<f64> {
+    let sum: f64 = 1.0e-6
+    for i in 0..KEY { sum += x[at + i] * x[at + i] }
+    let out: Vec<f64> = []
+    for i in 0..KEY { out.push(x[at + i] / std.f64.sqrt(sum)) }
+    out
+}
+
+/// Random small tensors for a sublayer.
+pub fn random_params(sh: Shape, mut seed: u64) -> Params {
+    let rate: Vec<f32> = []
+    for _ in 0..sh.heads { rate.push(-0.6 + 0.5 * dory2.kernels.next_unit(mut seed)) }
+    Params {
+        taps: dory2.kernels.random_floats(mut seed, TAPS * sh.channels(), 1.0)
+        rate: move rate
+        rate_bias: dory2.kernels.random_floats(mut seed, sh.heads, 2.0)
+        norm: dory2.kernels.random_floats(mut seed, sh.inner(), 1.5)
+    }
+}
+
+/// Largest difference between [[step]] and [[reference]] on random projections, with the tokens fed in
+/// batches of the given sizes.
+pub fn step_error(sh: Shape, batches: [u64]) -> f64 needs { std.tasks.Tasks } {
+    let seed: u64 = 31
+    let l = random_params(sh, mut seed)
+    let total: u64 = 0
+    let most: u64 = 1
+    for n in batches {
+        total += n
+        most = std.num.max(most, n)
+    }
+    let p = dory2.kernels.random_floats(mut seed, total * sh.projected(), 2.5)
+    let want = reference(p, l, sh, total)
+    let state = State.new(sh, most)
+    let work = Work.new(sh, most)
+    let widths = [sh.values(), sh.key_width(), sh.query_width(), sh.heads, sh.steps * sh.heads, sh.inner()]
+    let done: u64 = 0
+    let worst: f64 = 0.0
+    for n in batches {
+        let part: Vec<f32> = []
+        let from: u64 = 0
+        for width in widths {
+            for v in p.view_of()[from * total + done * width..from * total + (done + n) * width] { part.push(v) }
+            from += width
+        }
+        let y: Vec<f32> = Vec.filled(n * sh.inner(), 0.0)
+        step(mut y, part, l, mut state, sh, n, mut work)
+        for i in 0..y.len() { worst = std.f64.max(worst, (y[i].to_f64() - want[done * sh.inner() + i]).abs()) }
+        done += n
+    }
+    worst
+}
+
+/// Writing with a full beta along a unit key and reading back along it returns the value written:
+/// a Householder step replaces what the state held in that direction.
+pub fn write_read_error() -> f64 {
+    let sh = Shape { heads: 1, rows: 32, keys: 1, steps: 3, eps: 1.0e-5 }
+    let seed: u64 = 8
+    let len = head_len(sh, 1)
+    let b = dory2.kernels.random_floats(mut seed, len, 1.0)
+    let stage = dory2.kernels.random_floats(mut seed, sh.stage(), 1.0)
+    let last = sh.values() + 2 * KEY
+    unit(mut stage[last..last + KEY])
+    for i in 0..KEY { stage[last + KEY + i] = stage[last + i] }
+    stage[sh.channels()] = 0.9
+    for j in 0..3u64 { stage[sh.channels() + 1 + j] = 1.0 }
+    run_head(mut b, stage, sh, 1, 0)
+    let worst: f64 = 0.0
+    for r in 0..32u64 {
+        let want = stage[64 + r].to_f64() / 8.0
+        worst = std.f64.max(worst, (b[32 * KEY + r].to_f64() - want).abs())
+    }
+    worst
+}
+
+/// A small shape with the model's proportions.
+pub const SMALL: Shape = Shape { heads: 8, rows: 32, keys: 2, steps: 3, eps: 1.0e-5 }
+
+test "the recurrent kernel matches the definition, however the tokens are batched" {
+    provide { std.tasks.PoolTasks } {
+        assert step_error(SMALL, [1, 1, 1, 1, 1, 1, 1, 1, 1]) < 2.0e-4
+        assert step_error(SMALL, [9]) < 2.0e-4
+        assert step_error(SMALL, [2, 5, 1, 1]) < 2.0e-4
+        assert step_error(Shape { heads: 6, rows: 16, keys: 3, steps: 1, eps: 1.0e-5 }, [3, 3, 3]) < 2.0e-4
+    }
+}
+
+test "a full write along a key reads back whole" { assert write_read_error() < 1.0e-4 }
+
+/// Largest errors of the elementwise pieces against `f64`.
+pub fn pieces_error() -> f64 {
+    let seed: u64 = 12
+    let x = dory2.kernels.random_floats(mut seed, 256, 9.0)
+    let w = dory2.kernels.random_floats(mut seed, 256, 1.0)
+    let worst: f64 = 0.0
+    let sum: f64 = 0.0
+    for v in x {
+        let d = v.to_f64()
+        sum += d * d
+        worst = std.f64.max(worst, (silu(v).to_f64() - d * sigmoid(d)).abs())
+        worst = std.f64.max(worst, (exp(v).to_f64() / std.f64.exp(d) - 1.0).abs())
+    }
+    let sq = x.clone()
+    relu2(mut sq)
+    let nr = x.clone()
+    rms_scale(mut nr, w, 1.0e-5)
+    let md = x.clone()
+    modulate(mut md, w, x)
+    let root = std.f64.sqrt(sum / 256.0 + 1.0e-5)
+    for i in 0..256u64 {
+        let d = x[i].to_f64()
+        worst = std.f64.max(worst, (sq[i].to_f64() - (if d > 0.0 { d * d } else { 0.0 })).abs())
+        worst = std.f64.max(worst, (nr[i].to_f64() - d / root * w[i].to_f64()).abs())
+        worst = std.f64.max(worst, (md[i].to_f64() - (d * w[i].to_f64() + d)).abs())
+    }
+    worst
+}
+
+test "the elementwise pieces match f64" {
+    assert pieces_error() < 1.0e-5
+    assert (softplus(0.0) - 0.693_147_180_56).abs() < 1.0e-9 && softplus(800.0) == 800.0 && softplus(-800.0) >= 0.0
+    let x: [f32; 4] = [-3.0, 0.0, 2.0, 0.5]
+    relu2(mut x)
+    assert x[0] == 0.0 && x[1] == 0.0 && x[2] == 4.0 && x[3] == 0.25
+}

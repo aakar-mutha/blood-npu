@@ -1,0 +1,12 @@
+Package {
+    name: "dory2"
+    version: "0.1.0"
+    entry: "dory2.main"
+    ffi: Ffi {
+        symbols: [
+            "GlobalMemoryStatusEx"
+            "K32GetProcessMemoryInfo"
+            "GetCurrentProcess"
+        ]
+    }
+}
