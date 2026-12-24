@@ -1,0 +1,59 @@
+// NPU-side shared memory, for checking that the GPU can use it in place. `rpcmem` buffers are what
+// `npu_transport` maps into the Hexagon DSP; importing one with [[vulkan.GpuContext.import_host]]
+// gives both processors the same pages. Only the allocator is bound here: sessions, queues and
+// cache maintenance for the DSP belong to `npu_transport.fastrpc`.
+namespace gpu_backend.rpcmem
+
+const STORE: str = "C:\\Windows\\System32\\DriverStore\\FileRepository"
+const HEAP_ID_SYSTEM: i32 = 25
+const DEFAULT_FLAGS: u32 = 1
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+/// `WIN32_FIND_DATAA.cFileName`: 260 bytes at 44.
+const FIND_DATA_NAME: u64 = 44
+const FIND_DATA_NAME_BYTES: u64 = 260
+
+pub shareable extern service Abi {
+    @indirect
+    fn alloc(fp: u64, heap: i32, flags: u32, bytes: u64) -> u64;
+    @indirect
+    fn free(fp: u64, addr: u64);
+}
+
+/// The NPU driver's allocator. `linear`: end it with [[Heap.close]].
+pub linear struct Heap {
+    priv module: u64
+    priv alloc: u64
+    priv free: u64
+}
+
+/// Loads `libcdsprpc.dll` from the installed NPU driver package.
+pub fn Heap.open() -> Heap needs { gpu_backend.vulkan.Win32, std.Unsafe } fails { gpu_backend.vulkan.Error } {
+    let data = gpu_backend.vulkan.alloc_pages(4096)?
+    defer gpu_backend.vulkan.free_pages(data)
+    let find = gpu_backend.vulkan.Win32.find_first_file_a(c"C:\\Windows\\System32\\DriverStore\\FileRepository\\qcnspmcdm*", data)
+    if find == INVALID_HANDLE { fail gpu_backend.vulkan.last_error("find the NPU driver") }
+    let _ = gpu_backend.vulkan.Win32.find_close(find)
+    let package = gpu_backend.vulkan.read_cstr(data + FIND_DATA_NAME, FIND_DATA_NAME_BYTES)
+    let module: u64 = provide { std.mem.Arena } {
+        try { gpu_backend.vulkan.Win32.load_library_a(std.ffi.CStr.from_str("$STORE\\$package\\libcdsprpc.dll")?) } catch { std.Malformed { .. } => 0 }
+    }
+    if module == 0 { fail gpu_backend.vulkan.last_error("LoadLibraryA(libcdsprpc.dll)") }
+    let alloc = gpu_backend.vulkan.Win32.get_proc_address(module, c"rpcmem_alloc2")
+    let free = gpu_backend.vulkan.Win32.get_proc_address(module, c"rpcmem_free")
+    if alloc == 0 || free == 0 { fail gpu_backend.vulkan.last_error("GetProcAddress(rpcmem_*)") }
+    Heap { module, alloc, free }
+}
+
+/// Address of `bytes` the DSP can map; end it with [[Heap.free]].
+pub fn Heap.alloc(h: Heap, bytes: u64) -> u64 needs { Abi } fails { gpu_backend.vulkan.Error } {
+    let addr = Abi.alloc(h.alloc, HEAP_ID_SYSTEM, DEFAULT_FLAGS, bytes)
+    if addr == 0 { fail gpu_backend.vulkan.Error { op: "rpcmem_alloc2", code: -1 } }
+    addr
+}
+
+pub fn Heap.free(h: Heap, addr: u64) needs { Abi } { Abi.free(h.free, addr) }
+
+pub fn Heap.close(move h: Heap) needs { gpu_backend.vulkan.Win32 } {
+    let Heap { module, .. } = h
+    let _ = gpu_backend.vulkan.Win32.free_library(module)
+}

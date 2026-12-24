@@ -1,0 +1,66 @@
+namespace puli_gpu.puli_spirv
+
+/// Walks `code` instruction by instruction and returns the opcodes, or an empty list when a word
+/// count is zero or runs past the end.
+priv fn opcodes(code: [u32]) -> Vec<u32> {
+    let ops: Vec<u32> = []
+    let at = HEADER_WORDS
+    while at < code.len() {
+        let count = (code[at] >> 16).to_u64()
+        if count == 0 || at + count > code.len() { return [] }
+        ops.push(code[at] & 0xffff)
+        at += count
+    }
+    ops
+}
+
+priv fn count(ops: Vec<u32>, op: u32) -> u64 {
+    let n: u64 = 0
+    for x in ops { if x == op { n += 1 } }
+    n
+}
+
+/// Whether every id that an instruction defines is new and below the header's bound.
+priv fn ids_are_unique(code: [u32]) -> bool {
+    let seen: Set<u32> = Set.new()
+    let at = HEADER_WORDS
+    while at < code.len() {
+        let count = (code[at] >> 16).to_u64()
+        let op = code[at] & 0xffff
+        let first = op == OP_EXT_INST_IMPORT || op == OP_LABEL || (op >= OP_TYPE_VOID && op <= OP_TYPE_FUNCTION)
+        let none = op == OP_CAPABILITY || op == OP_MEMORY_MODEL || op == OP_ENTRY_POINT || op == OP_EXECUTION_MODE || op == OP_DECORATE || op == OP_MEMBER_DECORATE || op == OP_STORE || op == OP_CONTROL_BARRIER || op == OP_FUNCTION_END || (op >= OP_LOOP_MERGE && op <= OP_RETURN && op != OP_LABEL)
+        if !none {
+            let id = code[at + if first { 1 } else { 2 }]
+            if id == 0 || id >= code[3] || !seen.insert(id) { return false }
+        }
+        at += count
+    }
+    true
+}
+
+priv fn well_formed(code: [u32]) -> bool {
+    let ops = opcodes(code)
+    code[0] == MAGIC && code[1] == VERSION_1_3 && code[4] == 0
+        && ops.len() > 0 && ops[0] == OP_CAPABILITY && ops[ops.len() - 1] == OP_FUNCTION_END
+        && count(ops, OP_ENTRY_POINT) == 1 && count(ops, OP_MEMORY_MODEL) == 1 && count(ops, OP_FUNCTION) == 1
+        && ids_are_unique(code)
+}
+
+test "every kernel is a well-formed module" {
+    for rows in [1u32, 2, 4, 8] {
+        assert well_formed(shader_tern2_gemv(rows))
+        assert well_formed(shader_quant4_gemv(rows))
+        assert well_formed(shader_tern2_gemv_f16(rows))
+    }
+    assert well_formed(shader_fwht512())
+    assert well_formed(shader_fwht512_half())
+}
+
+test "each GEMV reduces once per row, and the rotation has two barriers" {
+    assert count(opcodes(shader_tern2_gemv(4)), OP_GROUP_NON_UNIFORM_F_ADD) == 4
+    assert count(opcodes(shader_quant4_gemv(2)), OP_GROUP_NON_UNIFORM_F_ADD) == 2
+    assert count(opcodes(shader_tern2_gemv(4)), OP_CAPABILITY) == 3
+    let rotation = opcodes(shader_fwht512())
+    assert count(rotation, OP_CAPABILITY) == 1
+    assert count(rotation, OP_CONTROL_BARRIER) == 2
+}

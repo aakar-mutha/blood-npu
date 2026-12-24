@@ -1,0 +1,172 @@
+/// Safetensors files: a little-endian `u64` header length, a JSON header, then the tensors' bytes.
+///
+/// [[File]] records where each tensor lies and copies no tensor data, so it works directly over a
+/// memory-mapped file.
+namespace puli_gpu.safetensors
+
+@derive(Copy, Eq, Show)
+pub enum Dtype {
+    F32
+    F16
+    BF16
+    U8
+    I8
+}
+
+pub fn Dtype.size(d: Dtype) -> u64 {
+    match d {
+        .F32 => 4
+        .F16 | .BF16 => 2
+        .U8 | .I8 => 1
+    }
+}
+
+priv fn dtype_of(name: [u8]) -> Option<Dtype> {
+    if name.eq("F32") { return .Some(.F32) }
+    if name.eq("F16") { return .Some(.F16) }
+    if name.eq("BF16") { return .Some(.BF16) }
+    if name.eq("U8") { return .Some(.U8) }
+    if name.eq("I8") { return .Some(.I8) }
+    .None
+}
+
+pub struct Tensor {
+    pub name: str
+    pub dtype: Dtype
+    pub shape: Vec<u64>
+    /// The first byte and the one past the last, counted from the start of the file.
+    pub start: u64
+    pub end: u64
+}
+
+pub fn Tensor.bytes(t: Tensor, data: [u8]) -> [u8] from { data } { data[t.start..t.end] }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The file ends inside the header.
+    Truncated
+    /// The header isn't the JSON the format asks for.
+    BadHeader { at: u64 }
+    /// `name` has a dtype this reader doesn't know.
+    BadDtype { name: str }
+    /// `name`'s offsets run past the file, or don't fit its shape.
+    BadRange { name: str }
+    Missing { name: str }
+    /// `name` doesn't have the dtype or shape its user expects.
+    Unexpected { name: str }
+}
+
+pub struct File { pub tensors: Vec<Tensor> }
+
+/// Reads the header of `data`, a whole safetensors file, and checks every tensor's range.
+pub fn parse(data: [u8]) -> File fails { Error } {
+    if data.len() < 8 { fail Error.Truncated }
+    let size = std.bytes.load_u64_le(data, 0)
+    if size > data.len() - 8 { fail Error.Truncated }
+    let tensors = parse_header(data[8..8 + size], 8 + size, data.len()) catch {
+        std.json.Bad { at, .. } => fail Error.BadHeader { at }
+        e => fail e
+    }
+    File { tensors: move tensors }
+}
+
+priv fn parse_header(header: [u8], base: u64, file_len: u64) -> Vec<Tensor> fails { Error, std.json.Bad } {
+    let out: Vec<Tensor> = []
+    let top = std.json.Cursor.new(header)
+    while top.next_field()? is .Some(f) {
+        if f.key_raw.eq("__metadata__") { continue }
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let .Some(dtype) = dtype_of(f.value.field("dtype")?.as_str_raw()?) else { fail Error.BadDtype { name: move name } }
+        let shape: Vec<u64> = []
+        let dims = f.value.field("shape")?
+        // Checked, so a hostile shape can't wrap round to a plausible size.
+        let size = dtype.size()
+        while dims.next_elem()? is .Some(d) {
+            let n = d.as_u64()?
+            if n != 0 && size > std.u64.MAX / n { fail Error.BadRange { name: move name } }
+            size *= n
+            shape.push(n)
+        }
+        let range = f.value.field("data_offsets")?
+        let from = range.index(0)?.as_u64()?
+        let to = range.index(1)?.as_u64()?
+        if from > to || to > file_len - base || to - from != size { fail Error.BadRange { name: move name } }
+        out.push(Tensor { name: move name, dtype, shape: move shape, start: base + from, end: base + to })
+    }
+    out
+}
+
+/// The bytes of tensor `name` within `data`, once its dtype and shape have been checked.
+pub fn File.expect(f: File, data: [u8], name: str, dtype: Dtype, shape: [u64]) -> [u8] from { data } fails { Error } {
+    for t in f.tensors {
+        if t.name == name {
+            if t.dtype != dtype || !t.shape.view_of().eq(shape) { fail Error.Unexpected { name: name.clone() } }
+            return data[t.start..t.end]
+        }
+    }
+    fail Error.Missing { name: name.clone() }
+}
+
+/// Expands `F32`, `F16` or `BF16` bytes to `f32`, exactly.
+pub fn to_f32(bytes: [u8], dtype: Dtype) -> Vec<f32> requires !(dtype is .U8 | .I8) {
+    let n = bytes.len() / dtype.size()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(match dtype {
+            .F32 => std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i))
+            .F16 => std.f16.from_bits(std.bytes.load_u16_le(bytes, 2 * i)).to_f32()
+            _ => std.f32.from_bits(std.bytes.load_u16_le(bytes, 2 * i).to_u32() << 16)
+        })
+    }
+    out
+}
+
+/// Tensor `name` as floats.
+pub fn File.floats(f: File, data: [u8], name: str, dtype: Dtype, shape: [u64]) -> Vec<f32> fails { Error } {
+    to_f32(f.expect(data, name, dtype, shape)?, dtype)
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+/// A file holding `header` and `data`.
+priv fn build(header: str, data: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u64_le(header.len())
+    v.push_str(header)
+    v.push_bytes(data)
+    v
+}
+
+const SAMPLE: str = "{\"__metadata__\":{\"format\":\"pt\"},\"a.q\":{\"dtype\":\"U8\",\"shape\":[2,3],\"data_offsets\":[0,6]},\"b\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[6,10]},\"c\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[10,12]},\"d\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[12,16]}}  "
+
+test "a small file parses" {
+    // b = [1.0, -2.0] as bfloat16, c = 0.5 as a half, d = 3.0 as a float.
+    let file = build(SAMPLE, b"\x01\x02\x03\x04\x05\x06\x80\x3f\x00\xc0\x00\x38\x00\x00\x40\x40")
+    let f = parse(file)?
+    let q = f.expect(file, "a.q", .U8, [2, 3])?
+    let b = f.floats(file, "b", .BF16, [2])?
+    let c = f.floats(file, "c", .F16, [1])?
+    let d = f.floats(file, "d", .F32, [])?
+    assert f.tensors.len() == 4 && q.eq(b"\x01\x02\x03\x04\x05\x06") && b[0] == 1.0 && b[1] == -2.0 && c[0] == 0.5 && d[0] == 3.0
+}
+
+test "a tensor of the wrong shape, dtype or name is refused" {
+    let file = build(SAMPLE, b"\x01\x02\x03\x04\x05\x06\x80\x3f\x00\xc0\x00\x38\x00\x00\x40\x40")
+    let f = parse(file)?
+    assert (try f.expect(file, "a.q", .U8, [3, 2])).err() == Option.Some(Error.Unexpected { name: "a.q" })
+    assert (try f.expect(file, "a.q", .I8, [2, 3])).err() == Option.Some(Error.Unexpected { name: "a.q" })
+    assert (try f.expect(file, "zz", .U8, [6])).err() == Option.Some(Error.Missing { name: "zz" })
+}
+
+test "broken files are refused" {
+    let file = build(SAMPLE, b"\x01\x02\x03\x04\x05\x06\x80\x3f\x00\xc0\x00\x38\x00\x00\x40\x40")
+    for n in 0..file.len() { assert (try parse(file[..n])).is_err() }
+    let past = build("{\"a\":{\"dtype\":\"U8\",\"shape\":[9],\"data_offsets\":[0,9]}}", b"12345678")
+    assert (try parse(past)).err() == Option.Some(Error.BadRange { name: "a" })
+    let short = build("{\"a\":{\"dtype\":\"F16\",\"shape\":[3],\"data_offsets\":[0,5]}}", b"12345678")
+    assert (try parse(short)).err() == Option.Some(Error.BadRange { name: "a" })
+    let wrap = build("{\"a\":{\"dtype\":\"U8\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}", b"")
+    assert (try parse(wrap)).err() == Option.Some(Error.BadRange { name: "a" })
+    let odd = build("{\"a\":{\"dtype\":\"Q3\",\"shape\":[1],\"data_offsets\":[0,1]}}", b"1")
+    assert (try parse(odd)).err() == Option.Some(Error.BadDtype { name: "a" })
+}

@@ -1,0 +1,400 @@
+// gpu_probe: reports the Adreno GPU's Vulkan compute capabilities, proves buffers are shared with
+// the CPU without copies, and checks and times every shader against CPU arithmetic.
+namespace gpu_backend
+
+const MIB: u64 = 1024 * 1024
+/// Every buffer here is a multiple of this: the page size, and what host-pointer import requires.
+const PAGE: u64 = 4096
+
+/// A result further from the CPU's than its tolerance.
+struct Mismatch {
+    what: str
+    error: f64
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn hex(x: u64) -> str {
+    let s = "0x"
+    s.push_hex_u64(x, 1)
+    s
+}
+
+priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }
+
+/// `x` with `decimals` places.
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64(mut s, x, decimals)
+    s
+}
+
+priv fn sci(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_sci(mut s, x, 2)
+    s
+}
+
+priv fn us(ns: u64) -> str { fixed(ns.to_f64() / 1000.0, 1) }
+
+/// Bytes per nanosecond, which is GB/s.
+priv fn rate(bytes: u64, ns: u64) -> str { if ns == 0 { "n/a" } else { fixed(bytes.to_f64() / ns.to_f64(), 1) } }
+
+priv fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+/// Workgroups that cover `n` invocations.
+priv fn groups(n: u64) -> u32 { ((n + spirv.LOCAL_SIZE.to_u64() - 1) / spirv.LOCAL_SIZE.to_u64()).to_u32() }
+
+priv fn abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+priv fn floats(addr: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(addr) }
+
+/// Fails unless `error` is within `tolerance`; a NaN fails too.
+priv fn expect(what: str, error: f64, tolerance: f64) fails { Mismatch } {
+    if !(error <= tolerance) { fail Mismatch { what: what.clone(), error } }
+}
+
+// ---- Capabilities ------------------------------------------------------------------------------
+
+priv fn version(v: u32) -> str { "${(v >> 22) & 0x7f}.${(v >> 12) & 0x3ff}.${v & 0xfff}" }
+
+priv fn first_line(s: str) -> str { s.lines().get_cloned(0) ?? "" }
+
+priv fn memory_flags(flags: u32) -> str {
+    let names: Vec<str> = []
+    if flags & vulkan.MEMORY_DEVICE_LOCAL != 0 { names.push("DEVICE_LOCAL") }
+    if flags & vulkan.MEMORY_HOST_VISIBLE != 0 { names.push("HOST_VISIBLE") }
+    if flags & vulkan.MEMORY_HOST_COHERENT != 0 { names.push("HOST_COHERENT") }
+    if flags & vulkan.MEMORY_HOST_CACHED != 0 { names.push("HOST_CACHED") }
+    let other = flags & ~15u32
+    if other != 0 { names.push(hex(other.to_u64())) }
+    std.text.join(names, " | ")
+}
+
+priv fn print_device(d: vulkan.DeviceInfo) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("[gpu] name               ${d.name}")?
+    say("[gpu] API version        ${version(d.api_version)}, ${first_line(d.driver)}")?
+    say("[gpu] subgroup size      ${d.subgroup_size} (range ${d.min_subgroup_size}-${d.max_subgroup_size}, pinnable: ${yes_no(d.subgroup_pinning)}, arithmetic: ${yes_no(d.subgroup_arithmetic)})")?
+    say("[gpu] workgroup limits   ${d.max_invocations} invocations, ${d.max_shared_memory} B shared memory")?
+    say("[gpu] storage buffers    ${d.max_storage_range / 1024 / 1024} MiB per binding, offsets aligned to ${d.storage_alignment} B")?
+    for n in 0..d.families.len() {
+        let f = d.families[n]
+        say("[gpu] queue family $n     ${f.count} queue(s), graphics: ${yes_no(f.flags & vulkan.QUEUE_GRAPHICS != 0)}, compute: ${yes_no(f.flags & vulkan.QUEUE_COMPUTE != 0)}")?
+    }
+    for n in 0..d.heaps.len() {
+        let h = d.heaps[n]
+        say("[mem] heap $n             ${h.bytes / MIB} MiB, device local: ${yes_no(h.device_local)}")?
+    }
+    for n in 0..d.types.len() {
+        let t = d.types[n]
+        let uma = if t.flags & vulkan.MEMORY_UMA == vulkan.MEMORY_UMA { "  <- UMA" } else { "" }
+        say("[mem] type $n (heap ${t.heap})    ${memory_flags(t.flags)}$uma")?
+    }
+    say("[ext] ${d.extensions} device extensions, VK_EXT_external_memory_host: ${yes_no(d.host_import)} (alignment ${d.host_import_alignment} B)")?
+}
+
+// ---- vec_add_f32 -------------------------------------------------------------------------------
+
+const ADD_N: u64 = 1024
+
+/// Adds two vectors that the CPU writes into `b`'s own memory, and checks the sum the GPU leaves
+/// there. `seed` varies the inputs.
+priv fn vec_add_in(c: vulkan.GpuContext, p: vulkan.ComputePipeline, b: vulkan.GpuBuffer, seed: f32) -> (vulkan.Timing, f64)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe }
+    fails { vulkan.Error }
+{
+    let bytes = ADD_N * 4
+    let x = floats(b.addr())
+    let y = floats(b.addr() + PAGE)
+    let out = floats(b.addr() + 2 * PAGE)
+    for i in 0..ADD_N {
+        x.write_at(i, i.to_f32() * 0.25 + seed)
+        y.write_at(i, i.to_f32() * 0.5 - 2.0)
+        out.write_at(i, std.f32.NAN)
+    }
+    let t = c.run(p, [b.slice(0, bytes), b.slice(PAGE, bytes), b.slice(2 * PAGE, bytes)], [ADD_N.to_u32(), 0, 0, 0], groups(ADD_N))?
+    let worst: f64 = 0.0
+    for i in 0..ADD_N { worst = worse(worst, out.read_at(i).to_f64() - (x.read_at(i) + y.read_at(i)).to_f64()) }
+    (t, worst)
+}
+
+/// The larger of `worst` and `|error|`, keeping NaN.
+priv fn worse(worst: f64, error: f64) -> f64 { if abs(error) <= worst { worst } else { abs(error) } }
+
+priv fn probe_vec_add(c: vulkan.GpuContext) needs { vulkan.Win32, vulkan.Vk, rpcmem.Abi, std.Unsafe, std.sys.Stdio } fails { vulkan.Error, Mismatch, std.sys.IoError } {
+    let p = c.pipeline(spirv.vec_add_f32(), 3, spirv.PUSH_BYTES, 0)?
+    defer c.destroy_pipeline(move p)
+    let b = c.alloc(3 * PAGE)?
+    defer c.free(move b)
+    let _ = vec_add_in(c, p, b, 3.0)?
+    let (t, e) = vec_add_in(c, p, b, 1.0)?
+    say("[run] vec_add_f32(n=$ADD_N): gpu=${us(t.gpu_ns)} us, host=${us(t.host_ns)} us, max_err=${sci(e)}, memory type ${b.memory_type}")?
+    expect("vec_add_f32", e, 1.0e-4)?
+    if c.info.host_import {
+        let pages = vulkan.alloc_pages(3 * PAGE)?
+        defer vulkan.free_pages(pages)
+        probe_import(c, p, "VirtualAlloc", pages)?
+        probe_rpcmem(c, p)?
+    }
+}
+
+/// Runs `p` directly on the caller's pages, twice: were the import a copy, the second run would
+/// not see what the CPU wrote after it, nor the CPU the GPU's result.
+priv fn probe_import(c: vulkan.GpuContext, p: vulkan.ComputePipeline, what: str, pages: u64)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+{
+    let b = c.import_host(pages, 3 * PAGE)?
+    defer c.free(move b)
+    let (_, first) = vec_add_in(c, p, b, 1.0)?
+    let (t, second) = vec_add_in(c, p, b, 100.0)?
+    say("[zero-copy] $what pages at ${hex(pages)} imported as memory type ${b.memory_type}")?
+    say("[zero-copy] vec_add_f32 in place: gpu=${us(t.gpu_ns)} us, max_err=${sci(first)}, after the CPU rewrote the pages: max_err=${sci(second)}")?
+    expect("vec_add_f32 on $what pages", worse(first, second), 1.0e-4)?
+}
+
+/// The same on memory from the NPU driver's allocator. A machine without that driver, or a driver
+/// that refuses, is a finding to report rather than a failure.
+priv fn probe_rpcmem(c: vulkan.GpuContext, p: vulkan.ComputePipeline)
+    needs { vulkan.Win32, vulkan.Vk, rpcmem.Abi, std.Unsafe, std.sys.Stdio }
+    fails { Mismatch, std.sys.IoError }
+{
+    try {
+        let heap = rpcmem.Heap.open()?
+        defer rpcmem.Heap.close(move heap)
+        let pages = heap.alloc(3 * PAGE)?
+        defer heap.free(pages)
+        probe_import(c, p, "rpcmem", pages)?
+    } catch {
+        vulkan.Error { op, code } => say("[zero-copy] rpcmem not shared: $op gave $code")?
+        _ => ?
+    }
+}
+
+// ---- matmul_f32 --------------------------------------------------------------------------------
+
+const MAT_M: u64 = 16
+const MAT_K: u64 = 256
+const MAT_N: u64 = 64
+
+priv fn probe_matmul(c: vulkan.GpuContext) needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio } fails { vulkan.Error, Mismatch, std.sys.IoError } {
+    let p = c.pipeline(spirv.matmul_f32(), 3, spirv.PUSH_BYTES, 0)?
+    defer c.destroy_pipeline(move p)
+    let a = c.alloc(MAT_M * MAT_K * 4)?
+    defer c.free(move a)
+    let b = c.alloc(MAT_N * MAT_K * 4)?
+    defer c.free(move b)
+    let out = c.alloc(MAT_M * MAT_N * 4)?
+    defer c.free(move out)
+    let pa = floats(a.addr())
+    let pb = floats(b.addr())
+    for i in 0..MAT_M * MAT_K { pa.write_at(i, ((i * 17 + 3) % 19).to_f32() * 0.05 - 0.45) }
+    for i in 0..MAT_N * MAT_K { pb.write_at(i, ((i * 13 + 7) % 23).to_f32() * 0.04 - 0.44) }
+    let bindings: [vulkan.Slice; 3] = [a.slice(0, a.bytes()), b.slice(0, b.bytes()), out.slice(0, out.bytes())]
+    let push: [u32; 4] = [MAT_M.to_u32(), MAT_N.to_u32(), MAT_K.to_u32(), 0]
+    let _ = c.run(p, bindings, push, groups(MAT_M * MAT_N))?
+    let t = c.run(p, bindings, push, groups(MAT_M * MAT_N))?
+    let po = floats(out.addr())
+    let worst: f64 = 0.0
+    for r in 0..MAT_M {
+        for n in 0..MAT_N {
+            let sum: f64 = 0.0
+            for k in 0..MAT_K { sum += pa.read_at(r * MAT_K + k).to_f64() * pb.read_at(n * MAT_K + k).to_f64() }
+            worst = worse(worst, po.read_at(r * MAT_N + n).to_f64() - sum)
+        }
+    }
+    say("[run] matmul_f32(${MAT_M}x${MAT_K}x${MAT_N}): gpu=${us(t.gpu_ns)} us, host=${us(t.host_ns)} us, max_err=${sci(worst)}")?
+    expect("matmul_f32", worst, 1.0e-4)?
+}
+
+// ---- gemv benchmark ----------------------------------------------------------------------------
+
+const GEMV_M: u64 = 2048
+const GEMV_K: u64 = 4096
+const GEMV_WARMUP: u64 = 10
+const GEMV_RUNS: u64 = 50
+/// Products recorded into one submission to show the cost without a round trip each.
+const GEMV_CHAIN: u64 = 32
+
+@overflow(wrap)
+priv fn next_random(x: u32) -> u32 { x * 1_664_525 + 1_013_904_223 }
+
+/// Fills `W` with pseudo-random blocks (every byte value occurs, scales of 0.0005 to 0.03) and `x`
+/// with values in [-1, 1).
+priv fn fill_gemv(w: u64, x: u64) needs { std.Unsafe } {
+    let scales: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(w)
+    let bytes: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(w)
+    let state: u32 = 12345
+    for b in 0..GEMV_M * GEMV_K / 32 {
+        state = next_random(state)
+        let scale = 0.0005 + (state >> 16).to_f32() * (0.0295 / 65536.0)
+        scales.write_at(b * 17, scale.to_f16().to_bits())
+        for q in 0..32u64 {
+            state = next_random(state)
+            bytes.write_at(b * 34 + 2 + q, (state >> 24).to_u8())
+        }
+    }
+    let xs = floats(x)
+    for i in 0..GEMV_K {
+        state = next_random(state)
+        xs.write_at(i, (state >> 8).to_f32() / 8_388_608.0 - 1.0)
+    }
+}
+
+/// `W * x` in f64: exact enough to stand as the truth for an f32 result.
+priv fn gemv_reference(w: u64, x: u64) -> Vec<f64> needs { std.Unsafe } {
+    let scales: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(w)
+    let bytes: std.ffi.MutPtr<i8> = std.ffi.MutPtr.from_raw(w)
+    let xs = floats(x)
+    let out: Vec<f64> = []
+    let per_row = GEMV_K / 32
+    for m in 0..GEMV_M {
+        let sum: f64 = 0.0
+        for b in 0..per_row {
+            let block = m * per_row + b
+            let dot: f64 = 0.0
+            for q in 0..32u64 { dot += bytes.read_at(block * 34 + 2 + q).to_f64() * xs.read_at(b * 32 + q).to_f64() }
+            sum += dot * std.f16.from_bits(scales.read_at(block * 17)).to_f64()
+        }
+        out.push(sum)
+    }
+    out
+}
+
+/// Median of `xs`, which it sorts.
+priv fn median(mut xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+/// Times `W * x` with the weights in `w` and checks every result.
+priv fn bench_gemv(c: vulkan.GpuContext, p: vulkan.ComputePipeline, where: str, w: vulkan.GpuBuffer, x: vulkan.GpuBuffer, y: vulkan.GpuBuffer, want: Vec<f64>)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+{
+    let w_bytes = GEMV_M * GEMV_K / spirv.Q8_0_BLOCK_ELEMS * spirv.Q8_0_BLOCK_BYTES
+    let bindings: [vulkan.Slice; 3] = [w.slice(0, w_bytes), x.slice(0, GEMV_K * 4), y.slice(0, GEMV_M * 4)]
+    let push: [u32; 4] = [GEMV_M.to_u32(), GEMV_K.to_u32(), 0, 0]
+    let rows = spirv.GEMV_ROWS.to_u64()
+    let count = ((GEMV_M + rows - 1) / rows).to_u32()
+    let out = floats(y.addr())
+    for m in 0..GEMV_M { out.write_at(m, std.f32.NAN) }
+    let gpu: Vec<u64> = []
+    let host: Vec<u64> = []
+    for n in 0..GEMV_WARMUP + GEMV_RUNS {
+        let t = c.run(p, bindings, push, count)?
+        if n >= GEMV_WARMUP {
+            gpu.push(t.gpu_ns)
+            host.push(t.host_ns)
+        }
+    }
+    let worst: f64 = 0.0
+    let largest: f64 = 0.0
+    for m in 0..GEMV_M {
+        worst = worse(worst, out.read_at(m).to_f64() - want[m])
+        largest = worse(largest, want[m])
+    }
+    let gpu_ns = median(mut gpu)
+    let host_ns = median(mut host)
+    say("[run] gemv_q8_0(${GEMV_M}x${GEMV_K}, $w_bytes B in $where), median of $GEMV_RUNS:")?
+    say("[run]   gpu=${us(gpu_ns)} us (best ${us(gpu[0])}), ${rate(w_bytes, gpu_ns)} GB/s of weights; host round trip=${us(host_ns)} us, ${rate(w_bytes, host_ns)} GB/s")?
+    say("[run]   max_err=${sci(worst)} against an f64 CPU product with |y| up to ${fixed(largest, 1)}")?
+    expect("gemv_q8_0 in $where", worst, 1.0e-3)?
+
+    c.begin()?
+    for n in 0..GEMV_CHAIN {
+        if n > 0 { c.barrier() }
+        c.dispatch(p, bindings, push, count)?
+    }
+    let t = c.submit(true)?
+    let each = t.host_ns / GEMV_CHAIN
+    say("[run]   $GEMV_CHAIN chained in one submission: ${us(each)} us each by the CPU clock, ${rate(w_bytes, each)} GB/s")?
+}
+
+priv fn probe_gemv(c: vulkan.GpuContext) needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio } fails { vulkan.Error, Mismatch, std.sys.IoError } {
+    let t0 = vulkan.now_ns()
+    let code = spirv.gemv_q8_0(spirv.GEMV_ROWS)
+    let t1 = vulkan.now_ns()
+    let p = c.pipeline(code, 3, spirv.PUSH_BYTES, spirv.LOCAL_SIZE)?
+    defer c.destroy_pipeline(move p)
+    say("[run] gemv_q8_0: ${code.len()} SPIR-V words assembled in ${us(t1 - t0)} us, pipeline compiled in ${us(vulkan.now_ns() - t1)} us")?
+    let w_bytes = GEMV_M * GEMV_K / spirv.Q8_0_BLOCK_ELEMS * spirv.Q8_0_BLOCK_BYTES
+    let w = c.alloc(w_bytes)?
+    defer c.free(move w)
+    let x = c.alloc(GEMV_K * 4)?
+    defer c.free(move x)
+    let y = c.alloc(GEMV_M * 4)?
+    defer c.free(move y)
+    fill_gemv(w.addr(), x.addr())
+    let want = gemv_reference(w.addr(), x.addr())
+    bench_gemv(c, p, "a Vulkan UMA buffer", w, x, y, want)?
+    if c.info.host_import {
+        let bytes = round_up(w_bytes, PAGE)
+        let pages = vulkan.alloc_pages(bytes)?
+        defer vulkan.free_pages(pages)
+        let imported = c.import_host(pages, bytes)?
+        defer c.free(move imported)
+        // The same weights and x: the generator starts from a fixed seed.
+        fill_gemv(pages, x.addr())
+        bench_gemv(c, p, "imported VirtualAlloc pages", imported, x, y, want)?
+    }
+}
+
+// ---- Entry -------------------------------------------------------------------------------------
+
+/// Writes every shader to `dir` as `.spv`, for checking with outside tools such as `spirv-val`.
+priv fn dump_spirv(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let shaders: [(str, Vec<u32>); 3] = [("vec_add_f32", spirv.vec_add_f32()), ("matmul_f32", spirv.matmul_f32()), ("gemv_q8_0", spirv.gemv_q8_0(spirv.GEMV_ROWS))]
+    for s in shaders {
+        let raw: Vec<u8> = []
+        for w in s.1 { raw.push_u32_le(w) }
+        let path = std.path.join(dir, "${s.0}.spv")
+        std.sys.Fs.write(path, raw)?
+        say("wrote $path")?
+    }
+}
+
+/// Picks the vendor's own Adreno driver: Microsoft's Direct3D 12 translation layer lists the same
+/// GPU a second time.
+priv fn probe_gpu() needs { vulkan.Win32, vulkan.Vk, rpcmem.Abi, std.Unsafe, std.sys.Stdio } fails { vulkan.Error, Mismatch, std.sys.IoError } {
+    let i = vulkan.Instance.open()?
+    defer vulkan.Instance.close(move i)
+    let chosen: Option<u64> = .None
+    for device in i.devices()? {
+        let d = i.describe(device)?
+        let pick = d.is_qualcomm() && chosen.is_none()
+        say("[vk] device: ${d.name}, Vulkan ${version(d.api_version)}${if pick { "  <- using" } else { "" }}")?
+        if pick { chosen = .Some(device) }
+    }
+    let .Some(device) = chosen else { fail vulkan.Error { op: "find a Qualcomm Vulkan driver", code: -1 } }
+    let c = vulkan.GpuContext.open(i, device)?
+    defer vulkan.GpuContext.close(move c)
+    print_device(c.info)?
+    say("[gpu] computing on       queue family ${c.family}")?
+    probe_vec_add(c)?
+    probe_matmul(c)?
+    probe_gemv(c)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    try {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "--dump-spirv" {
+            dump_spirv(args[1])?
+            return 0
+        }
+        if args.len() > 0 {
+            std.sys.Stdio.eprintln("usage: gpu_probe [--dump-spirv DIR]")
+            return 2
+        }
+        provide { vulkan.Win32, std.Unsafe } {
+            provide { vulkan.Vk, rpcmem.Abi } { probe_gpu()? }
+        }
+        say("gpu_probe: ok")?
+        0
+    } catch {
+        vulkan.Error { op, code } => { std.sys.Stdio.eprintln("gpu_probe: $op failed, code $code"); 1 }
+        Mismatch { what, error } => { std.sys.Stdio.eprintln("gpu_probe: $what is off by ${sci(error)}"); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}

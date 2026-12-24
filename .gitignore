@@ -1,0 +1,31 @@
+# Blood compiler caches & build outputs
+.blood/
+*.exe
+*.dll
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.out
+*.ll
+*.s
+*.spv
+
+# Hexagon DSP build artifacts & local test-signing catalogs
+dsp/build/
+*.cat
+*.pfx
+*.cer
+
+# Model weights (downloaded separately)
+*.gguf
+*.st
+*.safetensors
+*.weights
+models/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,947 @@
+// puli_gpu_bench: checks the Loyal-Puli-1.5-30B kernels against f64 CPU arithmetic on the live
+// Adreno GPU, times them at the model's matrix shapes, and projects a 52-layer decode step. All GPU
+// data lives in VirtualAlloc pages imported zero-copy (`VK_EXT_external_memory_host`).
+//
+// The ternary product comes in two forms, timed side by side: "f32" (errors around 1e-6) and
+// "fp16" (what the model's own Metal kernel computes; faster, errors around 1e-3 relative).
+namespace puli_gpu
+
+const PAGE: u64 = 4096
+/// Offsets inside a region: a multiple of every storage-buffer alignment in use.
+const SLOT: u64 = 256
+
+const HIDDEN: u64 = 6656
+const INTERMEDIATE: u64 = 19968
+/// 32 heads of 128.
+const QUERIES: u64 = 4096
+/// 2 key/value heads of 128.
+const KEYS: u64 = 256
+const VOCAB: u64 = 202048
+const LAYERS: u64 = 52
+/// Rows of `lm_head` per binding: 109 MB of the 128 MiB a binding may cover.
+const HEAD_CHUNK: u64 = 32768
+
+const WARMUP: u64 = 4
+const RUNS: u64 = 21
+const CHAIN: u64 = 16
+const CHAIN_RUNS: u64 = 7
+
+const TOLERANCE: f64 = 1.0e-4
+/// For the FP16 path, relative to the largest |y| (or 1).
+const HALF_TOLERANCE: f64 = 2.0e-3
+const DEFAULT_MODEL: str = "../../models/Loyal-Puli-1.5-30B"
+
+/// A result further from the CPU's than its tolerance.
+struct Mismatch {
+    what: str
+    error: f64
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64(mut s, x, decimals)
+    s
+}
+
+priv fn sci(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_sci(mut s, x, 2)
+    s
+}
+
+priv fn ms(ns: u64) -> str { fixed(ns.to_f64() / 1.0e6, 3) }
+
+/// Bytes per nanosecond, which is GB/s.
+priv fn rate(bytes: u64, ns: u64) -> str { if ns == 0 { "n/a" } else { fixed(bytes.to_f64() / ns.to_f64(), 1) } }
+
+priv fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+priv fn abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+priv fn median(mut xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+// ---- Host memory -------------------------------------------------------------------------------
+
+priv fn floats(addr: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(addr) }
+
+priv fn words(addr: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(addr) }
+
+priv fn put_floats(addr: u64, xs: [f32]) needs { std.Unsafe } {
+    let p = floats(addr)
+    for i in 0..xs.len() { p.write_at(i, xs[i]) }
+}
+
+/// `xs` as the f16 pairs [[puli_spirv.shader_tern2_gemv_f16]] reads: word `t` of each run of 16
+/// holds elements `7 - t` and `15 - t`.
+priv fn put_kernel_pairs(addr: u64, xs: [f32]) needs { std.Unsafe }
+    requires xs.len() % 16 == 0
+{
+    let p = words(addr)
+    for n in 0..xs.len() / 2 {
+        let low = n / 8 * 16 + 7 - n % 8
+        p.write_at(n, xs[low].to_f16().to_bits().to_u32() | (xs[low + 8].to_f16().to_bits().to_u32() << 16))
+    }
+}
+
+/// The inverse of [[put_kernel_pairs]].
+priv fn get_kernel_pairs(addr: u64, n: u64) -> Vec<f32> needs { std.Unsafe }
+    requires n % 16 == 0
+{
+    let p = words(addr)
+    let out: Vec<f32> = [0.0 for _ in 0..n]
+    for i in 0..n / 2 {
+        let low = i / 8 * 16 + 7 - i % 8
+        let word = p.read_at(i)
+        out[low] = std.f16.from_bits((word & 0xffff).to_u16()).to_f32()
+        out[low + 8] = std.f16.from_bits((word >> 16).to_u16()).to_f32()
+    }
+    out
+}
+
+priv fn put_words(addr: u64, xs: [u32]) needs { std.Unsafe } {
+    let p = words(addr)
+    for i in 0..xs.len() { p.write_at(i, xs[i]) }
+}
+
+/// `xs` as bytes, the last word zero-padded.
+priv fn put_bytes(addr: u64, xs: [u8]) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(addr)
+    for i in 0..xs.len() { p.write_at(i, xs[i]) }
+}
+
+priv fn get_floats(addr: u64, n: u64) -> Vec<f32> needs { std.Unsafe } {
+    let p = floats(addr)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(p.read_at(i)) }
+    out
+}
+
+/// A span of a region: an offset and a length in bytes.
+@derive(Copy)
+struct Span {
+    at: u64
+    bytes: u64
+}
+
+/// Hands out spans of a region that is `capacity` bytes long.
+struct Bump {
+    used: u64
+    capacity: u64
+}
+
+priv fn Bump.take(mut b: Bump, bytes: u64) -> Span {
+    let at = b.used
+    let span = Span { at, bytes: round_up(bytes, 4) }
+    b.used = round_up(at + span.bytes, SLOT)
+    assert b.used <= b.capacity
+    span
+}
+
+priv fn view(buffer: vulkan.GpuBuffer, s: Span) -> vulkan.Slice
+    requires s.bytes > 0 && s.at <= buffer.bytes() && s.bytes <= buffer.bytes() - s.at
+{
+    buffer.slice(s.at, s.bytes)
+}
+
+// ---- Synthetic data ----------------------------------------------------------------------------
+
+struct Rng {
+    state: u64
+}
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { (r.next() >> 32) * n >> 32 }
+
+/// Uniform in [lo, hi).
+priv fn Rng.uniform(mut r: Rng, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * ((r.next() >> 40).to_f32() / 16_777_216.0) }
+
+priv fn Rng.vector(mut r: Rng, n: u64, lo: f32, hi: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.uniform(lo, hi)) }
+    out
+}
+
+priv fn Rng.bytes(mut r: Rng, n: u64, lo: u64, span: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push((lo + r.below(span)).to_u8()) }
+    out
+}
+
+// ---- Matrices ----------------------------------------------------------------------------------
+
+/// A ternary matrix as the model stores it, apart from the recode.
+struct Ternary {
+    m: u64
+    k: u64
+    base3: Vec<u8>
+    gains: Vec<u8>
+    scales: Vec<u8>
+    rows: Vec<f32>
+}
+
+priv fn Ternary.random(m: u64, k: u64, mut r: Rng) -> Ternary {
+    let n = m * k
+    Ternary {
+        m
+        k
+        base3: r.bytes((n + 4) / codec.TRITS_PER_BYTE, 0, 243)
+        gains: r.bytes(n / codec.GAIN_WEIGHTS, 0, 256)
+        // 2^-1 .. 2^1
+        scales: r.bytes(n / codec.SCALE_WEIGHTS, 104, 49)
+        rows: r.vector(m, 0.02, 0.1)
+    }
+}
+
+/// Where one ternary matrix lies in a region.
+@derive(Copy)
+struct TernarySpans {
+    m: u64
+    k: u64
+    q: Span
+    g: Span
+    s: Span
+    r: Span
+}
+
+/// What one product reads of the matrix itself.
+priv fn TernarySpans.weight_bytes(t: TernarySpans) -> u64 { t.q.bytes + t.g.bytes + t.s.bytes + t.r.bytes }
+
+priv fn ternary_bytes(m: u64, k: u64) -> u64 {
+    let n = m * k
+    round_up(n / 4, SLOT) + round_up(n / codec.GAIN_WEIGHTS, SLOT) + round_up(n / codec.SCALE_WEIGHTS, SLOT) + round_up(m * 4, SLOT)
+}
+
+/// Recodes `t` and writes it into the region at `pages`.
+priv fn Ternary.place(t: Ternary, mut b: Bump, pages: u64) -> TernarySpans needs { std.Unsafe } {
+    let n = t.m * t.k
+    let spans = TernarySpans { m: t.m, k: t.k, q: b.take(n / 4), g: b.take(t.gains.len()), s: b.take(t.scales.len()), r: b.take(t.m * 4) }
+    put_words(pages + spans.q.at, codec.recode(t.base3, n))
+    put_bytes(pages + spans.g.at, t.gains)
+    put_bytes(pages + spans.s.at, t.scales)
+    put_floats(pages + spans.r.at, t.rows)
+    spans
+}
+
+/// A 4-bit matrix: two weights a byte and an f16 scale per 64.
+struct Quant4 {
+    m: u64
+    k: u64
+    q: Vec<u8>
+    scales: Vec<u16>
+}
+
+priv fn Quant4.random(m: u64, k: u64, mut r: Rng) -> Quant4 {
+    let n = m * k
+    let q: Vec<u8> = Vec.with_capacity(n / 2)
+    for _ in 0..n / 16 {
+        let bits = r.next()
+        for i in 0..8u32 { q.push(((bits >> (8 * i)) & 255).to_u8()) }
+    }
+    let scales: Vec<u16> = Vec.with_capacity(n / codec.QUANT4_GROUP)
+    for _ in 0..n / codec.QUANT4_GROUP { scales.push(r.uniform(0.001, 0.01).to_f16().to_bits()) }
+    Quant4 { m, k, q, scales }
+}
+
+@derive(Copy)
+struct Quant4Spans {
+    m: u64
+    k: u64
+    q: Span
+    s: Span
+}
+
+priv fn Quant4Spans.weight_bytes(t: Quant4Spans) -> u64 { t.q.bytes + t.s.bytes }
+
+priv fn quant4_bytes(m: u64, k: u64) -> u64 { round_up(m * k / 2, SLOT) + round_up(m * k / codec.QUANT4_GROUP * 2, SLOT) }
+
+priv fn Quant4.place(t: Quant4, mut b: Bump, pages: u64) -> Quant4Spans needs { std.Unsafe } {
+    let spans = Quant4Spans { m: t.m, k: t.k, q: b.take(t.q.len()), s: b.take(t.scales.len() * 2) }
+    put_bytes(pages + spans.q.at, t.q)
+    let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(pages + spans.s.at)
+    for i in 0..t.scales.len() { p.write_at(i, t.scales[i]) }
+    spans
+}
+
+// ---- Kernels and dispatches --------------------------------------------------------------------
+
+linear struct Kernels {
+    ternary: vulkan.ComputePipeline
+    half: vulkan.ComputePipeline
+    quant4: vulkan.ComputePipeline
+    fwht: vulkan.ComputePipeline
+    fwht_half: vulkan.ComputePipeline
+}
+
+priv fn Kernels.open(c: vulkan.GpuContext) -> Kernels needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    if !c.info.float16 { fail vulkan.Error { op: "find shaderFloat16", code: -8 } }
+    let lanes = puli_spirv.LOCAL_SIZE
+    let push = puli_spirv.PUSH_BYTES
+    let ternary = c.pipeline(puli_spirv.shader_tern2_gemv(puli_spirv.TERN_ROWS), 6, push, lanes)?
+    errdefer c.destroy_pipeline(move ternary)
+    let half = c.pipeline(puli_spirv.shader_tern2_gemv_f16(puli_spirv.TERN_F16_ROWS), 6, push, lanes)?
+    errdefer c.destroy_pipeline(move half)
+    let quant4 = c.pipeline(puli_spirv.shader_quant4_gemv(puli_spirv.QUANT4_ROWS), 4, push, lanes)?
+    errdefer c.destroy_pipeline(move quant4)
+    let fwht = c.pipeline(puli_spirv.shader_fwht512(), 3, push, lanes)?
+    errdefer c.destroy_pipeline(move fwht)
+    let fwht_half = c.pipeline(puli_spirv.shader_fwht512_half(), 3, push, lanes)?
+    Kernels { ternary, half, quant4, fwht, fwht_half }
+}
+
+priv fn Kernels.close(move k: Kernels, c: vulkan.GpuContext) needs { vulkan.Vk } {
+    let Kernels { ternary, half, quant4, fwht, fwht_half } = k
+    c.destroy_pipeline(move ternary)
+    c.destroy_pipeline(move half)
+    c.destroy_pipeline(move quant4)
+    c.destroy_pipeline(move fwht)
+    c.destroy_pipeline(move fwht_half)
+}
+
+@derive(Copy, Eq)
+enum Kind { Ternary, Half, Quant4, Fwht, FwhtHalf }
+
+/// One dispatch. `after` puts a barrier behind it, so that later ones may read its result.
+struct Job {
+    kind: Kind
+    bindings: Vec<vulkan.Slice>
+    push: [u32; 4]
+    groups: u32
+    after: bool
+}
+
+/// With `half`, `x` holds `K` f16 in kernel order instead of `K` f32.
+priv fn ternary_job(b: vulkan.GpuBuffer, t: TernarySpans, x: Span, y: Span, half: bool) -> Job {
+    let input = Span { at: x.at, bytes: t.k * if half { 2 } else { 4 } }
+    let bindings: Vec<vulkan.Slice> = [view(b, t.q), view(b, input), view(b, t.g), view(b, t.s), view(b, t.r), view(b, y)]
+    let push: [u32; 4] = [t.m.to_u32(), t.k.to_u32(), 0, 0]
+    let rows = if half { puli_spirv.TERN_F16_ROWS } else { puli_spirv.TERN_ROWS }.to_u64()
+    Job { kind: if half { .Half } else { .Ternary }, bindings, push, groups: ((t.m + rows - 1) / rows).to_u32(), after: true }
+}
+
+priv fn quant4_job(b: vulkan.GpuBuffer, t: Quant4Spans, x: Span, y: Span) -> Job {
+    let bindings: Vec<vulkan.Slice> = [view(b, t.q), view(b, x), view(b, t.s), view(b, y)]
+    let push: [u32; 4] = [t.m.to_u32(), t.k.to_u32(), 0, 0]
+    let rows = puli_spirv.QUANT4_ROWS.to_u64()
+    Job { kind: .Quant4, bindings, push, groups: ((t.m + rows - 1) / rows).to_u32(), after: true }
+}
+
+/// Rotates the `n` f32 at `x` by the diagonal at `d` into `y`, as f32 or (`half`) as f16 pairs.
+priv fn fwht_job(b: vulkan.GpuBuffer, x: Span, d: Span, y: Span, n: u64, half: bool) -> Job {
+    let input = Span { at: x.at, bytes: n * 4 }
+    let diagonal = Span { at: d.at, bytes: n * 4 }
+    let out = Span { at: y.at, bytes: n * if half { 2 } else { 4 } }
+    let bindings: Vec<vulkan.Slice> = [view(b, input), view(b, diagonal), view(b, out)]
+    let push: [u32; 4] = [0; 4]
+    Job { kind: if half { .FwhtHalf } else { .Fwht }, bindings, push, groups: (n / codec.FWHT_POINTS).to_u32(), after: true }
+}
+
+priv fn record(c: vulkan.GpuContext, k: Kernels, job: Job) needs { vulkan.Vk, std.Unsafe } fails { vulkan.Error } {
+    let n = job.bindings.len()
+    match job.kind {
+        .Ternary => {
+            assert n == 6
+            c.dispatch(k.ternary, job.bindings, job.push, job.groups)?
+        }
+        .Half => {
+            assert n == 6
+            c.dispatch(k.half, job.bindings, job.push, job.groups)?
+        }
+        .Quant4 => {
+            assert n == 4
+            c.dispatch(k.quant4, job.bindings, job.push, job.groups)?
+        }
+        .Fwht => {
+            assert n == 3
+            c.dispatch(k.fwht, job.bindings, job.push, job.groups)?
+        }
+        .FwhtHalf => {
+            assert n == 3
+            c.dispatch(k.fwht_half, job.bindings, job.push, job.groups)?
+        }
+    }
+}
+
+/// Records every job, `times` over, and runs them as one submission.
+priv fn run_jobs(c: vulkan.GpuContext, k: Kernels, jobs: Vec<Job>, times: u64) -> vulkan.Timing
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe }
+    fails { vulkan.Error }
+{
+    c.begin()?
+    for _ in 0..times {
+        for i in 0..jobs.len() {
+            record(c, k, jobs[i])?
+            if jobs[i].after { c.barrier() }
+        }
+    }
+    c.submit(true)?
+}
+
+@derive(Copy)
+struct Times {
+    gpu_ns: u64
+    host_ns: u64
+}
+
+/// Medians of `runs` submissions of `jobs` x `times`, divided by `times`, after a warm-up.
+priv fn measure(c: vulkan.GpuContext, k: Kernels, jobs: Vec<Job>, times: u64, runs: u64) -> Times
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe }
+    fails { vulkan.Error }
+    requires times > 0 && runs > 0
+{
+    let gpu: Vec<u64> = []
+    let host: Vec<u64> = []
+    for n in 0..WARMUP + runs {
+        let t = run_jobs(c, k, jobs, times)?
+        if n >= WARMUP {
+            gpu.push(t.gpu_ns / times)
+            host.push(t.host_ns / times)
+        }
+    }
+    Times { gpu_ns: median(mut gpu), host_ns: median(mut host) }
+}
+
+/// The worst absolute error of the `f32`s at `addr`, and the largest reference magnitude.
+priv fn compare(addr: u64, want: Vec<f64>) -> (f64, f64) needs { std.Unsafe } {
+    let out = floats(addr)
+    let worst: f64 = 0.0
+    let largest: f64 = 0.0
+    for i in 0..want.len() {
+        let e = abs(out.read_at(i).to_f64() - want[i])
+        // Keeps a NaN.
+        if !(e <= worst) { worst = e }
+        if abs(want[i]) > largest { largest = abs(want[i]) }
+    }
+    (worst, largest)
+}
+
+priv fn expect(what: str, error: f64, tolerance: f64) fails { Mismatch } {
+    if !(error <= tolerance) { fail Mismatch { what: what.clone(), error } }
+}
+
+priv fn poison(addr: u64, n: u64) needs { std.Unsafe } {
+    let p = floats(addr)
+    for i in 0..n { p.write_at(i, std.f32.NAN) }
+}
+
+/// Checks one product against `want`, then times it alone and 16 to a submission.
+priv fn bench(c: vulkan.GpuContext, k: Kernels, name: str, move job: Job, y: u64, want: Vec<f64>, bytes: u64, macs: u64, half: bool) -> Times
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+{
+    let jobs: Vec<Job> = []
+    jobs.push(move job)
+    poison(y, want.len())
+    let _ = run_jobs(c, k, jobs, 1)?
+    let (error, largest) = compare(y, want)
+    let one = measure(c, k, jobs, 1, RUNS)?
+    let many = measure(c, k, jobs, CHAIN, CHAIN_RUNS)?
+    let (chained_error, _) = compare(y, want)
+    say("[run] $name")?
+    say("[run]   single : gpu ${ms(one.gpu_ns)} ms (${rate(bytes, one.gpu_ns)} GB/s, ${rate(macs, one.gpu_ns)} GMAC/s), host round trip ${ms(one.host_ns)} ms")?
+    say("[run]   chain16: gpu ${ms(many.gpu_ns)} ms (${rate(bytes, many.gpu_ns)} GB/s, ${rate(macs, many.gpu_ns)} GMAC/s), host ${ms(many.host_ns)} ms each")?
+    say("[run]   max_err ${sci(error)} (after chain ${sci(chained_error)}) against f64 CPU, |y| up to ${fixed(largest, 2)}; ${fixed(bytes.to_f64() / 1.0e6, 1)} MB of weights")?
+    let bound = if half { HALF_TOLERANCE * std.f64.max(1.0, largest) } else { TOLERANCE }
+    expect(name, error, bound)?
+    expect(name, chained_error, bound)?
+    many
+}
+
+// ---- One layer ---------------------------------------------------------------------------------
+
+/// The times the whole-step projection is built from.
+@derive(Copy)
+struct LayerTimes {
+    gpu_ns: u64
+    host_ns: u64
+    bytes: u64
+}
+
+/// Checks `FWHT(x * d)` in both output forms at width `n`.
+priv fn check_rotation(c: vulkan.GpuContext, k: Kernels, b: vulkan.GpuBuffer, pages: u64, x: Span, d: Span, y: Span, n: u64)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+    requires n % codec.FWHT_POINTS == 0
+{
+    let input = get_floats(pages + x.at, n)
+    let diagonal = get_floats(pages + d.at, n)
+    let want = codec.rotate_reference(input, diagonal)
+    for half in [false, true] {
+        poison(pages + y.at, n)
+        let jobs: Vec<Job> = [fwht_job(b, x, d, y, n, half)]
+        let _ = run_jobs(c, k, jobs, 1)?
+        let got = if half { get_kernel_pairs(pages + y.at, n) } else { get_floats(pages + y.at, n) }
+        let error: f64 = 0.0
+        for i in 0..n {
+            let e = abs(got[i].to_f64() - want[i])
+            if !(e <= error) { error = e }
+        }
+        let t = measure(c, k, jobs, CHAIN, CHAIN_RUNS)?
+        let name = "fwht512 K=$n ${if half { "fp16" } else { "f32" }}"
+        say("[run] $name: chain16 gpu ${ms(t.gpu_ns)} ms, max_err ${sci(error)} against f64 CPU")?
+        expect(name, error, if half { HALF_TOLERANCE } else { TOLERANCE })?
+    }
+}
+
+/// The time of one layer, in both forms.
+struct Layer {
+    exact: LayerTimes
+    fast: LayerTimes
+}
+
+/// Builds one layer's eight matrices in one region, checks and times each shape, then times the
+/// whole layer's GPU work (rotations and products in dependency order) as one submission.
+priv fn bench_layer(c: vulkan.GpuContext, k: Kernels, mut r: Rng) -> Layer
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+{
+    let capacity = round_up(
+        2 * ternary_bytes(INTERMEDIATE, HIDDEN) + ternary_bytes(HIDDEN, INTERMEDIATE)
+            + 2 * ternary_bytes(QUERIES, HIDDEN) + ternary_bytes(HIDDEN, QUERIES)
+            + 2 * quant4_bytes(KEYS, HIDDEN) + 24 * round_up(INTERMEDIATE * 4, SLOT),
+        PAGE)
+    let pages = vulkan.alloc_pages(capacity)?
+    defer vulkan.free_pages(pages)
+    let b = c.import_host(pages, capacity)?
+    defer c.free(move b)
+    let bump = Bump { used: 0, capacity }
+
+    let t0 = vulkan.now_ns()
+    let gate_data = Ternary.random(INTERMEDIATE, HIDDEN, mut r)
+    let down_data = Ternary.random(HIDDEN, INTERMEDIATE, mut r)
+    let q_data = Ternary.random(QUERIES, HIDDEN, mut r)
+    let o_data = Ternary.random(HIDDEN, QUERIES, mut r)
+    let gate = gate_data.place(mut bump, pages)
+    let down = down_data.place(mut bump, pages)
+    let q_proj = q_data.place(mut bump, pages)
+    let o_proj = o_data.place(mut bump, pages)
+    // The other two of each pair only take part in the layer timing.
+    let up = Ternary.random(INTERMEDIATE, HIDDEN, mut r).place(mut bump, pages)
+    let self_gate = Ternary.random(QUERIES, HIDDEN, mut r).place(mut bump, pages)
+    let k_data = Quant4.random(KEYS, HIDDEN, mut r)
+    let k_proj = k_data.place(mut bump, pages)
+    let v_proj = Quant4.random(KEYS, HIDDEN, mut r).place(mut bump, pages)
+    say("[setup] one layer generated and recoded to 2 bit in ${ms(vulkan.now_ns() - t0)} ms, ${bump.used / 1_000_000} MB imported zero-copy")?
+
+    // Vectors: inputs of each width (also as f16 pairs), a diagonal, and outputs.
+    let x6656 = bump.take(HIDDEN * 4)
+    let x19968 = bump.take(INTERMEDIATE * 4)
+    let x4096 = bump.take(QUERIES * 4)
+    let h6656 = bump.take(HIDDEN * 2)
+    let h19968 = bump.take(INTERMEDIATE * 2)
+    let h4096 = bump.take(QUERIES * 2)
+    let hidden = r.vector(HIDDEN, -1.0, 1.0)
+    let wide = r.vector(INTERMEDIATE, -1.0, 1.0)
+    let narrow = r.vector(QUERIES, -1.0, 1.0)
+    put_floats(pages + x6656.at, hidden)
+    put_floats(pages + x19968.at, wide)
+    put_floats(pages + x4096.at, narrow)
+    put_kernel_pairs(pages + h6656.at, hidden)
+    put_kernel_pairs(pages + h19968.at, wide)
+    put_kernel_pairs(pages + h4096.at, narrow)
+    let d = bump.take(INTERMEDIATE * 4)
+    put_floats(pages + d.at, r.vector(INTERMEDIATE, -1.5, 1.5))
+    let out_gate = bump.take(INTERMEDIATE * 4)
+    let out_up = bump.take(INTERMEDIATE * 4)
+    let out_mid = bump.take(HIDDEN * 4)
+    let out_q = bump.take(QUERIES * 4)
+    let out_sg = bump.take(QUERIES * 4)
+    let out_k = bump.take(KEYS * 4)
+    let out_v = bump.take(KEYS * 4)
+
+    check_rotation(c, k, b, pages, x6656, d, out_gate, HIDDEN)?
+    check_rotation(c, k, b, pages, x19968, d, out_gate, INTERMEDIATE)?
+    check_rotation(c, k, b, pages, x4096, d, out_gate, QUERIES)?
+
+    // ---- The four distinct ternary shapes, f32 then fp16
+    let t_ref = vulkan.now_ns()
+    let want_gate = codec.ternary_reference(gate_data.base3, gate_data.gains, gate_data.scales, gate_data.rows, hidden)
+    let want_down = codec.ternary_reference(down_data.base3, down_data.gains, down_data.scales, down_data.rows, wide)
+    let want_q = codec.ternary_reference(q_data.base3, q_data.gains, q_data.scales, q_data.rows, hidden)
+    let want_o = codec.ternary_reference(o_data.base3, o_data.gains, o_data.scales, o_data.rows, narrow)
+    say("[setup] f64 CPU references for four ternary products in ${ms(vulkan.now_ns() - t_ref)} ms")?
+    for half in [false, true] {
+        let form = if half { "fp16" } else { "f32" }
+        let a = if half { h6656 } else { x6656 }
+        let w = if half { h19968 } else { x19968 }
+        let n = if half { h4096 } else { x4096 }
+        let _ = bench(c, k, "tern2 $form mlp gate/up_proj 19968 x 6656", ternary_job(b, gate, a, out_gate, half), pages + out_gate.at, want_gate, gate.weight_bytes(), gate.m * gate.k, half)?
+        let _ = bench(c, k, "tern2 $form down_proj 6656 x 19968", ternary_job(b, down, w, out_mid, half), pages + out_mid.at, want_down, down.weight_bytes(), down.m * down.k, half)?
+        let _ = bench(c, k, "tern2 $form q_proj 4096 x 6656", ternary_job(b, q_proj, a, out_q, half), pages + out_q.at, want_q, q_proj.weight_bytes(), q_proj.m * q_proj.k, half)?
+        let _ = bench(c, k, "tern2 $form o_proj 6656 x 4096", ternary_job(b, o_proj, n, out_mid, half), pages + out_mid.at, want_o, o_proj.weight_bytes(), o_proj.m * o_proj.k, half)?
+    }
+    let want_k = codec.quant4_reference(k_data.q, k_data.scales, hidden, KEYS)
+    let _ = bench(c, k, "quant4 k_proj/v_proj 256 x 6656", quant4_job(b, k_proj, x6656, out_k), pages + out_k.at, want_k, k_proj.weight_bytes(), KEYS * HIDDEN, false)?
+
+    // ---- The layer: rotations and products in the order data flows
+    let rot_a = bump.take(HIDDEN * 4)
+    let rot_b = bump.take(HIDDEN * 4)
+    let rot_c = bump.take(HIDDEN * 4)
+    let rot_d = bump.take(HIDDEN * 4)
+    let rot_o = bump.take(QUERIES * 4)
+    let rot_up = bump.take(HIDDEN * 4)
+    let rot_down = bump.take(INTERMEDIATE * 4)
+    let bytes = 2 * gate.weight_bytes() + down.weight_bytes() + 2 * q_proj.weight_bytes() + o_proj.weight_bytes() + 2 * k_proj.weight_bytes()
+    let timed: Vec<LayerTimes> = []
+    for half in [false, true] {
+        let layer: Vec<Job> = []
+        // Four independent rotations of the normed state, then one barrier.
+        layer.push(fwht_job(b, x6656, d, rot_a, HIDDEN, half))
+        layer.push(fwht_job(b, x6656, d, rot_b, HIDDEN, false))
+        layer.push(fwht_job(b, x6656, d, rot_c, HIDDEN, false))
+        layer.push(fwht_job(b, x6656, d, rot_d, HIDDEN, half))
+        for i in 0..3u64 { layer[i].after = false }
+        layer.push(ternary_job(b, q_proj, rot_a, out_q, half))
+        layer.push(quant4_job(b, k_proj, rot_b, out_k))
+        layer.push(quant4_job(b, v_proj, rot_c, out_v))
+        layer.push(ternary_job(b, self_gate, rot_d, out_sg, half))
+        layer.push(fwht_job(b, x4096, d, rot_o, QUERIES, half))
+        layer.push(ternary_job(b, o_proj, rot_o, out_mid, half))
+        layer.push(fwht_job(b, x6656, d, rot_a, HIDDEN, half))
+        layer.push(fwht_job(b, x6656, d, rot_up, HIDDEN, half))
+        layer.push(ternary_job(b, gate, rot_a, out_gate, half))
+        layer.push(ternary_job(b, up, rot_up, out_up, half))
+        layer.push(fwht_job(b, x19968, d, rot_down, INTERMEDIATE, half))
+        layer.push(ternary_job(b, down, rot_down, out_mid, half))
+        let t = measure(c, k, layer, 4, CHAIN_RUNS)?
+        say("[layer] ${if half { "fp16" } else { "f32 " }}: 8 products + 8 rotations, 4 layers a submission: gpu ${ms(t.gpu_ns)} ms (${rate(bytes, t.gpu_ns)} GB/s), host ${ms(t.host_ns)} ms per layer")?
+        timed.push(LayerTimes { gpu_ns: t.gpu_ns, host_ns: t.host_ns, bytes })
+    }
+    Layer { exact: timed[0], fast: timed[1] }
+}
+
+priv fn barrier_after_last(mut jobs: Vec<Job>) {
+    if jobs.len() > 0 {
+        let last = jobs.len() - 1
+        jobs[last].after = true
+    }
+}
+
+// ---- lm_head -----------------------------------------------------------------------------------
+
+/// Times `lm_head` (202048 x 6656, 4 bit) as it must run: one dispatch per 128 MiB binding. One
+/// chunk of weights is checked and then stands in for all of them, to keep memory small; at 109 MB
+/// it is far larger than any GPU cache.
+priv fn bench_head(c: vulkan.GpuContext, k: Kernels, mut r: Rng) -> LayerTimes
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+{
+    let capacity = round_up(quant4_bytes(HEAD_CHUNK, HIDDEN) + 4 * round_up(HIDDEN * 4, SLOT) + round_up(HEAD_CHUNK * 4, SLOT), PAGE)
+    let pages = vulkan.alloc_pages(capacity)?
+    defer vulkan.free_pages(pages)
+    let b = c.import_host(pages, capacity)?
+    defer c.free(move b)
+    let bump = Bump { used: 0, capacity }
+    let data = Quant4.random(HEAD_CHUNK, HIDDEN, mut r)
+    let head = data.place(mut bump, pages)
+    let x = bump.take(HIDDEN * 4)
+    let d = bump.take(HIDDEN * 4)
+    let rotated = bump.take(HIDDEN * 4)
+    let y = bump.take(HEAD_CHUNK * 4)
+    let input = r.vector(HIDDEN, -1.0, 1.0)
+    put_floats(pages + x.at, input)
+    put_floats(pages + d.at, r.vector(HIDDEN, -1.5, 1.5))
+
+    let t_ref = vulkan.now_ns()
+    let want = codec.quant4_reference(data.q, data.scales, input, HEAD_CHUNK)
+    say("[setup] f64 CPU reference for one lm_head chunk in ${ms(vulkan.now_ns() - t_ref)} ms")?
+    let _ = bench(c, k, "quant4 lm_head chunk 32768 x 6656", quant4_job(b, head, x, y), pages + y.at, want, head.weight_bytes(), HEAD_CHUNK * HIDDEN, false)?
+
+    let jobs: Vec<Job> = [fwht_job(b, x, d, rotated, HIDDEN, false)]
+    let done: u64 = 0
+    let bytes: u64 = 0
+    while done < VOCAB {
+        let m = std.num.min(HEAD_CHUNK, VOCAB - done)
+        let part = Quant4Spans { m, k: HIDDEN, q: Span { at: head.q.at, bytes: m * HIDDEN / 2 }, s: Span { at: head.s.at, bytes: m * HIDDEN / 32 } }
+        bytes += part.weight_bytes()
+        // Every chunk writes the same output slots: nothing reads them, so no barrier between.
+        let job = quant4_job(b, part, rotated, Span { at: y.at, bytes: m * 4 })
+        job.after = false
+        jobs.push(move job)
+        done += m
+    }
+    barrier_after_last(mut jobs)
+    let t = measure(c, k, jobs, 1, CHAIN_RUNS)?
+    say("[head] lm_head 202048 x 6656 in ${jobs.len() - 1} dispatches + rotation: gpu ${ms(t.gpu_ns)} ms (${rate(bytes, t.gpu_ns)} GB/s), host ${ms(t.host_ns)} ms")?
+    LayerTimes { gpu_ns: t.gpu_ns, host_ns: t.host_ns, bytes }
+}
+
+// ---- Real weights ------------------------------------------------------------------------------
+
+priv fn tensor_bytes(f: safetensors.File, data: [u8], name: str, dtype: safetensors.Dtype, shape: [u64]) -> Vec<u8> fails { safetensors.Error } {
+    f.expect(data, name, dtype, shape)?.to_vec()
+}
+
+/// One real matrix of layer 0 with its rotation diagonal.
+priv fn load_ternary(layer: safetensors.File, layer_data: [u8], scales: safetensors.File, scales_data: [u8], name: str, m: u64, k: u64) -> (Ternary, Vec<f32>)
+    fails { safetensors.Error }
+{
+    let base = "$name.weight"
+    let t = Ternary {
+        m
+        k
+        base3: tensor_bytes(layer, layer_data, "$base.q", .U8, [(m * k + 4) / 5])?
+        gains: tensor_bytes(layer, layer_data, "$base.g", .U8, [m, k / 64])?
+        scales: tensor_bytes(scales, scales_data, "0.$base.s", .U8, [m, k / 128])?
+        rows: layer.floats(layer_data, "$base.r", .F16, [m, 1])?
+    }
+    (t, scales.floats(scales_data, "0.$base.d", .F16, [k])?)
+}
+
+/// Runs `FWHT(x * d)` then the product with layer 0's real `name` on the GPU, in both forms, and
+/// checks it against f64 arithmetic from the file's own base-3 bytes.
+priv fn check_real(c: vulkan.GpuContext, k: Kernels, name: str, t: Ternary, diagonal: Vec<f32>, mut r: Rng)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+    requires diagonal.len() == t.k
+{
+    let capacity = round_up(ternary_bytes(t.m, t.k) + 3 * round_up(t.k * 4, SLOT) + round_up(t.m * 4, SLOT), PAGE)
+    let pages = vulkan.alloc_pages(capacity)?
+    defer vulkan.free_pages(pages)
+    let b = c.import_host(pages, capacity)?
+    defer c.free(move b)
+    let bump = Bump { used: 0, capacity }
+    let spans = t.place(mut bump, pages)
+    let x = bump.take(t.k * 4)
+    let d = bump.take(t.k * 4)
+    let rotated = bump.take(t.k * 4)
+    let y = bump.take(t.m * 4)
+    let input = r.vector(t.k, -1.0, 1.0)
+    put_floats(pages + x.at, input)
+    put_floats(pages + d.at, diagonal)
+
+    // The reference rotates in f64 and rounds once, as the GPU's input to the product is f32.
+    let exact = codec.rotate_reference(input, diagonal)
+    let rounded: Vec<f32> = [v.to_f32() for v in exact]
+    let want = codec.ternary_reference(t.base3, t.gains, t.scales, t.rows, rounded)
+
+    for half in [false, true] {
+        poison(pages + y.at, t.m)
+        let jobs: Vec<Job> = [fwht_job(b, x, d, rotated, t.k, half), ternary_job(b, spans, rotated, y, half)]
+        let timed = measure(c, k, jobs, 1, CHAIN_RUNS)?
+        let (error, largest) = compare(pages + y.at, want)
+        say("[real] layer-00 $name ${t.m} x ${t.k} ${if half { "fp16" } else { "f32 " }}: rotate + product gpu ${ms(timed.gpu_ns)} ms, max_err ${sci(error)} with |y| up to ${fixed(largest, 2)}")?
+        // Real rows reach larger values than the synthetic ones, so the bounds scale with them.
+        expect("real $name", error, (if half { HALF_TOLERANCE } else { TOLERANCE }) * std.f64.max(1.0, largest))?
+    }
+}
+
+/// The same for the 4-bit kernel, with layer 0's real `k_proj`.
+priv fn check_real_quant4(c: vulkan.GpuContext, k: Kernels, data: Quant4, diagonal: Vec<f32>, mut r: Rng)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio }
+    fails { vulkan.Error, Mismatch, std.sys.IoError }
+    requires diagonal.len() == data.k
+{
+    let capacity = round_up(quant4_bytes(data.m, data.k) + 3 * round_up(data.k * 4, SLOT) + round_up(data.m * 4, SLOT), PAGE)
+    let pages = vulkan.alloc_pages(capacity)?
+    defer vulkan.free_pages(pages)
+    let b = c.import_host(pages, capacity)?
+    defer c.free(move b)
+    let bump = Bump { used: 0, capacity }
+    let spans = data.place(mut bump, pages)
+    let x = bump.take(data.k * 4)
+    let d = bump.take(data.k * 4)
+    let rotated = bump.take(data.k * 4)
+    let y = bump.take(data.m * 4)
+    let input = r.vector(data.k, -1.0, 1.0)
+    put_floats(pages + x.at, input)
+    put_floats(pages + d.at, diagonal)
+    poison(pages + y.at, data.m)
+
+    let exact = codec.rotate_reference(input, diagonal)
+    let rounded: Vec<f32> = [v.to_f32() for v in exact]
+    let want = codec.quant4_reference(data.q, data.scales, rounded, data.m)
+    let jobs: Vec<Job> = [fwht_job(b, x, d, rotated, data.k, false), quant4_job(b, spans, rotated, y)]
+    let timed = measure(c, k, jobs, 1, CHAIN_RUNS)?
+    let (error, largest) = compare(pages + y.at, want)
+    say("[real] layer-00 self_attn.k_proj ${data.m} x ${data.k} 4-bit: rotate + product gpu ${ms(timed.gpu_ns)} ms, max_err ${sci(error)} with |y| up to ${fixed(largest, 2)}")?
+    expect("real self_attn.k_proj", error, TOLERANCE * std.f64.max(1.0, largest))?
+}
+
+priv fn check_model(c: vulkan.GpuContext, k: Kernels, dir: str, mut r: Rng)
+    needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio, std.sys.Fs }
+    fails { vulkan.Error, Mismatch, std.sys.IoError, safetensors.Error }
+{
+    let layer_path = std.path.join(dir, "layer-00.st")
+    let scales_path = std.path.join(dir, "scales.st")
+    if !std.sys.Fs.exists(layer_path)? || !std.sys.Fs.exists(scales_path)? {
+        say("[real] no layer-00.st and scales.st under $dir; skipping the real-weight check (--model DIR)")?
+        return ()
+    }
+    let layer_data = std.sys.Fs.read(layer_path)?
+    let scales_data = std.sys.Fs.read(scales_path)?
+    let layer = safetensors.parse(layer_data)?
+    let scales = safetensors.parse(scales_data)?
+    let shapes: [(str, u64, u64); 4] = [("mlp.gate_proj", INTERMEDIATE, HIDDEN), ("mlp.down_proj", HIDDEN, INTERMEDIATE), ("self_attn.q_proj", QUERIES, HIDDEN), ("self_attn.o_proj", HIDDEN, QUERIES)]
+    for shape in shapes {
+        let (t, diagonal) = load_ternary(layer, layer_data, scales, scales_data, shape.0, shape.1, shape.2)?
+        check_real(c, k, shape.0, t, diagonal, mut r)?
+    }
+    let name = "self_attn.k_proj.weight"
+    let scale_bytes = tensor_bytes(scales, scales_data, "0.$name.s", .F16, [KEYS, HIDDEN / codec.QUANT4_GROUP])?
+    let data = Quant4 {
+        m: KEYS
+        k: HIDDEN
+        q: tensor_bytes(layer, layer_data, "$name.q", .U8, [KEYS, HIDDEN / 2])?
+        scales: [std.bytes.load_u16_le(scale_bytes, 2 * i) for i in 0..scale_bytes.len() / 2]
+    }
+    check_real_quant4(c, k, data, scales.floats(scales_data, "0.$name.d", .F16, [HIDDEN])?, mut r)?
+}
+
+// ---- Entry -------------------------------------------------------------------------------------
+
+priv fn project(form: str, layer: LayerTimes, head: LayerTimes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let step = LAYERS * layer.gpu_ns + head.gpu_ns
+    let by_clock = LAYERS * layer.host_ns + head.host_ns
+    let bytes = LAYERS * layer.bytes + head.bytes
+    say("[step] $form: 52 layers ${ms(LAYERS * layer.gpu_ns)} ms + lm_head ${ms(head.gpu_ns)} ms = ${ms(step)} ms of GPU time  ->  ${fixed(1.0e9 / step.to_f64(), 2)} tok/s")?
+    say("[step]       by the CPU clock (submission included): ${ms(by_clock)} ms  ->  ${fixed(1.0e9 / by_clock.to_f64(), 2)} tok/s; ${fixed(bytes.to_f64() / 1.0e9, 2)} GB of weights a token, ${rate(bytes, step)} GB/s")?
+}
+
+/// Writes every shader to `dir` as `.spv`, for checking with outside tools such as `spirv-val`.
+priv fn dump_spirv(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let shaders: [(str, Vec<u32>); 5] = [("tern2_gemv", puli_spirv.shader_tern2_gemv(puli_spirv.TERN_ROWS)), ("tern2_gemv_f16", puli_spirv.shader_tern2_gemv_f16(puli_spirv.TERN_F16_ROWS)), ("quant4_gemv", puli_spirv.shader_quant4_gemv(puli_spirv.QUANT4_ROWS)), ("fwht512", puli_spirv.shader_fwht512()), ("fwht512_half", puli_spirv.shader_fwht512_half())]
+    for s in shaders {
+        let raw: Vec<u8> = []
+        for w in s.1 { raw.push_u32_le(w) }
+        let path = std.path.join(dir, "${s.0}.spv")
+        std.sys.Fs.write(path, raw)?
+        say("wrote $path")?
+    }
+}
+
+/// Times the two largest ternary shapes, f32 and fp16, with several row counts per workgroup.
+/// Everything is measured in one run, twice over, because the GPU's clock drifts between runs.
+priv fn sweep(c: vulkan.GpuContext) needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio } fails { vulkan.Error, std.sys.IoError } {
+    let r = Rng { state: 7 }
+    let capacity = round_up(ternary_bytes(INTERMEDIATE, HIDDEN) + ternary_bytes(HIDDEN, INTERMEDIATE) + 4 * round_up(INTERMEDIATE * 4, SLOT), PAGE)
+    let pages = vulkan.alloc_pages(capacity)?
+    defer vulkan.free_pages(pages)
+    let b = c.import_host(pages, capacity)?
+    defer c.free(move b)
+    let bump = Bump { used: 0, capacity }
+    let gate = Ternary.random(INTERMEDIATE, HIDDEN, mut r).place(mut bump, pages)
+    let down = Ternary.random(HIDDEN, INTERMEDIATE, mut r).place(mut bump, pages)
+    let x = bump.take(INTERMEDIATE * 4)
+    let h = bump.take(INTERMEDIATE * 2)
+    let y = bump.take(INTERMEDIATE * 4)
+    let input = r.vector(INTERMEDIATE, -1.0, 1.0)
+    put_floats(pages + x.at, input)
+    put_kernel_pairs(pages + h.at, input)
+    for _ in 0..2 {
+        for rows in [2u32, 4, 6, 8, 12] {
+            for half in [false, true] {
+                let code = if half { puli_spirv.shader_tern2_gemv_f16(rows) } else { puli_spirv.shader_tern2_gemv(rows) }
+                let p = c.pipeline(code, 6, puli_spirv.PUSH_BYTES, puli_spirv.LOCAL_SIZE)?
+                defer c.destroy_pipeline(move p)
+                let line = "[sweep] ${if half { "fp16" } else { "f32 " }} rows=$rows:"
+                for t in [gate, down] {
+                    let source = if half { h } else { x }
+                    let xs = Span { at: source.at, bytes: t.k * if half { 2 } else { 4 } }
+                    let ys = Span { at: y.at, bytes: t.m * 4 }
+                    let bindings: [vulkan.Slice; 6] = [view(b, t.q), view(b, xs), view(b, t.g), view(b, t.s), view(b, t.r), view(b, ys)]
+                    let push: [u32; 4] = [t.m.to_u32(), t.k.to_u32(), 0, 0]
+                    let groups = ((t.m + rows.to_u64() - 1) / rows.to_u64()).to_u32()
+                    let gpu: Vec<u64> = []
+                    for n in 0..WARMUP + CHAIN_RUNS {
+                        c.begin()?
+                        for i in 0..CHAIN {
+                            if i > 0 { c.barrier() }
+                            c.dispatch(p, bindings, push, groups)?
+                        }
+                        let timing = c.submit(true)?
+                        if n >= WARMUP { gpu.push(timing.gpu_ns / CHAIN) }
+                    }
+                    let ns = median(mut gpu)
+                    line.push(" ${t.m}x${t.k} ${ms(ns)} ms (${rate(t.weight_bytes(), ns)} GB/s)")
+                }
+                say(line)?
+            }
+        }
+    }
+}
+
+struct Options {
+    model: str
+    sweep: bool
+}
+
+priv fn bench_gpu(options: Options) needs { vulkan.Win32, vulkan.Vk, std.Unsafe, std.sys.Stdio, std.sys.Fs } fails { vulkan.Error, Mismatch, std.sys.IoError, safetensors.Error } {
+    let i = vulkan.Instance.open()?
+    defer vulkan.Instance.close(move i)
+    // The vendor's own driver: Microsoft's Direct3D 12 layer lists the same GPU a second time.
+    let chosen: Option<u64> = .None
+    for device in i.devices()? {
+        if i.describe(device)?.is_qualcomm() && chosen.is_none() { chosen = .Some(device) }
+    }
+    let .Some(device) = chosen else { fail vulkan.Error { op: "find a Qualcomm Vulkan driver", code: -1 } }
+    let c = vulkan.GpuContext.open(i, device)?
+    defer vulkan.GpuContext.close(move c)
+    say("[gpu] ${c.info.name}, subgroup ${c.info.subgroup_size} (pinned to ${puli_spirv.LOCAL_SIZE}), ${c.info.max_storage_range / 1024 / 1024} MiB per binding, host import: ${if c.info.host_import { "yes" } else { "no" }}")?
+    if options.sweep {
+        sweep(c)?
+        return ()
+    }
+    let k = Kernels.open(c)?
+    defer k.close(c)
+    let r = Rng { state: 0x5eed }
+    let layer = bench_layer(c, k, mut r)?
+    let head = bench_head(c, k, mut r)?
+    check_model(c, k, options.model, mut r)?
+    say("")?
+    say("[step] one decode token, GPU kernels only (52 x layer + lm_head):")?
+    project("f32 ", layer.exact, head)?
+    project("fp16", layer.fast, head)?
+    say("[step] not included: norms, attention over the KV cache, SwiGLU/gating, sampling, and any CPU<->GPU hand-offs they cause")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    try {
+        let args = std.os.args()
+        let options = Options { model: DEFAULT_MODEL.clone(), sweep: false }
+        let at: u64 = 0
+        while at < args.len() {
+            if args[at] == "--dump-spirv" && at + 1 < args.len() {
+                dump_spirv(args[at + 1])?
+                return 0
+            } else if args[at] == "--model" && at + 1 < args.len() {
+                options.model = args[at + 1].clone()
+                at += 2
+            } else if args[at] == "--sweep" {
+                options.sweep = true
+                at += 1
+            } else {
+                std.sys.Stdio.eprintln("usage: puli_gpu_bench [--model DIR] [--sweep] [--dump-spirv DIR]")
+                return 2
+            }
+        }
+        provide { vulkan.Win32, std.Unsafe } {
+            provide { vulkan.Vk } { bench_gpu(options)? }
+        }
+        say("puli_gpu_bench: ok")?
+        0
+    } catch {
+        vulkan.Error { op, code } => { std.sys.Stdio.eprintln("puli_gpu_bench: $op failed, code $code"); 1 }
+        Mismatch { what, error } => { std.sys.Stdio.eprintln("puli_gpu_bench: $what is off by ${sci(error)}"); 1 }
+        safetensors.Error.Missing { name } => { std.sys.Stdio.eprintln("puli_gpu_bench: tensor $name is missing"); 1 }
+        safetensors.Error.Unexpected { name } => { std.sys.Stdio.eprintln("puli_gpu_bench: tensor $name has an unexpected shape or type"); 1 }
+        safetensors.Error.Truncated => { std.sys.Stdio.eprintln("puli_gpu_bench: a safetensors file is truncated"); 1 }
+        safetensors.Error.BadHeader { .. } => { std.sys.Stdio.eprintln("puli_gpu_bench: bad safetensors header"); 1 }
+        safetensors.Error.BadDtype { name } => { std.sys.Stdio.eprintln("puli_gpu_bench: tensor $name has an unknown dtype"); 1 }
+        safetensors.Error.BadRange { name } => { std.sys.Stdio.eprintln("puli_gpu_bench: tensor $name has bad offsets"); 1 }
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("puli_gpu_bench: I/O error"); 1 }
+    }
+}

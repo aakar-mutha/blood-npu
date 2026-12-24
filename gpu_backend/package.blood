@@ -1,0 +1,21 @@
+Package {
+    name: "gpu_backend"
+    version: "0.1.0"
+    entry: "gpu_backend.main"
+    ffi: Ffi {
+        symbols: [
+            "LoadLibraryA"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "VirtualAlloc"
+            "VirtualFree"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            "FindFirstFileA"
+            "FindClose"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk, vulkan.RpcMem).
+            "@indirect"
+        ]
+    }
+}

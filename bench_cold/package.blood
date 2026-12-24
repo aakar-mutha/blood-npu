@@ -1,0 +1,5 @@
+Package {
+    name: "bench_cold"
+    version: "0.1.0"
+    entry: "bench_cold.main"
+}

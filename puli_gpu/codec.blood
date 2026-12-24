@@ -1,0 +1,160 @@
+// `glimmer-ternary-v1` helpers on the CPU: the base-3 to 2-bit recode the GPU kernels read, and the
+// f64 references every GPU result is checked against (see the model's codec.py).
+//
+// A ternary matrix is M x K with a flat, row-major base-3 stream (five trits a byte, least
+// significant first), one gain byte per 64 weights (four 2-bit indices, one per 16), one log-scale
+// byte per 128 weights and one row factor:
+//
+//     W[m, k] = (trit - 1) * GAINS[gain] * 2^((scale - 128) / 24) * row[m]
+namespace puli_gpu.codec
+
+/// Weights in one 2-bit word, per gain byte and per scale byte. `K` must be a multiple of the last.
+pub const WORD_WEIGHTS: u64 = 16
+pub const GAIN_WEIGHTS: u64 = 64
+pub const SCALE_WEIGHTS: u64 = 128
+/// Trits in one base-3 byte.
+pub const TRITS_PER_BYTE: u64 = 5
+
+pub fn gain(index: u32) -> f64 requires index < 4 {
+    if index == 0 { 0.62 } else if index == 1 { 0.86 } else if index == 2 { 1.12 } else { 1.48 }
+}
+
+/// Ten bits for each base-3 byte: five 2-bit codes, `0 -> 0`, `1 -> +1`, `3 -> -1`, so a code's two
+/// bits are a float's sign and top exponent bit (`+2.0` or `-2.0` once masked).
+priv fn trit_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(256)
+    for byte in 0..256u32 {
+        let rest = byte
+        let bits: u32 = 0
+        for i in 0..5u32 {
+            let trit = rest % 3
+            rest /= 3
+            let code: u32 = if trit == 0 { 3 } else if trit == 1 { 0 } else { 1 }
+            bits |= code << (2 * i)
+        }
+        table.push(bits)
+    }
+    table
+}
+
+/// The first `weights` trits of `base3` as 2 bits each, 16 to a word, weight `j` in bits `2j..2j+2`.
+/// Nothing is lost: it is the same ternary value in 2.0 bits instead of 1.6. Because `K` is a
+/// multiple of 16, every row of a flat M x K stream starts on a word.
+pub fn recode(base3: [u8], weights: u64) -> Vec<u32>
+    requires weights % WORD_WEIGHTS == 0 && base3.len() >= (weights + TRITS_PER_BYTE - 1) / TRITS_PER_BYTE
+{
+    let table = trit_table()
+    let words = weights / WORD_WEIGHTS
+    let out: Vec<u32> = Vec.with_capacity(words)
+    let held: u64 = 0
+    let bits: u64 = 0
+    for i in 0..base3.len() {
+        if out.len() == words { break }
+        held |= table[base3[i].to_u64()].to_u64() << bits
+        bits += 10
+        if bits >= 32 {
+            out.push((held & 0xffff_ffff).to_u32())
+            held >>= 32
+            bits -= 32
+        }
+    }
+    // A stream that ends inside a word leaves its weights in `held`.
+    if out.len() < words { out.push((held & 0xffff_ffff).to_u32()) }
+    out
+}
+
+/// The weight `-1`, `0` or `+1` at flat position `at` of a base-3 stream.
+priv fn trit(base3: [u8], at: u64) -> i32 {
+    let rest = base3[at / TRITS_PER_BYTE].to_u32()
+    for _ in 0..at % TRITS_PER_BYTE { rest /= 3 }
+    (rest % 3).to_i32() - 1
+}
+
+/// `y = W * x` for a ternary `W` in f64, straight from the base-3 stream (not from the recoded
+/// words, so it checks the recode too). `x` is already rotated.
+pub fn ternary_reference(base3: [u8], gains: [u8], scales: [u8], rows: [f32], x: [f32]) -> Vec<f64>
+    requires x.len() % SCALE_WEIGHTS == 0 && base3.len() * TRITS_PER_BYTE >= rows.len() * x.len()
+{
+    let m = rows.len()
+    let k = x.len()
+    let powers: Vec<f64> = Vec.with_capacity(256)
+    for s in 0..256u32 { powers.push(std.f64.exp2((s.to_f64() - 128.0) / 24.0)) }
+    let out: Vec<f64> = Vec.with_capacity(m)
+    let at: u64 = 0
+    let byte: u32 = 0
+    for row in 0..m {
+        let total: f64 = 0.0
+        for block in 0..k / SCALE_WEIGHTS {
+            let sum: f64 = 0.0
+            for g in 0..SCALE_WEIGHTS / WORD_WEIGHTS {
+                let word = block * (SCALE_WEIGHTS / WORD_WEIGHTS) + g
+                let index = (gains[row * (k / GAIN_WEIGHTS) + word / 4].to_u32() >> (2 * (word % 4)).to_u32()) & 3
+                let dot: f64 = 0.0
+                for j in 0..WORD_WEIGHTS {
+                    if at % TRITS_PER_BYTE == 0 { byte = base3[at / TRITS_PER_BYTE].to_u32() }
+                    let t = byte % 3
+                    byte /= 3
+                    at += 1
+                    if t == 2 { dot += x[word * WORD_WEIGHTS + j].to_f64() } else if t == 0 { dot -= x[word * WORD_WEIGHTS + j].to_f64() }
+                }
+                sum += dot * gain(index)
+            }
+            total += sum * powers[scales[row * (k / SCALE_WEIGHTS) + block].to_u64()]
+        }
+        out.push(total * rows[row].to_f64())
+    }
+    out
+}
+
+/// Weights per scale in the 4-bit matrices.
+pub const QUANT4_GROUP: u64 = 64
+
+/// `y = W * x` for a 4-bit `W` in f64: `W[m, k] = (nibble - 7.5) * scale[m, k / 64]`, the even `k`
+/// in a byte's low nibble. `scales` holds f16 bit patterns, M x K/64. `x` is already rotated.
+pub fn quant4_reference(q: [u8], scales: [u16], x: [f32], m: u64) -> Vec<f64>
+    requires x.len() % QUANT4_GROUP == 0 && q.len() >= m * (x.len() / 2) && scales.len() >= m * (x.len() / QUANT4_GROUP)
+{
+    let k = x.len()
+    let out: Vec<f64> = Vec.with_capacity(m)
+    for row in 0..m {
+        let total: f64 = 0.0
+        for group in 0..k / QUANT4_GROUP {
+            let sum: f64 = 0.0
+            for pair in 0..QUANT4_GROUP / 2 {
+                let j = group * QUANT4_GROUP + 2 * pair
+                let byte = q[row * (k / 2) + j / 2].to_u32()
+                sum += ((byte & 15).to_f64() - 7.5) * x[j].to_f64() + ((byte >> 4).to_f64() - 7.5) * x[j + 1].to_f64()
+            }
+            total += sum * std.f16.from_bits(scales[row * (k / QUANT4_GROUP) + group]).to_f64()
+        }
+        out.push(total)
+    }
+    out
+}
+
+/// Points in one Hadamard block.
+pub const FWHT_POINTS: u64 = 512
+
+/// `FWHT_512(x * d) / sqrt(512)` over every block of 512, in f64 (codec.py's `rot` after the
+/// diagonal: what every matrix multiplies its input by first).
+pub fn rotate_reference(x: [f32], d: [f32]) -> Vec<f64>
+    requires x.len() == d.len() && x.len() % FWHT_POINTS == 0
+{
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    for i in 0..x.len() { out.push(x[i].to_f64() * d[i].to_f64()) }
+    let h: u64 = 1
+    while h < FWHT_POINTS {
+        for i in 0..out.len() {
+            if i & h == 0 {
+                let a = out[i]
+                let b = out[i + h]
+                out[i] = a + b
+                out[i + h] = a - b
+            }
+        }
+        h *= 2
+    }
+    let norm = 1.0 / std.f64.sqrt(FWHT_POINTS.to_f64())
+    for i in 0..out.len() { out[i] = out[i] * norm }
+    out
+}

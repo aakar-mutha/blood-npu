@@ -1,0 +1,588 @@
+/// A decoder-only transformer in the Llama / Qwen2 shape: RMSNorm, grouped-query attention with
+/// rotary positions, SwiGLU, and a KV cache.
+///
+/// `Model` borrows its weights, so they can stay in a memory-mapped file. `State` owns every buffer
+/// a forward pass writes to and allocates them all up front; `forward` allocates nothing.
+namespace core_engine.transformer
+
+@derive(Copy)
+pub struct Config {
+    pub vocab_size: u64
+    pub dim: u64
+    pub hidden_dim: u64
+    pub n_layers: u64
+    pub n_heads: u64
+    /// Fewer than `n_heads` means grouped-query attention.
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub max_seq: u64
+    pub rope_theta: f32
+    pub norm_eps: f32
+    pub rope_style: core_engine.ops.RopeStyle
+}
+
+/// The settings of a parsed GGUF. The vocabulary size is the output matrix's row count, and
+/// `max_seq` is how much KV cache the caller wants to pay for.
+pub fn Config.from_hparams(h: core_engine.gguf.HParams, vocab_size: u64, max_seq: u64) -> Config {
+    Config {
+        vocab_size
+        dim: h.embedding_length
+        hidden_dim: h.feed_forward_length
+        n_layers: h.block_count
+        n_heads: h.head_count
+        n_kv_heads: h.head_count_kv
+        head_dim: h.head_dim
+        max_seq
+        rope_theta: h.rope_freq_base
+        norm_eps: h.layer_norm_rms_epsilon
+        rope_style: if h.architecture == "llama" { .Interleaved } else { .Split }
+    }
+}
+
+/// A matrix of row vectors: `[n_out, n_in]`.
+@derive(Copy)
+pub enum Weight {
+    F32([f32])
+    Q8_0([u8])
+}
+
+pub struct Layer {
+    pub attn_norm: [f32]
+    pub wq: Weight
+    pub wk: Weight
+    pub wv: Weight
+    pub wo: Weight
+    /// Qwen2 adds a bias to Q, K and V. Empty for Llama.
+    pub q_bias: [f32]
+    pub k_bias: [f32]
+    pub v_bias: [f32]
+    pub ffn_norm: [f32]
+    pub gate: Weight
+    pub up: Weight
+    pub down: Weight
+}
+
+pub struct Model {
+    pub config: Config
+    /// `[vocab_size, dim]`.
+    pub embedding: Weight
+    pub layers: Vec<Layer>
+    pub output_norm: [f32]
+    /// `[vocab_size, dim]`; the same as `embedding` when they are tied.
+    pub output: Weight
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// A size is zero, or the heads don't divide evenly.
+    BadConfig
+    /// `name` in layer `layer` (or outside the layers) doesn't have the size the config implies.
+    BadWeight { layer: u64, name: str }
+    BadToken { token: u32 }
+    /// The tokens would run past `max_seq`. The state is unchanged.
+    ContextFull { pos: u64, more: u64 }
+}
+
+priv fn check_weight(w: Weight, n_out: u64, n_in: u64, layer: u64, name: str) fails { Error } {
+    let ok = match w {
+        .F32(x) => x.len() == n_out * n_in
+        .Q8_0(q) => n_in % core_engine.quant.BLOCK == 0 && q.len() == n_out * core_engine.quant.q8_0_row_bytes(n_in)
+    }
+    if !ok { fail Error.BadWeight { layer, name: name.clone() } }
+}
+
+priv fn check_len(x: [f32], n: u64, layer: u64, name: str) fails { Error } {
+    if x.len() != n { fail Error.BadWeight { layer, name: name.clone() } }
+}
+
+/// Checks every size once, so that `forward` doesn't have to.
+priv fn Model.check(m: Model) fails { Error } {
+    let c = m.config
+    if c.vocab_size == 0 || c.dim == 0 || c.hidden_dim == 0 || c.max_seq == 0 || c.n_heads == 0 { fail Error.BadConfig }
+    if c.n_kv_heads == 0 || c.n_heads % c.n_kv_heads != 0 { fail Error.BadConfig }
+    if c.head_dim == 0 || c.head_dim % 2 != 0 || m.layers.len() != c.n_layers { fail Error.BadConfig }
+    let q_dim = c.n_heads * c.head_dim
+    let kv_dim = c.n_kv_heads * c.head_dim
+    for l in 0..c.n_layers {
+        let w = m.layers.view_of()[l..l + 1]
+        check_len(w[0].attn_norm, c.dim, l, "attn_norm")?
+        check_weight(w[0].wq, q_dim, c.dim, l, "wq")?
+        check_weight(w[0].wk, kv_dim, c.dim, l, "wk")?
+        check_weight(w[0].wv, kv_dim, c.dim, l, "wv")?
+        check_weight(w[0].wo, c.dim, q_dim, l, "wo")?
+        if w[0].q_bias.len() != 0 { check_len(w[0].q_bias, q_dim, l, "q_bias")? }
+        if w[0].k_bias.len() != 0 { check_len(w[0].k_bias, kv_dim, l, "k_bias")? }
+        if w[0].v_bias.len() != 0 { check_len(w[0].v_bias, kv_dim, l, "v_bias")? }
+        check_len(w[0].ffn_norm, c.dim, l, "ffn_norm")?
+        check_weight(w[0].gate, c.hidden_dim, c.dim, l, "gate")?
+        check_weight(w[0].up, c.hidden_dim, c.dim, l, "up")?
+        check_weight(w[0].down, c.dim, c.hidden_dim, l, "down")?
+    }
+    check_weight(m.embedding, c.vocab_size, c.dim, c.n_layers, "embedding")?
+    check_len(m.output_norm, c.dim, c.n_layers, "output_norm")?
+    check_weight(m.output, c.vocab_size, c.dim, c.n_layers, "output")?
+}
+
+/// The KV cache and scratch space for one sequence.
+pub struct State {
+    /// Tokens already in the cache.
+    pub pos: u64
+    /// The logits for the last token given to `forward`.
+    pub logits: Vec<f32>
+    /// The most tokens that go through the layers at once.
+    pub max_batch: u64
+    /// `[layer][kv head][position][head_dim]`: each head's keys are one dense matrix, so attention
+    /// scores are a plain matmul.
+    priv cache_k: Vec<f32>
+    priv cache_v: Vec<f32>
+    // The rest is scratch, with one row per token of the batch.
+    priv x: Vec<f32>
+    priv normed: Vec<f32>
+    priv delta: Vec<f32>
+    priv q: Vec<f32>
+    priv k: Vec<f32>
+    priv v: Vec<f32>
+    priv head_q: Vec<f32>
+    priv scores: Vec<f32>
+    priv mixed: Vec<f32>
+    priv gate: Vec<f32>
+    priv up: Vec<f32>
+    priv act: Vec<f32>
+    priv cos: Vec<f32>
+    priv sin: Vec<f32>
+    /// One activation row, quantized for `gemv_q8_0`.
+    priv row_q8: Vec<u8>
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+pub fn State.new(m: Model, max_batch: u64) -> State fails { Error } {
+    m.check()?
+    if max_batch == 0 { fail Error.BadConfig }
+    let c = m.config
+    let batch = std.num.min(max_batch, c.max_seq)
+    let q_dim = c.n_heads * c.head_dim
+    let kv_dim = c.n_kv_heads * c.head_dim
+    let widest = std.num.max(std.num.max(c.dim, c.hidden_dim), q_dim)
+    State {
+        pos: 0
+        logits: zeros(c.vocab_size)
+        max_batch: batch
+        cache_k: zeros(c.n_layers * c.max_seq * kv_dim)
+        cache_v: zeros(c.n_layers * c.max_seq * kv_dim)
+        x: zeros(batch * c.dim)
+        normed: zeros(batch * c.dim)
+        delta: zeros(batch * c.dim)
+        q: zeros(batch * q_dim)
+        k: zeros(batch * kv_dim)
+        v: zeros(batch * kv_dim)
+        head_q: zeros(batch * c.head_dim)
+        scores: zeros(batch * c.max_seq)
+        mixed: zeros(batch * q_dim)
+        gate: zeros(batch * c.hidden_dim)
+        up: zeros(batch * c.hidden_dim)
+        act: zeros(batch * c.hidden_dim)
+        cos: zeros(batch * c.head_dim / 2)
+        sin: zeros(batch * c.head_dim / 2)
+        row_q8: Vec.zeroed_u8((widest / core_engine.quant.BLOCK + 1) * core_engine.quant.Q8_0_BYTES)
+    }
+}
+
+/// Forgets the sequence. The buffers stay.
+pub fn State.reset(mut s: State) { s.pos = 0 }
+
+/// `out[rows, n_out] = x[rows, n_in] * w^T`.
+priv fn linear(mut out: [f32], w: Weight, x: [f32], rows: u64, n_out: u64, n_in: u64, mut row_q8: [u8])
+    needs { core_engine.ops.ComputeBackend } fails { core_engine.ops.BackendError }
+{
+    match w {
+        .F32(f) => core_engine.ops.ComputeBackend.matmul_f32(mut out, x, f, rows, n_out, n_in)?
+        .Q8_0(q) => {
+            for r in 0..rows {
+                core_engine.quant.quantize_row_q8_0(mut row_q8, x[r * n_in..(r + 1) * n_in])
+                core_engine.ops.ComputeBackend.gemv_q8_0(mut out[r * n_out..(r + 1) * n_out], q, row_q8, n_out, n_in)?
+            }
+        }
+    }
+}
+
+/// `out[t] = rmsnorm(x[t])` for each of `rows` rows.
+priv fn norm_rows(mut out: [f32], x: [f32], weight: [f32], rows: u64, eps: f32)
+    needs { core_engine.ops.ComputeBackend } fails { core_engine.ops.BackendError }
+{
+    let d = weight.len()
+    for t in 0..rows {
+        core_engine.ops.ComputeBackend.rmsnorm_f32(mut out[t * d..(t + 1) * d], x[t * d..(t + 1) * d], weight, eps)?
+    }
+}
+
+/// Adds `bias` to each of `rows` rows. An empty bias adds nothing.
+priv fn add_bias(mut x: [f32], bias: [f32], rows: u64) {
+    let d = bias.len()
+    if d == 0 { return }
+    for t in 0..rows { core_engine.ops.axpy(mut x[t * d..(t + 1) * d], 1.0, bias) }
+}
+
+/// Runs `tokens` after whatever the cache already holds, and leaves the last one's logits in
+/// `s.logits`. One token is a decode step; several are a prefill, done `max_batch` at a time.
+///
+/// If the backend fails, `s.pos` marks the last batch that finished, and the call can be repeated
+/// from there. No tokens is a no-op.
+pub fn forward(mut s: State, m: Model, tokens: [u32])
+    needs { core_engine.ops.ComputeBackend } fails { Error, core_engine.ops.BackendError }
+{
+    let c = m.config
+    let n = tokens.len()
+    if n > c.max_seq - s.pos { fail Error.ContextFull { pos: s.pos, more: n } }
+    for t in tokens { if t.to_u64() >= c.vocab_size { fail Error.BadToken { token: t } } }
+    let done: u64 = 0
+    while done < n {
+        let step = std.num.min(n - done, s.max_batch)
+        forward_batch(mut s, m, tokens[done..done + step])?
+        done += step
+        s.pos += step
+    }
+    if n == 0 { return }
+    // Only the last token's logits are wanted, so the big output matrix runs once per call.
+    let last = ((n - 1) % s.max_batch) * c.dim
+    core_engine.ops.ComputeBackend.rmsnorm_f32(mut s.normed[0..c.dim], s.x[last..last + c.dim], m.output_norm, c.norm_eps)?
+    linear(mut s.logits, m.output, s.normed[0..c.dim], 1, c.vocab_size, c.dim, mut s.row_q8)?
+}
+
+/// Embeds up to `max_batch` tokens at `s.pos` and runs them through the layers, leaving the hidden
+/// states in `s.x` and the keys and values in the cache.
+priv fn forward_batch(mut s: State, m: Model, tokens: [u32])
+    needs { core_engine.ops.ComputeBackend } fails { core_engine.ops.BackendError }
+{
+    let c = m.config
+    let rows = tokens.len()
+    let half = c.head_dim / 2
+    for t in 0..rows {
+        let id = tokens[t].to_u64()
+        match m.embedding {
+            .F32(e) => { let _ = std.slice.copy_from(mut s.x[t * c.dim..(t + 1) * c.dim], e[id * c.dim..(id + 1) * c.dim]) }
+            .Q8_0(e) => {
+                let stride = core_engine.quant.q8_0_row_bytes(c.dim)
+                core_engine.quant.dequantize_row_q8_0(mut s.x[t * c.dim..(t + 1) * c.dim], e[id * stride..(id + 1) * stride])
+            }
+        }
+        core_engine.ops.rope_table(mut s.cos[t * half..(t + 1) * half], mut s.sin[t * half..(t + 1) * half], s.pos + t, c.rope_theta)
+    }
+    for l in 0..c.n_layers {
+        attention(mut s, c, m.layers[l], l, rows)?
+        feed_forward(mut s, c, m.layers[l], rows)?
+    }
+}
+
+/// `x += wo * attention(norm(x))`.
+priv fn attention(mut s: State, c: Config, w: Layer, l: u64, rows: u64)
+    needs { core_engine.ops.ComputeBackend } fails { core_engine.ops.BackendError }
+{
+    let hd = c.head_dim
+    let q_dim = c.n_heads * hd
+    let kv_dim = c.n_kv_heads * hd
+    norm_rows(mut s.normed, s.x, w.attn_norm, rows, c.norm_eps)?
+    linear(mut s.q, w.wq, s.normed, rows, q_dim, c.dim, mut s.row_q8)?
+    linear(mut s.k, w.wk, s.normed, rows, kv_dim, c.dim, mut s.row_q8)?
+    linear(mut s.v, w.wv, s.normed, rows, kv_dim, c.dim, mut s.row_q8)?
+    add_bias(mut s.q, w.q_bias, rows)
+    add_bias(mut s.k, w.k_bias, rows)
+    add_bias(mut s.v, w.v_bias, rows)
+
+    // Head `h` of the cache starts here and holds `max_seq` rows.
+    let layer_at = l * c.max_seq * kv_dim
+    for t in 0..rows {
+        let cos = s.cos[t * hd / 2..(t + 1) * hd / 2]
+        let sin = s.sin[t * hd / 2..(t + 1) * hd / 2]
+        core_engine.ops.rope_apply(mut s.q[t * q_dim..(t + 1) * q_dim], cos, sin, c.rope_style)
+        core_engine.ops.rope_apply(mut s.k[t * kv_dim..(t + 1) * kv_dim], cos, sin, c.rope_style)
+        for h in 0..c.n_kv_heads {
+            let to = layer_at + (h * c.max_seq + s.pos + t) * hd
+            let from = t * kv_dim + h * hd
+            let _ = std.slice.copy_from(mut s.cache_k[to..to + hd], s.k[from..from + hd])
+            let _ = std.slice.copy_from(mut s.cache_v[to..to + hd], s.v[from..from + hd])
+        }
+    }
+
+    let total = s.pos + rows
+    let scale = 1.0 / hd.to_f32().sqrt()
+    let heads_per_kv = c.n_heads / c.n_kv_heads
+    for h in 0..c.n_heads {
+        let at = layer_at + h / heads_per_kv * c.max_seq * hd
+        for t in 0..rows {
+            let from = t * q_dim + h * hd
+            let _ = std.slice.copy_from(mut s.head_q[t * hd..(t + 1) * hd], s.q[from..from + hd])
+        }
+        core_engine.ops.ComputeBackend.matmul_f32(mut s.scores, s.head_q, s.cache_k[at..at + total * hd], rows, total, hd)?
+        for t in 0..rows {
+            // The mask: token `t` sees the cache, the batch before it, and itself. Later scores in
+            // its row are never read.
+            let row = t * total
+            let seen = s.pos + t + 1
+            for j in row..row + seen { s.scores[j] *= scale }
+            core_engine.ops.softmax_inplace(mut s.scores[row..row + seen])
+            let to = t * q_dim + h * hd
+            std.slice.fill(mut s.mixed[to..to + hd], 0.0)
+            for j in 0..seen {
+                core_engine.ops.axpy(mut s.mixed[to..to + hd], s.scores[row + j], s.cache_v[at + j * hd..at + (j + 1) * hd])
+            }
+        }
+    }
+    linear(mut s.delta, w.wo, s.mixed, rows, c.dim, q_dim, mut s.row_q8)?
+    core_engine.ops.axpy(mut s.x[0..rows * c.dim], 1.0, s.delta[0..rows * c.dim])
+}
+
+/// `x += down * (silu(gate * n) * (up * n))` with `n = norm(x)`.
+priv fn feed_forward(mut s: State, c: Config, w: Layer, rows: u64)
+    needs { core_engine.ops.ComputeBackend } fails { core_engine.ops.BackendError }
+{
+    let n = rows * c.hidden_dim
+    norm_rows(mut s.normed, s.x, w.ffn_norm, rows, c.norm_eps)?
+    linear(mut s.gate, w.gate, s.normed, rows, c.hidden_dim, c.dim, mut s.row_q8)?
+    linear(mut s.up, w.up, s.normed, rows, c.hidden_dim, c.dim, mut s.row_q8)?
+    core_engine.ops.silu_mul(mut s.act[0..n], s.gate[0..n], s.up[0..n])
+    linear(mut s.delta, w.down, s.act, rows, c.dim, c.hidden_dim, mut s.row_q8)?
+    core_engine.ops.axpy(mut s.x[0..rows * c.dim], 1.0, s.delta[0..rows * c.dim])
+}
+
+// --- A synthetic model -------------------------------------------------------------------------
+
+/// Random weights, a pure function of the config, for the tests and the self-test.
+pub struct Synthetic {
+    pub config: Config
+    /// Per layer: attn_norm, wq, wk, wv, wo, q_bias, k_bias, v_bias, ffn_norm, gate, up, down.
+    /// Then embedding, output_norm and output.
+    priv f32s: Vec<Vec<f32>>
+    /// The matrices again as `Q8_0`, at the same indices. Empty for norms and biases.
+    priv q8s: Vec<Vec<u8>>
+}
+
+const SLOTS: u64 = 12
+
+/// Two layers, four heads sharing two KV heads. Small, but wide enough for `Q8_0` rows.
+pub fn tiny_config(style: core_engine.ops.RopeStyle) -> Config {
+    Config {
+        vocab_size: 96, dim: 64, hidden_dim: 160, n_layers: 2, n_heads: 4, n_kv_heads: 2, head_dim: 16,
+        max_seq: 32, rope_theta: 10000.0, norm_eps: 0.00001, rope_style: style,
+    }
+}
+
+priv fn add_matrix(mut s: Synthetic, n: u64, scale: f32) {
+    let x = core_engine.quant.random_f32(n, s.f32s.len() + 1, scale)
+    let q: Vec<u8> = Vec.zeroed_u8(core_engine.quant.q8_0_row_bytes(n))
+    core_engine.quant.quantize_row_q8_0(mut q, x)
+    s.f32s.push(x)
+    s.q8s.push(q)
+}
+
+/// `base` plus noise of up to `scale`.
+priv fn add_vector(mut s: Synthetic, n: u64, base: f32, scale: f32) {
+    let x = core_engine.quant.random_f32(n, s.f32s.len() + 1, scale)
+    for v in mut x { v += base }
+    s.f32s.push(x)
+    s.q8s.push([])
+}
+
+/// `bias` gives Q, K and V the biases Qwen2 has. Every matrix width must be a multiple of 32.
+pub fn Synthetic.new(c: Config, bias: bool) -> Synthetic {
+    let s = Synthetic { config: c, f32s: [], q8s: [] }
+    let q_dim = c.n_heads * c.head_dim
+    let kv_dim = c.n_kv_heads * c.head_dim
+    let w: f32 = 0.25
+    for _ in 0..c.n_layers {
+        add_vector(mut s, c.dim, 1.0, 0.25)
+        add_matrix(mut s, q_dim * c.dim, w)
+        add_matrix(mut s, kv_dim * c.dim, w)
+        add_matrix(mut s, kv_dim * c.dim, w)
+        add_matrix(mut s, c.dim * q_dim, w)
+        add_vector(mut s, if bias { q_dim } else { 0 }, 0.0, w)
+        add_vector(mut s, if bias { kv_dim } else { 0 }, 0.0, w)
+        add_vector(mut s, if bias { kv_dim } else { 0 }, 0.0, w)
+        add_vector(mut s, c.dim, 1.0, 0.25)
+        add_matrix(mut s, c.hidden_dim * c.dim, w)
+        add_matrix(mut s, c.hidden_dim * c.dim, w)
+        add_matrix(mut s, c.dim * c.hidden_dim, w)
+    }
+    add_matrix(mut s, c.vocab_size * c.dim, 1.0)
+    add_vector(mut s, c.dim, 1.0, 0.25)
+    add_matrix(mut s, c.vocab_size * c.dim, w)
+    s
+}
+
+priv fn Synthetic.weight(s: Synthetic, i: u64, quantized: bool) -> Weight from { s } {
+    if quantized { .Q8_0(s.q8s[i].view_of()) } else { .F32(s.f32s[i].view_of()) }
+}
+
+/// A model over these weights, as `f32` or as `Q8_0`.
+pub fn Synthetic.model(s: Synthetic, quantized: bool) -> Model from { s } {
+    let c = s.config
+    let layers = Vec.with_capacity<Layer>(c.n_layers)
+    for l in 0..c.n_layers {
+        let at = l * SLOTS
+        layers.push(Layer {
+            attn_norm: s.f32s[at].view_of()
+            wq: s.weight(at + 1, quantized)
+            wk: s.weight(at + 2, quantized)
+            wv: s.weight(at + 3, quantized)
+            wo: s.weight(at + 4, quantized)
+            q_bias: s.f32s[at + 5].view_of()
+            k_bias: s.f32s[at + 6].view_of()
+            v_bias: s.f32s[at + 7].view_of()
+            ffn_norm: s.f32s[at + 8].view_of()
+            gate: s.weight(at + 9, quantized)
+            up: s.weight(at + 10, quantized)
+            down: s.weight(at + 11, quantized)
+        })
+    }
+    let end = c.n_layers * SLOTS
+    Model {
+        config: c
+        embedding: s.weight(end, quantized)
+        layers
+        output_norm: s.f32s[end + 1].view_of()
+        output: s.weight(end + 2, quantized)
+    }
+}
+
+/// How far cached decoding strays from recomputing the whole sequence: prefills `prompt`, decodes
+/// `steps` tokens greedily, and after every step compares the logits with a fresh pass over all the
+/// tokens so far. Returns the largest difference.
+pub fn cache_drift(m: Model, prompt: [u32], steps: u64) -> f32
+    needs { core_engine.ops.ComputeBackend } fails { Error, core_engine.ops.BackendError }
+{
+    let cached = State.new(m, prompt.len())?
+    let fresh = State.new(m, m.config.max_seq)?
+    let tokens = prompt.to_vec()
+    forward(mut cached, m, prompt)?
+    let worst: f32 = 0.0
+    for _ in 0..steps {
+        let next: Vec<u32> = [core_engine.ops.argmax_f32(cached.logits).to_u32()]
+        tokens.push(next[0])
+        forward(mut cached, m, next)?
+        fresh.reset()
+        forward(mut fresh, m, tokens)?
+        worst = std.f32.max(worst, core_engine.ops.max_abs_diff(cached.logits, fresh.logits))
+    }
+    worst
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+const PROMPT: [u32; 7] = [1, 17, 42, 5, 95, 0, 63]
+
+test "prefill and four cached decode steps match full recomputation" {
+    provide { core_engine.ops.ComputeBackend.CpuSimd } {
+        let llama = Synthetic.new(tiny_config(.Interleaved), false)
+        assert cache_drift(llama.model(false), PROMPT, 4)? <= 0.00001
+        assert cache_drift(llama.model(true), PROMPT, 4)? <= 0.00001
+        let qwen = Synthetic.new(tiny_config(.Split), true)
+        assert cache_drift(qwen.model(false), PROMPT, 4)? <= 0.00001
+        assert cache_drift(qwen.model(true), PROMPT, 4)? <= 0.00001
+    }
+}
+
+/// The logits after `PROMPT` and one cached step on token 7 match `want` at tokens 0 to 3, and
+/// `top` is the largest.
+priv fn assert_logits(style: core_engine.ops.RopeStyle, bias: bool, want: [f32], top: u64) fails { Error, core_engine.ops.BackendError } {
+    let w = Synthetic.new(tiny_config(style), bias)
+    let m = w.model(false)
+    let s = State.new(m, 4)?
+    provide { core_engine.ops.ComputeBackend.CpuSimd } {
+        forward(mut s, m, PROMPT)?
+        forward(mut s, m, [7])?
+    }
+    assert core_engine.ops.max_abs_diff(s.logits[0..4], want) <= 0.00001
+    assert core_engine.ops.argmax_f32(s.logits) == top
+}
+
+// The expected values come from Hugging Face transformers in float64, given these same weights:
+// LlamaForCausalLM (with Q and K permuted for the first, as the GGUF converter does) and
+// Qwen2ForCausalLM.
+test "logits match the Hugging Face Llama and Qwen2 models" {
+    assert_logits(.Interleaved, false, [-0.518_998_8, 1.086_394_2, -0.500_930_7, -1.041_247_6], 89)?
+    assert_logits(.Split, false, [-0.267_488_68, 1.123_760_1, -0.293_198_03, -0.608_578_1], 15)?
+    assert_logits(.Split, true, [-0.535_073_03, 1.564_137_5, -0.090_391_76, -0.280_834_44], 15)?
+}
+test "earlier tokens and their order change the logits" {
+    // Guards the test above: a model that ignored its cache would pass it.
+    provide { core_engine.ops.ComputeBackend.CpuSimd } {
+        let w = Synthetic.new(tiny_config(.Interleaved), false)
+        let m = w.model(false)
+        let a = State.new(m, 8)?
+        let b = State.new(m, 8)?
+        forward(mut a, m, [1, 2, 3])?
+        forward(mut b, m, [2, 1, 3])?
+        assert core_engine.ops.max_abs_diff(a.logits, b.logits) > 0.001
+        b.reset()
+        forward(mut b, m, [3])?
+        assert core_engine.ops.max_abs_diff(a.logits, b.logits) > 0.001
+    }
+}
+
+test "the batch size does not change the logits" {
+    provide { core_engine.ops.ComputeBackend.CpuSimd } {
+        let w = Synthetic.new(tiny_config(.Split), true)
+        let m = w.model(false)
+        let whole = State.new(m, 32)?
+        forward(mut whole, m, PROMPT)?
+        for batch in 1..7u64 {
+            let s = State.new(m, batch)?
+            forward(mut s, m, PROMPT)?
+            assert s.pos == 7 && core_engine.ops.max_abs_diff(s.logits, whole.logits) <= 0.00001
+        }
+    }
+}
+
+test "every backend gives the same logits" {
+    let w = Synthetic.new(tiny_config(.Interleaved), false)
+    for quantized in [false, true] {
+        let m = w.model(quantized)
+        let simd = State.new(m, 8)?
+        let pool = State.new(m, 8)?
+        let reference = State.new(m, 8)?
+        provide { core_engine.ops.ComputeBackend.CpuSimd } { forward(mut simd, m, PROMPT)? }
+        provide { std.tasks.PoolTasks, core_engine.ops.ComputeBackend.CpuPool } { forward(mut pool, m, PROMPT)? }
+        provide { core_engine.ops.ComputeBackend.Reference } { forward(mut reference, m, PROMPT)? }
+        assert std.slice.eq(simd.logits, pool.logits)
+        assert core_engine.ops.max_abs_diff(simd.logits, reference.logits) <= 0.0001
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn forward_on_budget(mut s: State, m: Model, tokens: [u32])
+    needs { core_engine.ops.ComputeBackend } fails { Error, core_engine.ops.BackendError }
+{
+    forward(mut s, m, tokens)?
+}
+
+test "forward never allocates" {
+    provide { core_engine.ops.ComputeBackend.CpuSimd } {
+        let w = Synthetic.new(tiny_config(.Split), true)
+        for quantized in [false, true] {
+            let m = w.model(quantized)
+            let s = State.new(m, 8)?
+            let before = std.perf.heap_allocs()
+            forward_on_budget(mut s, m, PROMPT)?
+            for t in 0..4u32 { forward_on_budget(mut s, m, [t])? }
+            assert std.perf.heap_allocs() == before
+        }
+    }
+}
+
+test "bad tokens, a full context and mis-sized weights are errors" {
+    provide { core_engine.ops.ComputeBackend.CpuSimd } {
+        let w = Synthetic.new(tiny_config(.Interleaved), false)
+        let m = w.model(false)
+        let s = State.new(m, 8)?
+        assert try { forward(mut s, m, [1, 96])?; false } catch { Error.BadToken { token } => token == 96, _ => false }
+        let long: Vec<u32> = Vec.filled(30, 1)
+        forward(mut s, m, long)?
+        assert try { forward(mut s, m, PROMPT)?; false } catch { Error.ContextFull { pos, more } => pos == 30 && more == 7, _ => false }
+        assert s.pos == 30
+        m.output_norm = []
+        assert match move (try State.new(m, 8)) {
+            .Err(e) => e == Error.BadWeight { layer: 2, name: "output_norm" }
+            .Ok(_) => false
+        }
+    }
+}

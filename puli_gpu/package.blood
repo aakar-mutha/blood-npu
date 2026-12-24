@@ -1,0 +1,21 @@
+Package {
+    name: "puli_gpu"
+    version: "0.1.0"
+    entry: "puli_gpu.main"
+    ffi: Ffi {
+        symbols: [
+            "LoadLibraryA"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "VirtualAlloc"
+            "VirtualFree"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            "FindFirstFileA"
+            "FindClose"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk).
+            "@indirect"
+        ]
+    }
+}

@@ -1,0 +1,448 @@
+/// Quantized tensor formats, byte-compatible with GGUF's `Q8_0` and `Q4_0` blocks.
+///
+/// Rows are plain `[u8]`, so every kernel here can run straight over a memory-mapped file.
+namespace core_engine.quant
+
+/// Elements per block, for both formats.
+pub const BLOCK: u64 = 32
+/// `Q8_0`: little-endian `f16` scale, then 32 `i8`.
+pub const Q8_0_BYTES: u64 = 34
+/// `Q4_0`: little-endian `f16` scale, then 16 bytes. Byte `j` holds element `j` in its low nibble
+/// and element `j + 16` in its high nibble, each stored as `q + 8`.
+pub const Q4_0_BYTES: u64 = 18
+
+/// Bytes in a `Q8_0` row of `n` elements.
+pub fn q8_0_row_bytes(n: u64) -> u64 requires n % BLOCK == 0 { n / BLOCK * Q8_0_BYTES }
+
+/// Bytes in a `Q4_0` row of `n` elements.
+pub fn q4_0_row_bytes(n: u64) -> u64 requires n % BLOCK == 0 { n / BLOCK * Q4_0_BYTES }
+
+// --- f16 ---------------------------------------------------------------------------------------
+
+/// The `f32` equal to the IEEE-754 half with bits `h`. Exact for every input; NaNs come out quiet
+/// with their payload kept, as ARM `FCVT` does.
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let bits = h.to_u32()
+    let sign = (bits & 0x8000) << 16
+    let exp = (bits >> 10) & 0x1f
+    let man = bits & 0x3ff
+    if exp == 0x1f {
+        let quiet: u32 = if man == 0 { 0 } else { 0x0040_0000 }
+        return std.f32.from_bits(sign | 0x7f80_0000 | quiet | (man << 13))
+    }
+    if exp != 0 { return std.f32.from_bits(sign | ((exp + 112) << 23) | (man << 13)) }
+    if man == 0 { return std.f32.from_bits(sign) }
+    // Subnormal: move the leading one up to bit 10 and lower the exponent to match.
+    let m = man
+    let e: u32 = 113
+    while m & 0x400 == 0 {
+        m <<= 1
+        e -= 1
+    }
+    std.f32.from_bits(sign | (e << 23) | ((m & 0x3ff) << 13))
+}
+
+/// The bits of the half nearest `x`, ties to even. Magnitudes of 65520 and up become infinity.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16) & 0x8000
+    let mag = bits & 0x7fff_ffff
+    if mag > 0x7f80_0000 { return (sign | 0x7e00 | ((mag >> 13) & 0x3ff)).to_u16() }
+    if mag >= 0x477f_f000 { return (sign | 0x7c00).to_u16() }
+    if mag >= 0x3880_0000 {
+        return (sign | round_shift(mag - 0x3800_0000, 13)).to_u16()
+    }
+    // At or below 2^-25 everything rounds to zero (2^-25 itself is a tie, and zero is even).
+    if mag <= 0x3300_0000 { return sign.to_u16() }
+    let m = (mag & 0x007f_ffff) | 0x0080_0000
+    (sign | round_shift(m, 126 - (mag >> 23))).to_u16()
+}
+
+/// `m / 2^shift`, rounded to nearest with ties to even. `1 <= shift <= 24`.
+@inline
+priv fn round_shift(m: u32, shift: u32) -> u32 {
+    let one: u32 = 1
+    let q = m >> shift
+    let rem = m & ((one << shift) - 1)
+    let half = one << (shift - 1)
+    if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+}
+
+/// The scale at the head of the block at `at`. The hardware conversion is one instruction, and the
+/// tests hold it to [[f16_bits_to_f32]] on every bit pattern.
+@inline(always)
+priv fn scale_at(row: [u8], at: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(row, at)).to_f32()
+}
+
+// --- Q8_0 --------------------------------------------------------------------------------------
+
+/// Quantizes `x` into `out`, the way ggml's reference encoder does: scale `max|x| / 127`, values
+/// rounded half away from zero. The stored scale is an `f16`, so a block needs `max|x| < 8.3e6`.
+pub fn quantize_row_q8_0(mut out: [u8], x: [f32])
+    requires x.len() % BLOCK == 0 && out.len() >= x.len() / BLOCK * Q8_0_BYTES
+{
+    for b in 0..x.len() / BLOCK {
+        let src = x[b * BLOCK..(b + 1) * BLOCK]
+        let at = b * Q8_0_BYTES
+        let amax: f32 = 0.0
+        for v in src { amax = std.f32.max(amax, v.abs()) }
+        let d = amax / 127.0
+        let inv: f32 = if d == 0.0 { 0.0 } else { 1.0 / d }
+        std.bytes.store_u16_le_slice(mut out, at, f32_to_f16_bits(d))
+        for i in 0..BLOCK { out[at + 2 + i] = (src[i] * inv).round().to_i8().to_u8() }
+    }
+}
+
+/// Expands a `Q8_0` row into `out.len()` floats.
+pub fn dequantize_row_q8_0(mut out: [f32], row: [u8])
+    requires out.len() % BLOCK == 0 && row.len() >= out.len() / BLOCK * Q8_0_BYTES
+{
+    for b in 0..out.len() / BLOCK {
+        let src = row[b * Q8_0_BYTES..(b + 1) * Q8_0_BYTES]
+        let at = b * BLOCK
+        let d = scale_at(src, 0)
+        for i in 0..BLOCK { out[at + i] = src[2 + i].to_i8().to_f32() * d }
+    }
+}
+
+/// Folds the `Q8_0` block pair at `pa` / `pb` into `acc`. The products are summed exactly in `i32`
+/// by two `SDOT`s; only the final scaling rounds.
+@inline(always) @overflow(wrap)
+priv fn step_q8_q8(acc: simd<f32, 4>, a: [u8], pa: u64, b: [u8], pb: u64) -> simd<f32, 4> {
+    let sum = std.simd.i32x4.splat(0)
+    sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load(a, pa + 2), std.simd.i8x16.load(b, pb + 2))
+    sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load(a, pa + 18), std.simd.i8x16.load(b, pb + 18))
+    std.simd.f32x4.fma(sum.to_f32(), std.simd.f32x4.splat(scale_at(a, pa) * scale_at(b, pb)), acc)
+}
+
+/// Dot product of two `Q8_0` rows of `n` elements, through `i8x16.sdot`.
+///
+/// Block `i` lands in accumulator `i % 4`, which keeps four fused multiply-adds in flight.
+/// [[dot_q8_0_q8_0_scalar]] does the same sums one element at a time and agrees to the bit.
+@overflow(wrap)
+pub fn dot_q8_0_q8_0(a: [u8], b: [u8], n: u64) -> f32
+    requires n % BLOCK == 0 && a.len() >= n / BLOCK * Q8_0_BYTES && b.len() >= n / BLOCK * Q8_0_BYTES
+{
+    let blocks = n / BLOCK
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = acc0
+    let acc2 = acc0
+    let acc3 = acc0
+    let i: u64 = 0
+    while i + 4 <= blocks {
+        let at = i * Q8_0_BYTES
+        // One bounds check for four blocks; the loads inside are then provably in range.
+        let wa = a[at..at + 4 * Q8_0_BYTES]
+        let wb = b[at..at + 4 * Q8_0_BYTES]
+        acc0 = step_q8_q8(acc0, wa, 0, wb, 0)
+        acc1 = step_q8_q8(acc1, wa, 34, wb, 34)
+        acc2 = step_q8_q8(acc2, wa, 68, wb, 68)
+        acc3 = step_q8_q8(acc3, wa, 102, wb, 102)
+        i += 4
+    }
+    if i < blocks { acc0 = step_q8_q8(acc0, a, i * Q8_0_BYTES, b, i * Q8_0_BYTES) }
+    if i + 1 < blocks { acc1 = step_q8_q8(acc1, a, (i + 1) * Q8_0_BYTES, b, (i + 1) * Q8_0_BYTES) }
+    if i + 2 < blocks { acc2 = step_q8_q8(acc2, a, (i + 2) * Q8_0_BYTES, b, (i + 2) * Q8_0_BYTES) }
+    fold4(acc0, acc1, acc2, acc3)
+}
+
+/// The reference for [[dot_q8_0_q8_0]]: no SIMD, same lanes, same rounding order.
+pub fn dot_q8_0_q8_0_scalar(a: [u8], b: [u8], n: u64) -> f32
+    requires n % BLOCK == 0 && a.len() >= n / BLOCK * Q8_0_BYTES && b.len() >= n / BLOCK * Q8_0_BYTES
+{
+    let acc: [f32; 16] = [0.0; 16]
+    for i in 0..n / BLOCK {
+        let at = i * Q8_0_BYTES
+        let sums: [i32; 4] = [0; 4]
+        for j in 0..BLOCK {
+            sums[j % 16 / 4] += a[at + 2 + j].to_i8().to_i32() * b[at + 2 + j].to_i8().to_i32()
+        }
+        fold_block(mut acc, i % 4, sums, scale_at(a, at) * scale_at(b, at))
+    }
+    fold16(acc)
+}
+
+// --- Q4_0 --------------------------------------------------------------------------------------
+
+/// Quantizes `x` into `out` like ggml's reference encoder: the value of largest magnitude maps to
+/// -8, so the scale carries its sign.
+pub fn quantize_row_q4_0(mut out: [u8], x: [f32])
+    requires x.len() % BLOCK == 0 && out.len() >= x.len() / BLOCK * Q4_0_BYTES
+{
+    for b in 0..x.len() / BLOCK {
+        let src = x[b * BLOCK..(b + 1) * BLOCK]
+        let at = b * Q4_0_BYTES
+        let peak: f32 = 0.0
+        for v in src { if v.abs() > peak.abs() { peak = v } }
+        let d = peak / -8.0
+        let inv: f32 = if d == 0.0 { 0.0 } else { 1.0 / d }
+        std.bytes.store_u16_le_slice(mut out, at, f32_to_f16_bits(d))
+        for j in 0..BLOCK / 2 {
+            out[at + 2 + j] = encode_nibble(src[j] * inv) | (encode_nibble(src[j + 16] * inv) << 4)
+        }
+    }
+}
+
+@inline
+priv fn encode_nibble(x: f32) -> u8 { std.num.min((x + 8.5).to_u8(), 15) }
+
+/// Expands a `Q4_0` row into `out.len()` floats.
+pub fn dequantize_row_q4_0(mut out: [f32], row: [u8])
+    requires out.len() % BLOCK == 0 && row.len() >= out.len() / BLOCK * Q4_0_BYTES
+{
+    for b in 0..out.len() / BLOCK {
+        let src = row[b * Q4_0_BYTES..(b + 1) * Q4_0_BYTES]
+        let at = b * BLOCK
+        let d = scale_at(src, 0)
+        for j in 0..BLOCK / 2 {
+            let byte = src[2 + j].to_i32()
+            out[at + j] = ((byte & 15) - 8).to_f32() * d
+            out[at + j + 16] = ((byte >> 4) - 8).to_f32() * d
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn step_q4_q8(acc: simd<f32, 4>, a: [u8], pa: u64, b: [u8], pb: u64) -> simd<f32, 4> {
+    let packed = std.simd.i8x16.load(a, pa + 2)
+    let mask = std.simd.i8x16.splat(15)
+    let eight = std.simd.i8x16.splat(8)
+    // The shift is arithmetic on `i8`, so the mask also clears the copied sign bits.
+    let lo = std.simd.i8x16.wrapping_sub(packed & mask, eight)
+    let hi = std.simd.i8x16.wrapping_sub((packed >> std.simd.i8x16.splat(4)) & mask, eight)
+    let sum = std.simd.i32x4.splat(0)
+    sum = std.simd.i8x16.sdot(sum, lo, std.simd.i8x16.load(b, pb + 2))
+    sum = std.simd.i8x16.sdot(sum, hi, std.simd.i8x16.load(b, pb + 18))
+    std.simd.f32x4.fma(sum.to_f32(), std.simd.f32x4.splat(scale_at(a, pa) * scale_at(b, pb)), acc)
+}
+
+/// Dot product of a `Q4_0` weight row and a `Q8_0` activation row of `n` elements.
+@overflow(wrap)
+pub fn dot_q4_0_q8_0(a: [u8], b: [u8], n: u64) -> f32
+    requires n % BLOCK == 0 && a.len() >= n / BLOCK * Q4_0_BYTES && b.len() >= n / BLOCK * Q8_0_BYTES
+{
+    let blocks = n / BLOCK
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = acc0
+    let acc2 = acc0
+    let acc3 = acc0
+    let i: u64 = 0
+    while i + 4 <= blocks {
+        let wa = a[i * Q4_0_BYTES..i * Q4_0_BYTES + 4 * Q4_0_BYTES]
+        let wb = b[i * Q8_0_BYTES..i * Q8_0_BYTES + 4 * Q8_0_BYTES]
+        acc0 = step_q4_q8(acc0, wa, 0, wb, 0)
+        acc1 = step_q4_q8(acc1, wa, 18, wb, 34)
+        acc2 = step_q4_q8(acc2, wa, 36, wb, 68)
+        acc3 = step_q4_q8(acc3, wa, 54, wb, 102)
+        i += 4
+    }
+    if i < blocks { acc0 = step_q4_q8(acc0, a, i * Q4_0_BYTES, b, i * Q8_0_BYTES) }
+    if i + 1 < blocks { acc1 = step_q4_q8(acc1, a, (i + 1) * Q4_0_BYTES, b, (i + 1) * Q8_0_BYTES) }
+    if i + 2 < blocks { acc2 = step_q4_q8(acc2, a, (i + 2) * Q4_0_BYTES, b, (i + 2) * Q8_0_BYTES) }
+    fold4(acc0, acc1, acc2, acc3)
+}
+
+/// The reference for [[dot_q4_0_q8_0]].
+pub fn dot_q4_0_q8_0_scalar(a: [u8], b: [u8], n: u64) -> f32
+    requires n % BLOCK == 0 && a.len() >= n / BLOCK * Q4_0_BYTES && b.len() >= n / BLOCK * Q8_0_BYTES
+{
+    let acc: [f32; 16] = [0.0; 16]
+    for i in 0..n / BLOCK {
+        let pa = i * Q4_0_BYTES
+        let pb = i * Q8_0_BYTES
+        let sums: [i32; 4] = [0; 4]
+        for j in 0..BLOCK {
+            let byte = a[pa + 2 + j % 16].to_i32()
+            let q = if j < 16 { (byte & 15) - 8 } else { (byte >> 4) - 8 }
+            sums[j % 16 / 4] += q * b[pb + 2 + j].to_i8().to_i32()
+        }
+        fold_block(mut acc, i % 4, sums, scale_at(a, pa) * scale_at(b, pb))
+    }
+    fold16(acc)
+}
+
+// --- Shared reductions -------------------------------------------------------------------------
+
+/// `((a0 + a1) + (a2 + a3))`, then its lanes left to right.
+@inline(always)
+priv fn fold4(a0: simd<f32, 4>, a1: simd<f32, 4>, a2: simd<f32, 4>, a3: simd<f32, 4>) -> f32 {
+    let v = (a0 + a1) + (a2 + a3)
+    v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3)
+}
+
+priv fn fold_block(mut acc: [f32], group: u64, sums: [i32; 4], scale: f32) {
+    for l in 0..4 {
+        acc[group * 4 + l] = std.f32.fma(sums[l].to_f32(), scale, acc[group * 4 + l])
+    }
+}
+
+priv fn fold16(acc: [f32; 16]) -> f32 {
+    let v: [f32; 4] = [0.0; 4]
+    for l in 0..4 { v[l] = (acc[l] + acc[4 + l]) + (acc[8 + l] + acc[12 + l]) }
+    v[0] + v[1] + v[2] + v[3]
+}
+
+// --- Synthetic data ----------------------------------------------------------------------------
+
+/// SplitMix64: one step of the generator behind the synthetic weights, the benchmarks and the
+/// sampler.
+@overflow(wrap)
+pub fn next_u64(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Uniform in `[0, 1)`, on a 2^-24 grid so every value is an exact `f32`.
+pub fn next_unit(mut state: u64) -> f32 { (next_u64(mut state) >> 40).to_f32() / 16_777_216.0 }
+
+/// `n` values uniform in `[-scale, scale)`, a pure function of `seed`.
+pub fn random_f32(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let state = seed
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n { v.push((next_unit(mut state) * 2.0 - 1.0) * scale) }
+    v
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+test "f16 to f32 matches the hardware on all 65536 patterns, and round-trips" {
+    let bad: u64 = 0
+    for i in 0..65536u32 {
+        let h = i.to_u16()
+        let ours = f16_bits_to_f32(h)
+        if ours.to_bits() != std.f16.from_bits(h).to_f32().to_bits() { bad += 1 }
+        if !ours.is_nan() && f32_to_f16_bits(ours) != h { bad += 1 }
+    }
+    assert bad == 0
+}
+
+test "f32 to f16 rounds like the hardware around every rounding boundary" {
+    let bad: u64 = 0
+    // The midpoint between each half and the next, and its two f32 neighbours, in both signs.
+    for i in 0..0x7bffu32 {
+        let lo = f16_bits_to_f32(i.to_u16())
+        let hi = f16_bits_to_f32((i + 1).to_u16())
+        let mid = ((lo + hi) * 0.5).to_bits()
+        for k in 0..3u32 {
+            let x = std.f32.from_bits(mid + k - 1)
+            if f32_to_f16_bits(x) != x.to_f16().to_bits() { bad += 1 }
+            if f32_to_f16_bits(-x) != (-x).to_f16().to_bits() { bad += 1 }
+        }
+    }
+    assert bad == 0
+    // A coarse sweep over the whole f32 space, NaNs included.
+    let bits: u32 = 0
+    for _ in 0..65536u32 {
+        let x = std.f32.from_bits(bits)
+        if f32_to_f16_bits(x) != x.to_f16().to_bits() { bad += 1 }
+        bits = bits.wrapping_add(65_521)
+    }
+    assert bad == 0
+    assert f32_to_f16_bits(65_519.996) == 0x7bff
+    assert f32_to_f16_bits(65_520.0) == 0x7c00
+    assert f32_to_f16_bits(-0.0) == 0x8000
+}
+
+test "Q8_0 layout and round-trip error" {
+    let n: u64 = 32 * 9
+    let x = random_f32(n, 1, 3.5)
+    let row = Vec.zeroed_u8(q8_0_row_bytes(n))
+    quantize_row_q8_0(mut row, x)
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    dequantize_row_q8_0(mut y, row)
+    for b in 0..n / BLOCK {
+        let d = scale_at(row, b * Q8_0_BYTES)
+        assert d > 0.0
+        for i in b * BLOCK..(b + 1) * BLOCK {
+            // Half a step from rounding, plus 127 steps times the f16 scale's 2^-11 relative error.
+            assert (x[i] - y[i]).abs() <= d * 0.5625
+        }
+    }
+}
+
+test "Q8_0 encodes a known block, and an all-zero block" {
+    let x: Vec<f32> = Vec.filled(64, 0.0)
+    x[0] = 127.0
+    x[1] = -127.0
+    x[2] = 0.5
+    x[3] = -0.5
+    x[4] = 1.4
+    let row: Vec<u8> = Vec.filled(68, 0xaa)
+    quantize_row_q8_0(mut row, x)
+    // Scale 1.0 is 0x3c00; halves round away from zero.
+    assert row[0] == 0x00 && row[1] == 0x3c
+    assert row[2] == 127 && row[3] == 129 && row[4] == 1 && row[5] == 255 && row[6] == 1
+    for i in 34..68 { assert row[i] == 0 }
+}
+
+test "Q4_0 round-trip error and nibble order" {
+    let n: u64 = 32 * 9
+    let x = random_f32(n, 2, 1.25)
+    let row = Vec.zeroed_u8(q4_0_row_bytes(n))
+    quantize_row_q4_0(mut row, x)
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    dequantize_row_q4_0(mut y, row)
+    for b in 0..n / BLOCK {
+        let d = scale_at(row, b * Q4_0_BYTES).abs()
+        assert d > 0.0
+        // A full step at the clamped end (+8 stores as +7), plus slack for the f16 scale.
+        for i in b * BLOCK..(b + 1) * BLOCK { assert (x[i] - y[i]).abs() <= d * 1.01 }
+    }
+    // Byte 0 = 0x9f: element 0 is 15 - 8 = 7, element 16 is 9 - 8 = 1. Scale 0x3c00 is 1.0.
+    let one: Vec<u8> = Vec.filled(18, 0x88)
+    one[0] = 0x00
+    one[1] = 0x3c
+    one[2] = 0x9f
+    let z: Vec<f32> = Vec.filled(32, 9.0)
+    dequantize_row_q4_0(mut z, one)
+    assert z[0] == 7.0 && z[16] == 1.0 && z[1] == 0.0 && z[17] == 0.0
+}
+
+/// The dot product of the dequantized rows in `f64`: a check that shares no code with the kernels.
+priv fn dot_f64(x: [f32], y: [f32]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..x.len() { s += x[i].to_f64() * y[i].to_f64() }
+    s
+}
+
+test "SIMD dot products equal the scalar reference to the bit, at every remainder" {
+    for blocks in 0..14u64 {
+        let n = blocks * BLOCK
+        let x = random_f32(n, 10 + blocks, 2.0)
+        let y = random_f32(n, 50 + blocks, 0.75)
+        let x8 = Vec.zeroed_u8(q8_0_row_bytes(n))
+        let y8 = Vec.zeroed_u8(q8_0_row_bytes(n))
+        let x4 = Vec.zeroed_u8(q4_0_row_bytes(n))
+        quantize_row_q8_0(mut x8, x)
+        quantize_row_q8_0(mut y8, y)
+        quantize_row_q4_0(mut x4, x)
+        let d8 = dot_q8_0_q8_0(x8, y8, n)
+        let d4 = dot_q4_0_q8_0(x4, y8, n)
+        assert d8.to_bits() == dot_q8_0_q8_0_scalar(x8, y8, n).to_bits()
+        assert d4.to_bits() == dot_q4_0_q8_0_scalar(x4, y8, n).to_bits()
+        let fx: Vec<f32> = Vec.filled(n, 0.0)
+        let fy: Vec<f32> = Vec.filled(n, 0.0)
+        dequantize_row_q8_0(mut fx, x8)
+        dequantize_row_q8_0(mut fy, y8)
+        assert (d8.to_f64() - dot_f64(fx, fy)).abs() <= 1.0e-5 * (1.0 + n.to_f64())
+        dequantize_row_q4_0(mut fx, x4)
+        assert (d4.to_f64() - dot_f64(fx, fy)).abs() <= 1.0e-5 * (1.0 + n.to_f64())
+    }
+}
+
+test "SDOT keeps the extreme products exact" {
+    // Every product is (-128) * (-128); GGUF files may hold -128 even though our encoder never does.
+    let row: Vec<u8> = Vec.filled(68, 0x80)
+    for b in 0..2u64 {
+        row[b * 34] = 0x00
+        row[b * 34 + 1] = 0x3c
+    }
+    assert dot_q8_0_q8_0(row, row, 64) == 1_048_576.0
+    let nib: Vec<u8> = Vec.filled(18, 0x00)
+    nib[1] = 0x3c
+    assert dot_q4_0_q8_0(nib, row, 32) == 32_768.0
+}

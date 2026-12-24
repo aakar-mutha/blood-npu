@@ -1,0 +1,702 @@
+/// CPU inference kernels, and the `ComputeBackend` service that lets another device take over the
+/// heavy ones.
+///
+/// Matrices are dense and row-major. The kernels never allocate, and a matmul cell or gemv row
+/// comes out with the same bits however the work is split, so batched, single-row and threaded runs
+/// agree exactly.
+namespace core_engine.ops
+
+// --- Matrix products ---------------------------------------------------------------------------
+
+/// `out[M,N] = a[M,K] * b[N,K]^T`: every output is the dot product of a row of `a` and a row of
+/// `b_t`. Runs in 4x4 tiles, which keep 16 fused multiply-adds in flight.
+@overflow(wrap)
+pub fn matmul_f32(mut out: [f32], a: [f32], b_t: [f32], m: u64, n: u64, k: u64)
+    requires out.len() >= m * n && a.len() >= m * k && b_t.len() >= n * k
+{
+    let j: u64 = 0
+    while j + 4 <= n {
+        let b = b_t[j * k..j * k + 4 * k]
+        let i: u64 = 0
+        while i + 4 <= m {
+            tile_4x4(mut out, i * n + j, n, a[i * k..i * k + 4 * k], b, k)
+            i += 4
+        }
+        while i < m {
+            tile_1x4(mut out, i * n + j, a[i * k..i * k + k], b, k)
+            i += 1
+        }
+        j += 4
+    }
+    while j < n {
+        let b = b_t[j * k..j * k + k]
+        for i in 0..m { out[i * n + j] = dot_f32(a[i * k..i * k + k], b, k) }
+        j += 1
+    }
+}
+
+/// One matmul cell. Every tile below computes exactly this: one 4-lane accumulator, its lanes
+/// added up, then the last `k % 4` products.
+@overflow(wrap)
+priv fn dot_f32(a: [f32], b: [f32], k: u64) -> f32 {
+    let acc = std.simd.f32x4.splat(0.0)
+    let p: u64 = 0
+    while p + 4 <= k {
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(a, p), std.simd.f32x4.load_slice(b, p), acc)
+        p += 4
+    }
+    finish(acc, a, b, p, k)
+}
+
+@inline(always) @overflow(wrap)
+priv fn finish(acc: simd<f32, 4>, a: [f32], b: [f32], from: u64, k: u64) -> f32 {
+    let s = acc.lane(0) + acc.lane(1) + acc.lane(2) + acc.lane(3)
+    for p in from..k { s = std.f32.fma(a[p], b[p], s) }
+    s
+}
+
+@overflow(wrap)
+priv fn tile_1x4(mut out: [f32], at: u64, a: [f32], b: [f32], k: u64) {
+    let b0 = b[0..k]
+    let b1 = b[k..k + k]
+    let b2 = b[2 * k..2 * k + k]
+    let b3 = b[3 * k..3 * k + k]
+    let c0 = std.simd.f32x4.splat(0.0)
+    let c1 = c0
+    let c2 = c0
+    let c3 = c0
+    let p: u64 = 0
+    while p + 4 <= k {
+        let x = std.simd.f32x4.load_slice(a, p)
+        c0 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(b0, p), c0)
+        c1 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(b1, p), c1)
+        c2 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(b2, p), c2)
+        c3 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(b3, p), c3)
+        p += 4
+    }
+    out[at] = finish(c0, a, b0, p, k)
+    out[at + 1] = finish(c1, a, b1, p, k)
+    out[at + 2] = finish(c2, a, b2, p, k)
+    out[at + 3] = finish(c3, a, b3, p, k)
+}
+
+/// `cRC` accumulates row `R` of `a` against row `C` of `b`. With the eight loads that is 24 of the
+/// 32 vector registers, so nothing spills.
+@overflow(wrap)
+priv fn tile_4x4(mut out: [f32], at: u64, stride: u64, a: [f32], b: [f32], k: u64) {
+    let a0 = a[0..k]
+    let a1 = a[k..k + k]
+    let a2 = a[2 * k..2 * k + k]
+    let a3 = a[3 * k..3 * k + k]
+    let b0 = b[0..k]
+    let b1 = b[k..k + k]
+    let b2 = b[2 * k..2 * k + k]
+    let b3 = b[3 * k..3 * k + k]
+    let c00 = std.simd.f32x4.splat(0.0)
+    let c01 = c00
+    let c02 = c00
+    let c03 = c00
+    let c10 = c00
+    let c11 = c00
+    let c12 = c00
+    let c13 = c00
+    let c20 = c00
+    let c21 = c00
+    let c22 = c00
+    let c23 = c00
+    let c30 = c00
+    let c31 = c00
+    let c32 = c00
+    let c33 = c00
+    let p: u64 = 0
+    while p + 4 <= k {
+        let y0 = std.simd.f32x4.load_slice(b0, p)
+        let y1 = std.simd.f32x4.load_slice(b1, p)
+        let y2 = std.simd.f32x4.load_slice(b2, p)
+        let y3 = std.simd.f32x4.load_slice(b3, p)
+        let x0 = std.simd.f32x4.load_slice(a0, p)
+        c00 = std.simd.f32x4.fma(x0, y0, c00)
+        c01 = std.simd.f32x4.fma(x0, y1, c01)
+        c02 = std.simd.f32x4.fma(x0, y2, c02)
+        c03 = std.simd.f32x4.fma(x0, y3, c03)
+        let x1 = std.simd.f32x4.load_slice(a1, p)
+        c10 = std.simd.f32x4.fma(x1, y0, c10)
+        c11 = std.simd.f32x4.fma(x1, y1, c11)
+        c12 = std.simd.f32x4.fma(x1, y2, c12)
+        c13 = std.simd.f32x4.fma(x1, y3, c13)
+        let x2 = std.simd.f32x4.load_slice(a2, p)
+        c20 = std.simd.f32x4.fma(x2, y0, c20)
+        c21 = std.simd.f32x4.fma(x2, y1, c21)
+        c22 = std.simd.f32x4.fma(x2, y2, c22)
+        c23 = std.simd.f32x4.fma(x2, y3, c23)
+        let x3 = std.simd.f32x4.load_slice(a3, p)
+        c30 = std.simd.f32x4.fma(x3, y0, c30)
+        c31 = std.simd.f32x4.fma(x3, y1, c31)
+        c32 = std.simd.f32x4.fma(x3, y2, c32)
+        c33 = std.simd.f32x4.fma(x3, y3, c33)
+        p += 4
+    }
+    let r0 = row_start(at, 0, stride)
+    out[r0] = finish(c00, a0, b0, p, k)
+    out[r0 + 1] = finish(c01, a0, b1, p, k)
+    out[r0 + 2] = finish(c02, a0, b2, p, k)
+    out[r0 + 3] = finish(c03, a0, b3, p, k)
+    let r1 = row_start(at, 1, stride)
+    out[r1] = finish(c10, a1, b0, p, k)
+    out[r1 + 1] = finish(c11, a1, b1, p, k)
+    out[r1 + 2] = finish(c12, a1, b2, p, k)
+    out[r1 + 3] = finish(c13, a1, b3, p, k)
+    let r2 = row_start(at, 2, stride)
+    out[r2] = finish(c20, a2, b0, p, k)
+    out[r2 + 1] = finish(c21, a2, b1, p, k)
+    out[r2 + 2] = finish(c22, a2, b2, p, k)
+    out[r2 + 3] = finish(c23, a2, b3, p, k)
+    let r3 = row_start(at, 3, stride)
+    out[r3] = finish(c30, a3, b0, p, k)
+    out[r3 + 1] = finish(c31, a3, b1, p, k)
+    out[r3 + 2] = finish(c32, a3, b2, p, k)
+    out[r3 + 3] = finish(c33, a3, b3, p, k)
+}
+
+@inline(always) @overflow(wrap)
+priv fn row_start(at: u64, r: u64, stride: u64) -> u64 { at + r * stride }
+
+/// `out[r] = w[r] . x` for `n_rows` rows of `k` elements, both sides `Q8_0`.
+pub fn gemv_q8_0(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64)
+    requires k % core_engine.quant.BLOCK == 0 && out.len() >= n_rows
+{
+    let stride = core_engine.quant.q8_0_row_bytes(k)
+    let x = x_q8[0..stride]
+    for r in 0..n_rows {
+        out[r] = core_engine.quant.dot_q8_0_q8_0(w_q8[r * stride..(r + 1) * stride], x, k)
+    }
+}
+
+// --- Threaded products -------------------------------------------------------------------------
+
+/// Multiply-adds below which waking the pool costs more than it saves.
+const PAR_MIN_WORK: u64 = 262_144
+/// Chunks per worker. More than one lets fast cores take work from slow ones.
+const PAR_SPLIT: u64 = 4
+
+/// `total` cut into about `PAR_SPLIT` pieces per worker, each a multiple of `step`.
+priv fn chunk_size(total: u64, workers: u64, step: u64) -> u64 {
+    std.num.max((total / (workers * PAR_SPLIT * step)) * step, step)
+}
+
+/// [[matmul_f32]] on the task pool.
+pub fn matmul_f32_par(mut out: [f32], a: [f32], b_t: [f32], m: u64, n: u64, k: u64) needs { std.tasks.Tasks }
+    requires out.len() >= m * n && a.len() >= m * k && b_t.len() >= n * k
+{
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1 || m * n * k < PAR_MIN_WORK { return matmul_f32(mut out, a, b_t, m, n, k) }
+    if m >= workers {
+        let rows = chunk_size(m, workers, 4)
+        std.tasks.par_for_chunks_mut(mut out[0..m * n], rows * n) { c, mut part =>
+            let first = c * rows
+            let count = part.len() / n
+            matmul_f32(mut part, a[first * k..(first + count) * k], b_t, count, n, k)
+        }
+        return
+    }
+    // Too few rows to go round, as in decoding (m == 1): split each row's columns instead.
+    let cols = chunk_size(n, workers, 4)
+    for i in 0..m {
+        let row = a[i * k..(i + 1) * k]
+        std.tasks.par_for_chunks_mut(mut out[i * n..(i + 1) * n], cols) { c, mut part =>
+            let first = c * cols
+            let count = part.len()
+            matmul_f32(mut part, row, b_t[first * k..(first + count) * k], 1, count, k)
+        }
+    }
+}
+
+/// [[gemv_q8_0]] on the task pool.
+pub fn gemv_q8_0_par(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64) needs { std.tasks.Tasks }
+    requires k % core_engine.quant.BLOCK == 0 && out.len() >= n_rows
+{
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1 || n_rows * k < PAR_MIN_WORK { return gemv_q8_0(mut out, w_q8, x_q8, n_rows, k) }
+    let stride = core_engine.quant.q8_0_row_bytes(k)
+    let rows = chunk_size(n_rows, workers, 1)
+    std.tasks.par_for_chunks_mut(mut out[0..n_rows], rows) { c, mut part =>
+        let first = c * rows
+        let count = part.len()
+        gemv_q8_0(mut part, w_q8[first * stride..(first + count) * stride], x_q8, count, k)
+    }
+}
+
+// --- Normalization and activations -------------------------------------------------------------
+
+/// `out = x / sqrt(mean(x^2) + eps) * weight`.
+@overflow(wrap)
+pub fn rmsnorm(mut out: [f32], x: [f32], weight: [f32], eps: f32)
+    requires x.len() > 0 && out.len() == x.len() && weight.len() == x.len()
+{
+    let n = x.len()
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = acc0
+    let acc2 = acc0
+    let acc3 = acc0
+    let i: u64 = 0
+    while i + 16 <= n {
+        let w = x[i..i + 16]
+        let v0 = std.simd.f32x4.load_slice(w, 0)
+        let v1 = std.simd.f32x4.load_slice(w, 4)
+        let v2 = std.simd.f32x4.load_slice(w, 8)
+        let v3 = std.simd.f32x4.load_slice(w, 12)
+        acc0 = std.simd.f32x4.fma(v0, v0, acc0)
+        acc1 = std.simd.f32x4.fma(v1, v1, acc1)
+        acc2 = std.simd.f32x4.fma(v2, v2, acc2)
+        acc3 = std.simd.f32x4.fma(v3, v3, acc3)
+        i += 16
+    }
+    let sum = ((acc0 + acc1) + (acc2 + acc3)).reduce_add()
+    while i < n {
+        sum = std.f32.fma(x[i], x[i], sum)
+        i += 1
+    }
+    let scale = 1.0 / (sum / n.to_f32() + eps).sqrt()
+    for j in 0..n { out[j] = x[j] * scale * weight[j] }
+}
+
+/// Exponentiates and normalizes `x`. The maximum is subtracted first, so large logits don't
+/// overflow, and `-inf` entries come out as zero.
+pub fn softmax_inplace(mut x: [f32]) {
+    let n = x.len()
+    let peak = std.f32.NEG_INFINITY
+    for i in 0..n { peak = std.f32.max(peak, x[i]) }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let e = (x[i] - peak).exp()
+        x[i] = e
+        sum += e
+    }
+    let inv = 1.0 / sum
+    for i in 0..n { x[i] *= inv }
+}
+
+/// The SwiGLU product `out = silu(gate) * up`, with `silu(g) = g / (1 + e^-g)`.
+pub fn silu_mul(mut out: [f32], gate: [f32], up: [f32])
+    requires gate.len() == out.len() && up.len() == out.len()
+{
+    for i in 0..out.len() { out[i] = gate[i] / (1.0 + (-gate[i]).exp()) * up[i] }
+}
+
+/// `out += s * x`.
+@overflow(wrap)
+pub fn axpy(mut out: [f32], s: f32, x: [f32]) requires x.len() == out.len() {
+    let n = out.len()
+    let sv = std.simd.f32x4.splat(s)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.fma(std.simd.f32x4.load_slice(x, i), sv, std.simd.f32x4.load_slice(out, i))
+        std.simd.f32x4.store_slice(v, mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] = std.f32.fma(x[i], s, out[i])
+        i += 1
+    }
+}
+
+// --- Rotary embedding --------------------------------------------------------------------------
+
+/// Which two elements of a head turn together. A model's weights fix this; the wrong one gives
+/// fluent-looking nonsense, not an error.
+@derive(Copy, Eq, Show)
+pub enum RopeStyle {
+    /// `(x[2i], x[2i + 1])`: Llama and Mistral GGUFs, whose converter permutes Q and K for it.
+    Interleaved
+    /// `(x[i], x[i + d/2])`: Qwen, Phi and Gemma GGUFs, and Hugging Face checkpoints.
+    Split
+}
+
+/// The angle of pair `i` at position `pos`: `pos * theta^(-2i / head_dim)`, as (cos, sin). Worked
+/// out in `f64`, because an `f32` angle loses its fraction at long contexts.
+priv fn rope_angle(pos: u64, i: u64, head_dim: u64, theta: f32) -> (f32, f32) {
+    let freq = std.f64.pow(theta.to_f64(), -2.0 * i.to_f64() / head_dim.to_f64())
+    let (s, c) = std.f64.sin_cos(pos.to_f64() * freq)
+    (c.to_f32(), s.to_f32())
+}
+
+@inline
+priv fn rotate(mut v: [f32], i: u64, j: u64, c: f32, s: f32) {
+    let a = v[i]
+    let b = v[j]
+    v[i] = a * c - b * s
+    v[j] = a * s + b * c
+}
+
+/// Rotates `n_heads` consecutive heads of `head_dim` elements to position `pos`, pairing
+/// neighbours ([[RopeStyle.Interleaved]]).
+pub fn rope_inplace(mut vec: [f32], pos: u64, head_dim: u64, n_heads: u64, theta: f32)
+    requires head_dim % 2 == 0 && vec.len() >= n_heads * head_dim
+{
+    for i in 0..head_dim / 2 {
+        let (c, s) = rope_angle(pos, i, head_dim, theta)
+        for h in 0..n_heads { rotate(mut vec, h * head_dim + 2 * i, h * head_dim + 2 * i + 1, c, s) }
+    }
+}
+
+/// Fills one position's angles, for [[rope_apply]] to reuse across layers.
+pub fn rope_table(mut cos: [f32], mut sin: [f32], pos: u64, theta: f32) requires cos.len() == sin.len() {
+    for i in 0..cos.len() {
+        let (c, s) = rope_angle(pos, i, 2 * cos.len(), theta)
+        cos[i] = c
+        sin[i] = s
+    }
+}
+
+/// Rotates every head in `vec` by a [[rope_table]].
+pub fn rope_apply(mut vec: [f32], cos: [f32], sin: [f32], style: RopeStyle)
+    requires cos.len() > 0 && cos.len() == sin.len() && vec.len() % (2 * cos.len()) == 0
+{
+    let half = cos.len()
+    for h in 0..vec.len() / (2 * half) {
+        let at = h * 2 * half
+        for i in 0..half {
+            match style {
+                .Interleaved => rotate(mut vec, at + 2 * i, at + 2 * i + 1, cos[i], sin[i])
+                .Split => rotate(mut vec, at + i, at + half + i, cos[i], sin[i])
+            }
+        }
+    }
+}
+
+// --- Sampling ----------------------------------------------------------------------------------
+
+/// The index of the largest logit, the first one on a tie. NaNs never win.
+pub fn argmax_f32(logits: [f32]) -> u64 requires logits.len() > 0 {
+    let best: u64 = 0
+    let top = std.f32.NEG_INFINITY
+    for i in 0..logits.len() {
+        if logits[i] > top {
+            top = logits[i]
+            best = i
+        }
+    }
+    best
+}
+
+/// Temperature and top-k sampling. Its buffers are allocated once, in `new`.
+pub struct Sampler {
+    pub temperature: f32
+    pub top_k: u64
+    priv rng: u64
+    priv ids: Vec<u64>
+    priv vals: Vec<f32>
+}
+
+/// `temperature <= 0` always picks the largest logit. `top_k == 0` keeps the whole vocabulary.
+pub fn Sampler.new(temperature: f32, top_k: u64, vocab_size: u64, seed: u64) -> Sampler {
+    let k = if top_k == 0 { vocab_size } else { std.num.min(top_k, vocab_size) }
+    Sampler { temperature, top_k: k, rng: seed, ids: Vec.filled(k, 0), vals: Vec.filled(k, 0.0) }
+}
+
+pub fn Sampler.sample(mut s: Sampler, logits: [f32]) -> u64 requires logits.len() > 0 {
+    if s.temperature <= 0.0 { return argmax_f32(logits) }
+    let k = std.num.min(s.top_k, logits.len())
+    if k == logits.len() {
+        for i in 0..k {
+            s.ids[i] = i
+            s.vals[i] = finite_or_least(logits[i])
+        }
+    } else {
+        keep_top(mut s.ids, mut s.vals, logits, k)
+    }
+    for i in 0..k { s.vals[i] /= s.temperature }
+    softmax_inplace(mut s.vals[0..k])
+    let r = core_engine.quant.next_unit(mut s.rng)
+    let last = s.ids[0]
+    for i in 0..k {
+        if s.vals[i] > 0.0 {
+            last = s.ids[i]
+            r -= s.vals[i]
+            if r < 0.0 { return last }
+        }
+    }
+    // Rounding can leave the probabilities summing to just under 1.
+    last
+}
+
+priv fn finite_or_least(x: f32) -> f32 { if x.is_nan() { std.f32.NEG_INFINITY } else { x } }
+
+/// The `k` largest logits and their indices, largest first, by insertion into a sorted window.
+/// Past the first few hundred logits almost every candidate loses to the window's last entry.
+priv fn keep_top(mut ids: [u64], mut vals: [f32], logits: [f32], k: u64) {
+    let filled: u64 = 0
+    for i in 0..logits.len() {
+        let x = finite_or_least(logits[i])
+        if filled == k && x <= vals[k - 1] { continue }
+        if filled < k { filled += 1 }
+        let at = filled - 1
+        while at > 0 && vals[at - 1] < x {
+            vals[at] = vals[at - 1]
+            ids[at] = ids[at - 1]
+            at -= 1
+        }
+        vals[at] = x
+        ids[at] = i
+    }
+}
+
+// --- The backend service -----------------------------------------------------------------------
+
+/// A device refused or lost an operation. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The operations worth moving off the CPU. The transformer calls only these for its heavy work, so
+/// a new device is one new layer:
+///
+/// ```
+/// pub layer ComputeBackend.HexagonNpu: ComputeBackend { ... }
+/// provide { ComputeBackend.HexagonNpu } { model.forward(..)? }
+/// ```
+///
+/// The operations can fail because a device can; the CPU layers never do.
+pub service ComputeBackend default ComputeBackend.CpuSimd {
+    /// `out[M,N] = a[M,K] * b[N,K]^T`.
+    fn matmul_f32(mut out: [f32], a: [f32], b_t: [f32], m: u64, n: u64, k: u64) fails { BackendError };
+    /// `out[r] = w[r] . x`, both `Q8_0`.
+    fn gemv_q8_0(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64) fails { BackendError };
+    fn rmsnorm_f32(mut out: [f32], x: [f32], weight: [f32], eps: f32) fails { BackendError };
+}
+
+/// NEON on the calling thread.
+pub layer ComputeBackend.CpuSimd: ComputeBackend {
+    fn matmul_f32(mut out: [f32], a: [f32], b_t: [f32], m: u64, n: u64, k: u64) {
+        core_engine.ops.matmul_f32(mut out, a, b_t, m, n, k)
+    }
+    fn gemv_q8_0(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64) {
+        core_engine.ops.gemv_q8_0(mut out, w_q8, x_q8, n_rows, k)
+    }
+    fn rmsnorm_f32(mut out: [f32], x: [f32], weight: [f32], eps: f32) {
+        core_engine.ops.rmsnorm(mut out, x, weight, eps)
+    }
+}
+
+/// The same kernels spread over the task pool, with identical results.
+pub layer ComputeBackend.CpuPool: ComputeBackend needs { std.tasks.Tasks } {
+    fn matmul_f32(mut out: [f32], a: [f32], b_t: [f32], m: u64, n: u64, k: u64) {
+        matmul_f32_par(mut out, a, b_t, m, n, k)
+    }
+    fn gemv_q8_0(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64) {
+        gemv_q8_0_par(mut out, w_q8, x_q8, n_rows, k)
+    }
+    fn rmsnorm_f32(mut out: [f32], x: [f32], weight: [f32], eps: f32) {
+        core_engine.ops.rmsnorm(mut out, x, weight, eps)
+    }
+}
+
+/// Plain loops with `f64` sums: slow, and simple enough to trust. Check a new backend against it.
+pub layer ComputeBackend.Reference: ComputeBackend {
+    fn matmul_f32(mut out: [f32], a: [f32], b_t: [f32], m: u64, n: u64, k: u64) {
+        for i in 0..m {
+            for j in 0..n {
+                let s: f64 = 0.0
+                for p in 0..k { s += a[i * k + p].to_f64() * b_t[j * k + p].to_f64() }
+                out[i * n + j] = s.to_f32()
+            }
+        }
+    }
+    fn gemv_q8_0(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64) {
+        let stride = core_engine.quant.q8_0_row_bytes(k)
+        for r in 0..n_rows {
+            out[r] = core_engine.quant.dot_q8_0_q8_0_scalar(w_q8[r * stride..(r + 1) * stride], x_q8, k)
+        }
+    }
+    fn rmsnorm_f32(mut out: [f32], x: [f32], weight: [f32], eps: f32) {
+        let s: f64 = 0.0
+        for v in x { s += v.to_f64() * v.to_f64() }
+        let scale = 1.0 / (s / x.len().to_f64() + eps.to_f64()).sqrt()
+        for i in 0..x.len() { out[i] = (x[i].to_f64() * scale * weight[i].to_f64()).to_f32() }
+    }
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+/// The largest `|a[i] - b[i]|`; infinite if the lengths differ or anything is NaN.
+pub fn max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() { return std.f32.INFINITY }
+    let worst: f32 = 0.0
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d.is_nan() { return std.f32.INFINITY }
+        worst = std.f32.max(worst, d)
+    }
+    worst
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+test "matmul matches the f64 reference at every edge shape" {
+    for m in 1..7u64 {
+        for n in 1..7u64 {
+            for k in 0..11u64 {
+                let a = core_engine.quant.random_f32(m * k, 1 + k, 1.0)
+                let b = core_engine.quant.random_f32(n * k, 100 + k, 1.0)
+                let got = zeros(m * n)
+                let want = zeros(m * n)
+                matmul_f32(mut got, a, b, m, n, k)
+                provide { ComputeBackend.Reference } { ComputeBackend.matmul_f32(mut want, a, b, m, n, k)? }
+                assert max_abs_diff(got, want) <= 0.000002
+            }
+        }
+    }
+}
+
+test "matmul of a known product" {
+    // [[1, 2, 3], [4, 5, 6]] times the transpose of [[1, 0, 1], [2, 1, 0]].
+    let out = zeros(4)
+    matmul_f32(mut out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [1.0, 0.0, 1.0, 2.0, 1.0, 0.0], 2, 2, 3)
+    assert out[0] == 4.0 && out[1] == 4.0 && out[2] == 10.0 && out[3] == 13.0
+}
+
+test "a matmul cell has the same bits in any tile and on any thread" {
+    let m: u64 = 37
+    let n: u64 = 45
+    let k: u64 = 163
+    let a = core_engine.quant.random_f32(m * k, 5, 1.0)
+    let b = core_engine.quant.random_f32(n * k, 6, 1.0)
+    let whole = zeros(m * n)
+    matmul_f32(mut whole, a, b, m, n, k)
+    let one = zeros(m * n)
+    for i in 0..m {
+        for j in 0..n {
+            matmul_f32(mut one[i * n + j..i * n + j + 1], a[i * k..(i + 1) * k], b[j * k..(j + 1) * k], 1, 1, k)
+        }
+    }
+    assert std.slice.eq(whole, one)
+    let pooled = zeros(m * n)
+    let row = zeros(n)
+    provide { std.tasks.PoolTasks } {
+        matmul_f32_par(mut pooled, a, b, m, n, k)
+        matmul_f32_par(mut row, a[0..k], b, 1, n, k)
+    }
+    assert std.slice.eq(whole, pooled)
+    assert std.slice.eq(whole[0..n], row)
+}
+
+test "gemv is one dot product per row, on one thread or many" {
+    let rows: u64 = 301
+    let k: u64 = 1024
+    let w = Vec.zeroed_u8(core_engine.quant.q8_0_row_bytes(rows * k))
+    let x = Vec.zeroed_u8(core_engine.quant.q8_0_row_bytes(k))
+    core_engine.quant.quantize_row_q8_0(mut w, core_engine.quant.random_f32(rows * k, 7, 1.0))
+    core_engine.quant.quantize_row_q8_0(mut x, core_engine.quant.random_f32(k, 8, 1.0))
+    let one = zeros(rows)
+    let many = zeros(rows)
+    let want = zeros(rows)
+    gemv_q8_0(mut one, w, x, rows, k)
+    provide { std.tasks.PoolTasks } { gemv_q8_0_par(mut many, w, x, rows, k) }
+    provide { ComputeBackend.Reference } { ComputeBackend.gemv_q8_0(mut want, w, x, rows, k)? }
+    assert std.slice.eq(one, many) && std.slice.eq(one, want)
+}
+
+test "rmsnorm gives unit RMS and matches the reference" {
+    let out = zeros(2)
+    rmsnorm(mut out, [3.0, 4.0], [1.0, 2.0], 0.0)
+    // RMS of (3, 4) is sqrt(12.5) = 3.5355339.
+    assert (out[0] - 0.848_528_1).abs() < 0.000001 && (out[1] - 2.262_741_7).abs() < 0.000001
+    for n in 1..40u64 {
+        let x = core_engine.quant.random_f32(n, n, 4.0)
+        let w = core_engine.quant.random_f32(n, n + 100, 1.0)
+        let got = zeros(n)
+        let want = zeros(n)
+        rmsnorm(mut got, x, w, 0.00001)
+        provide { ComputeBackend.Reference } { ComputeBackend.rmsnorm_f32(mut want, x, w, 0.00001)? }
+        assert max_abs_diff(got, want) <= 0.000002
+    }
+}
+
+test "softmax is stable, normalized and honours -inf" {
+    let x: Vec<f32> = [1000.0, 1001.0, std.f32.NEG_INFINITY]
+    softmax_inplace(mut x)
+    assert (x[0] - 0.268_941_43).abs() < 0.000001 && (x[1] - 0.731_058_6).abs() < 0.000001 && x[2] == 0.0
+    let y = core_engine.quant.random_f32(1000, 3, 10.0)
+    softmax_inplace(mut y)
+    let sum: f32 = 0.0
+    for v in y { sum += v }
+    assert (sum - 1.0).abs() < 0.00001
+}
+
+test "silu_mul and axpy" {
+    let out = zeros(4)
+    silu_mul(mut out, [0.0, 1.0, -1.0, -200.0], [5.0, 2.0, 1.0, 1.0])
+    assert out[0] == 0.0 && (out[1] - 1.462_117_2).abs() < 0.000001
+    assert (out[2] + 0.268_941_43).abs() < 0.000001 && out[3] == 0.0
+    let acc: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    axpy(mut acc, 2.0, [1.0, 1.0, 1.0, 1.0, 10.0])
+    assert std.slice.eq(acc, [3.0, 4.0, 5.0, 6.0, 25.0])
+}
+
+test "rope turns each pair by its angle" {
+    // Position 1, pair 0 of any head turns by exactly one radian.
+    let v: Vec<f32> = [1.0, 0.0, 1.0, 0.0]
+    rope_inplace(mut v, 1, 4, 1, 10000.0)
+    assert (v[0] - 0.540_302_3).abs() < 0.000001 && (v[1] - 0.841_470_96).abs() < 0.000001
+    // Pair 1 turns by 10000^(-1/2) = 0.01.
+    assert (v[2] - 0.999_95).abs() < 0.000001 && (v[3] - 0.009_999_833).abs() < 0.000001
+    let still = core_engine.quant.random_f32(32, 4, 1.0)
+    let moved = still.clone()
+    rope_inplace(mut moved, 0, 16, 2, 10000.0)
+    assert std.slice.eq(still, moved)
+}
+
+test "rope: the table matches rope_inplace, and the two styles are one permutation apart" {
+    let hd: u64 = 16
+    let heads: u64 = 3
+    let x = core_engine.quant.random_f32(hd * heads, 9, 1.0)
+    let cos = zeros(hd / 2)
+    let sin = zeros(hd / 2)
+    rope_table(mut cos, mut sin, 777, 1000000.0)
+    let direct = x.clone()
+    rope_inplace(mut direct, 777, hd, heads, 1000000.0)
+    let pairs = x.clone()
+    rope_apply(mut pairs, cos, sin, .Interleaved)
+    assert std.slice.eq(direct, pairs)
+    let halves = zeros(hd * heads)
+    for h in 0..heads {
+        for i in 0..hd / 2 {
+            halves[h * hd + i] = x[h * hd + 2 * i]
+            halves[h * hd + hd / 2 + i] = x[h * hd + 2 * i + 1]
+        }
+    }
+    rope_apply(mut halves, cos, sin, .Split)
+    for h in 0..heads {
+        for i in 0..hd / 2 {
+            assert halves[h * hd + i] == pairs[h * hd + 2 * i]
+            assert halves[h * hd + hd / 2 + i] == pairs[h * hd + 2 * i + 1]
+        }
+    }
+}
+
+test "argmax takes the first maximum and skips NaN" {
+    assert argmax_f32([1.0, 5.0, 5.0, 2.0]) == 1
+    assert argmax_f32([std.f32.NAN, -3.0, -2.0]) == 2
+    assert argmax_f32([-7.0]) == 0
+}
+
+test "the sampler: greedy, top-k membership and frequencies" {
+    let logits: Vec<f32> = [0.0, 3.0, std.f32.NAN, 2.0, 1.0, 3.5]
+    let greedy = Sampler.new(0.0, 0, 6, 1)
+    assert greedy.sample(logits) == 5
+    let top1 = Sampler.new(1.0, 1, 6, 1)
+    for _ in 0..50u64 { assert top1.sample(logits) == 5 }
+    // Over the top two, P(5) = e^3.5 / (e^3.5 + e^3) = 0.6225.
+    let top2 = Sampler.new(1.0, 2, 6, 7)
+    let fives: u64 = 0
+    for _ in 0..10000u64 {
+        let id = top2.sample(logits)
+        assert id == 5 || id == 1
+        if id == 5 { fives += 1 }
+    }
+    assert fives > 6050 && fives < 6400
+    // The whole vocabulary: P(5) = e^3.5 / (1 + e + e^2 + e^3 + e^3.5) = 0.5153; a NaN never comes up.
+    let all = Sampler.new(1.0, 0, 6, 7)
+    let hits: Vec<u64> = Vec.filled(6, 0)
+    for _ in 0..10000u64 { hits[all.sample(logits)] += 1 }
+    assert hits[2] == 0 && hits[0] > 0 && hits[5] > 4950 && hits[5] < 5350
+}

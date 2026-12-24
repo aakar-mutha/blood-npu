@@ -1,0 +1,728 @@
+/// `cold_bench.exe`: honest L2-hot vs cold-LPDDR5X memory-bandwidth & GEMV benchmark in pure Blood.
+///
+/// Snapdragon X Elite Oryon CPU has 42 MB total L2 cache (3 clusters x 14 MB). Small ~12 MiB
+/// benchmarks stay L2-hot and report inflated bandwidth. This binary allocates one reusable 160 MiB
+/// slab (~3.8x total L2) plus a clean 64 MiB L2-eviction buffer (~224 MiB peak RAM total, well
+/// under 400 MiB). Every cold timed sample reads the entire 64 MiB flush buffer across all threads
+/// before starting the timer, guaranteeing the weight slab is evicted from L2.
+///
+/// Build with `BLOOD_CPU=oryon-1 blood build --target windows-arm64 --release -o cold_bench.exe`
+/// so LLVM emits hardware `SDOT` instructions on Oryon.
+namespace bench_cold
+
+const BLOCK: u64 = 32
+const Q8_0_BYTES: u64 = 34
+const Q4_0_BYTES: u64 = 18
+
+/// Matrix inner dimension K (multiple of 32). Kept identical across L2-hot and cold slabs.
+const K: u64 = 4096
+
+/// Q8_0 row bytes for K = 4096: 128 * 34 = 4352 B.
+const Q8_STRIDE: u64 = K / BLOCK * Q8_0_BYTES
+const Q8_ROWS_HOT: u64 = 2880     // 12,533,760 B = 11.95 MiB (240 rows/thread @ 12t)
+const Q8_ROWS_COLD: u64 = 38592   // 167,952,384 B = 160.17 MiB (3216 rows/thread @ 12t)
+
+/// Q4_0 row bytes for K = 4096: 128 * 18 = 2304 B.
+const Q4_STRIDE: u64 = K / BLOCK * Q4_0_BYTES
+const Q4_ROWS_HOT: u64 = 5472     // 12,607,488 B = 12.02 MiB (456 rows/thread @ 12t)
+const Q4_ROWS_COLD: u64 = 72864   // 167,878,656 B = 160.10 MiB (6072 rows/thread @ 12t)
+
+/// Raw streaming read sizes (multiple of 64 bytes for clean u64 and f32x4 unrolling).
+const RAW_BYTES_HOT: u64 = 12_582_912    // 12.00 MiB
+const RAW_BYTES_COLD: u64 = 167_772_160  // 160.00 MiB
+
+/// Single reusable slab sized for the largest case (Q8_0 cold = 160.17 MiB).
+const SLAB_BYTES: u64 = Q8_ROWS_COLD * Q8_STRIDE
+
+/// Clean read-only eviction buffer > 42 MB L2 cache (21.3 MiB per 4-core cluster vs 14 MB L2).
+const FLUSH_BYTES: u64 = 67_108_864      // 64.00 MiB
+
+/// Chunks per worker for `par_for_chunks_mut` (matches `core_engine.ops`).
+const PAR_SPLIT: u64 = 4
+
+/// Timing counts.
+const COLD_RUNS: u64 = 7
+const HOT_RUNS: u64 = 7
+const HOT_REPS: u64 = 8
+const HOT_WARMUP: u64 = 2
+
+/// Valid small positive f16 scales (0.03125 .. 0.0625) so sums stay finite and well-scaled.
+const SCALE_BITS_LO: u16 = 0x2800
+
+// --- Output & stats helpers --------------------------------------------------------------------
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn pad_right(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+priv fn fmt_fixed_left(x: f64, decimals: u64, width: u64) -> str {
+    let s = ""
+    s.push_pad_start(std.text.fmt_f64_fixed(x, decimals), width, std.text.Char(32))
+    s
+}
+
+priv fn fmt_str_left(text: str, width: u64) -> str {
+    let s = ""
+    s.push_pad_start(text, width, std.text.Char(32))
+    s
+}
+
+priv fn fmt_hex16(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let s = "0x"
+    let shift: i64 = 60
+    while shift >= 0 {
+        let idx = (x >> shift.to_u64()) & 0xf
+        s.push(digits[idx..idx + 1])
+        shift -= 4
+    }
+    s
+}
+
+priv fn sort_u64(mut xs: [u64]) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn median_ns(mut samples: [u64]) -> u64 requires samples.len() > 0 {
+    sort_u64(mut samples)
+    samples[samples.len() / 2]
+}
+
+priv fn min_ns(samples: [u64]) -> u64 requires samples.len() > 0 {
+    let best = samples[0]
+    for i in 1..samples.len() { best = std.num.min(best, samples[i]) }
+    best
+}
+
+priv fn print_header() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("  -----------------------------------------------------------------------------------------------------------")?
+    say("  ${pad_right("Benchmark", 28)} ${fmt_str_left("Slab", 7)} ${fmt_str_left("Med(ms)", 8)} ${fmt_str_left("Best(ms)", 8)} ${fmt_str_left("Med GB/s", 8)} ${fmt_str_left("Best GB/s", 9)} ${fmt_str_left("Med GFLOP", 9)}  Checksum")?
+    say("  -----------------------------------------------------------------------------------------------------------")?
+}
+
+priv fn print_row(
+    name: str,
+    bytes: u64,
+    med_ns: u64,
+    best_ns: u64,
+    flops: u64,
+    checksum: str
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mib = fmt_fixed_left(bytes.to_f64() / 1_048_576.0, 1, 7)
+    let med_ms = fmt_fixed_left(med_ns.to_f64() / 1.0e6, 3, 8)
+    let best_ms = fmt_fixed_left(best_ns.to_f64() / 1.0e6, 3, 8)
+    // Decimal GB/s (10^9 B/s) matches LPDDR5X-8448 peak spec (135.17 GB/s).
+    let med_gbs = fmt_fixed_left(bytes.to_f64() / std.num.max(med_ns, 1).to_f64(), 2, 8)
+    let best_gbs = fmt_fixed_left(bytes.to_f64() / std.num.max(best_ns, 1).to_f64(), 2, 9)
+    let gf = if flops == 0 {
+        fmt_str_left("-", 9)
+    } else {
+        fmt_fixed_left(flops.to_f64() / std.num.max(med_ns, 1).to_f64(), 2, 9)
+    }
+    say("  ${pad_right(name, 28)} $mib $med_ms $best_ms $med_gbs $best_gbs $gf  $checksum")?
+}
+
+// --- PRNG & parallel buffer initialization -----------------------------------------------------
+
+@overflow(wrap)
+priv fn next_u64(mut state: u64) -> u64 {
+    state += 0x9e37_79b9_7f4a_7c15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+priv fn chunk_size(total: u64, workers: u64, step: u64) -> u64 {
+    std.num.max((total / (workers * PAR_SPLIT * step)) * step, step)
+}
+
+/// Fills `dst` with high-entropy non-zero pseudo-random bytes valid as normal finite `f32` values
+/// in `+- [0.125, 0.25)` so raw `f32x4` sums never hit NaN/Inf and memory controllers cannot zero-elide.
+@overflow(wrap)
+priv fn fill_raw_f32_par(mut dst: [u8], seed: u64) needs { std.tasks.Tasks } {
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let chunk = chunk_size(dst.len(), workers, 64)
+    std.tasks.par_for_chunks_mut(mut dst, chunk) { c, mut part =>
+        let state = seed ^ ((c + 1) * 0x9e37_79b9_7f4a_7c15)
+        let n = part.len()
+        let i: u64 = 0
+        while i + 8 <= n {
+            let r = next_u64(mut state)
+            // Keep sign + 23 mantissa bits, force exponent to 0x7c..0x7d (normal ~0.125..0.5).
+            let f0 = (r & 0x807f_ffff) | 0x3e00_0000
+            let f1 = ((r >> 32) & 0x807f_ffff) | 0x3e00_0000
+            let packed = f0 | (f1 << 32)
+            std.bytes.store_u64_le_slice(mut part, i, packed)
+            i += 8
+        }
+        while i < n {
+            part[i] = (next_u64(mut state) & 0xff).to_u8() | 1
+            i += 1
+        }
+    }
+}
+
+/// Fills `dst` in-place with realistic `Q8_0` blocks (valid f16 scales + random i8 weights).
+@overflow(wrap)
+priv fn fill_q8_0_par(mut dst: [u8], seed: u64) needs { std.tasks.Tasks }
+    requires dst.len() % Q8_0_BYTES == 0
+{
+    let total_blocks = dst.len() / Q8_0_BYTES
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let blk_chunk = chunk_size(total_blocks, workers, 64)
+    let byte_chunk = blk_chunk * Q8_0_BYTES
+    std.tasks.par_for_chunks_mut(mut dst, byte_chunk) { c, mut part =>
+        let state = seed ^ ((c + 1) * 0xd1b5_4a32_d192_ed03)
+        let blocks = part.len() / Q8_0_BYTES
+        for b in 0..blocks {
+            let at = b * Q8_0_BYTES
+            let r0 = next_u64(mut state)
+            let scale = SCALE_BITS_LO | (r0 & 0x03ff).to_u16()
+            std.bytes.store_u16_le_slice(mut part, at, scale)
+            std.bytes.store_u64_le_slice(mut part, at + 2, next_u64(mut state))
+            std.bytes.store_u64_le_slice(mut part, at + 10, next_u64(mut state))
+            std.bytes.store_u64_le_slice(mut part, at + 18, next_u64(mut state))
+            std.bytes.store_u64_le_slice(mut part, at + 26, next_u64(mut state))
+        }
+    }
+}
+
+/// Fills `dst` in-place with realistic `Q4_0` blocks (valid f16 scales + random packed nibbles).
+@overflow(wrap)
+priv fn fill_q4_0_par(mut dst: [u8], seed: u64) needs { std.tasks.Tasks }
+    requires dst.len() % Q4_0_BYTES == 0
+{
+    let total_blocks = dst.len() / Q4_0_BYTES
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let blk_chunk = chunk_size(total_blocks, workers, 64)
+    let byte_chunk = blk_chunk * Q4_0_BYTES
+    std.tasks.par_for_chunks_mut(mut dst, byte_chunk) { c, mut part =>
+        let state = seed ^ ((c + 1) * 0x94d0_49bb_1331_11eb)
+        let blocks = part.len() / Q4_0_BYTES
+        for b in 0..blocks {
+            let at = b * Q4_0_BYTES
+            let r0 = next_u64(mut state)
+            let scale = SCALE_BITS_LO | (r0 & 0x03ff).to_u16()
+            std.bytes.store_u16_le_slice(mut part, at, scale)
+            std.bytes.store_u64_le_slice(mut part, at + 2, next_u64(mut state))
+            std.bytes.store_u64_le_slice(mut part, at + 10, next_u64(mut state))
+        }
+    }
+}
+
+// --- L2 flush ----------------------------------------------------------------------------------
+
+/// Reads the entire clean 64 MiB flush buffer across all threads to evict the weight slab from
+/// the 42 MB L2 cache (3 clusters x 14 MB) without generating dirty writebacks.
+@overflow(wrap)
+priv fn stream_u64_chunk(src: [u8]) -> u64 {
+    let n = src.len()
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let s3: u64 = 0
+    let i: u64 = 0
+    while i + 64 <= n {
+        let w = src[i..i + 64]
+        s0 += std.bytes.load_u64_le(w, 0) + std.bytes.load_u64_le(w, 32)
+        s1 += std.bytes.load_u64_le(w, 8) + std.bytes.load_u64_le(w, 40)
+        s2 += std.bytes.load_u64_le(w, 16) + std.bytes.load_u64_le(w, 48)
+        s3 += std.bytes.load_u64_le(w, 24) + std.bytes.load_u64_le(w, 56)
+        i += 64
+    }
+    while i + 8 <= n {
+        s0 += std.bytes.load_u64_le(src, i)
+        i += 8
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+@overflow(wrap)
+priv fn stream_u64_par(src: [u8], mut partial: [u64]) -> u64 needs { std.tasks.Tasks } {
+    let n_chunks = partial.len()
+    let chunk = (src.len() + n_chunks - 1) / n_chunks
+    let chunk_aligned = ((chunk + 63) / 64) * 64
+    std.tasks.par_for_chunks_mut(mut partial, 1) { c, mut out =>
+        let lo = c * chunk_aligned
+        if lo < src.len() {
+            let hi = std.num.min(lo + chunk_aligned, src.len())
+            out[0] = stream_u64_chunk(src[lo..hi])
+        } else {
+            out[0] = 0
+        }
+    }
+    let total: u64 = 0
+    for v in partial { total += v }
+    total
+}
+
+@overflow(wrap)
+priv fn stream_f32x4_chunk(src: [u8]) -> f32 {
+    let n = src.len()
+    let a0 = std.simd.f32x4.splat(0.0)
+    let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    let i: u64 = 0
+    while i + 64 <= n {
+        let w = src[i..i + 64]
+        a0 = a0 + std.simd.f32x4.load(w, 0)
+        a1 = a1 + std.simd.f32x4.load(w, 16)
+        a2 = a2 + std.simd.f32x4.load(w, 32)
+        a3 = a3 + std.simd.f32x4.load(w, 48)
+        i += 64
+    }
+    let v = (a0 + a1) + (a2 + a3)
+    v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3)
+}
+
+@overflow(wrap)
+priv fn stream_f32x4_par(src: [u8], mut partial: [f32]) -> f32 needs { std.tasks.Tasks } {
+    let n_chunks = partial.len()
+    let chunk = (src.len() + n_chunks - 1) / n_chunks
+    let chunk_aligned = ((chunk + 63) / 64) * 64
+    std.tasks.par_for_chunks_mut(mut partial, 1) { c, mut out =>
+        let lo = c * chunk_aligned
+        if lo < src.len() {
+            let hi = std.num.min(lo + chunk_aligned, src.len())
+            out[0] = stream_f32x4_chunk(src[lo..hi])
+        } else {
+            out[0] = 0.0
+        }
+    }
+    let total: f32 = 0.0
+    for v in partial { total += v }
+    total
+}
+
+priv fn flush_l2(flush: [u8], mut scratch: [u64]) needs { std.tasks.Tasks } {
+    let _ = stream_u64_par(flush, mut scratch).black_box()
+}
+
+// --- Pure-Blood Q8_0 / Q4_0 SDOT kernels (matching core_engine.quant & core_engine.ops) --------
+
+@inline(always)
+priv fn scale_at(row: [u8], at: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(row, at)).to_f32()
+}
+
+@inline(always)
+priv fn fold4(a0: simd<f32, 4>, a1: simd<f32, 4>, a2: simd<f32, 4>, a3: simd<f32, 4>) -> f32 {
+    let v = (a0 + a1) + (a2 + a3)
+    v.lane(0) + v.lane(1) + v.lane(2) + v.lane(3)
+}
+
+@inline(always) @overflow(wrap)
+priv fn step_q8_q8(acc: simd<f32, 4>, a: [u8], pa: u64, b: [u8], pb: u64) -> simd<f32, 4> {
+    let sum = std.simd.i32x4.splat(0)
+    sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load(a, pa + 2), std.simd.i8x16.load(b, pb + 2))
+    sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load(a, pa + 18), std.simd.i8x16.load(b, pb + 18))
+    std.simd.f32x4.fma(sum.to_f32(), std.simd.f32x4.splat(scale_at(a, pa) * scale_at(b, pb)), acc)
+}
+
+@overflow(wrap)
+priv fn dot_q8_0_q8_0(a: [u8], b: [u8], n: u64) -> f32
+    requires n % BLOCK == 0 && a.len() >= n / BLOCK * Q8_0_BYTES && b.len() >= n / BLOCK * Q8_0_BYTES
+{
+    let blocks = n / BLOCK
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = acc0
+    let acc2 = acc0
+    let acc3 = acc0
+    let i: u64 = 0
+    while i + 4 <= blocks {
+        let at = i * Q8_0_BYTES
+        let wa = a[at..at + 4 * Q8_0_BYTES]
+        let wb = b[at..at + 4 * Q8_0_BYTES]
+        acc0 = step_q8_q8(acc0, wa, 0, wb, 0)
+        acc1 = step_q8_q8(acc1, wa, 34, wb, 34)
+        acc2 = step_q8_q8(acc2, wa, 68, wb, 68)
+        acc3 = step_q8_q8(acc3, wa, 102, wb, 102)
+        i += 4
+    }
+    if i < blocks { acc0 = step_q8_q8(acc0, a, i * Q8_0_BYTES, b, i * Q8_0_BYTES) }
+    if i + 1 < blocks { acc1 = step_q8_q8(acc1, a, (i + 1) * Q8_0_BYTES, b, (i + 1) * Q8_0_BYTES) }
+    if i + 2 < blocks { acc2 = step_q8_q8(acc2, a, (i + 2) * Q8_0_BYTES, b, (i + 2) * Q8_0_BYTES) }
+    fold4(acc0, acc1, acc2, acc3)
+}
+
+@inline(always) @overflow(wrap)
+priv fn step_q4_q8(acc: simd<f32, 4>, a: [u8], pa: u64, b: [u8], pb: u64) -> simd<f32, 4> {
+    let packed = std.simd.i8x16.load(a, pa + 2)
+    let mask = std.simd.i8x16.splat(15)
+    let eight = std.simd.i8x16.splat(8)
+    let lo = std.simd.i8x16.wrapping_sub(packed & mask, eight)
+    let hi = std.simd.i8x16.wrapping_sub((packed >> std.simd.i8x16.splat(4)) & mask, eight)
+    let sum = std.simd.i32x4.splat(0)
+    sum = std.simd.i8x16.sdot(sum, lo, std.simd.i8x16.load(b, pb + 2))
+    sum = std.simd.i8x16.sdot(sum, hi, std.simd.i8x16.load(b, pb + 18))
+    std.simd.f32x4.fma(sum.to_f32(), std.simd.f32x4.splat(scale_at(a, pa) * scale_at(b, pb)), acc)
+}
+
+@overflow(wrap)
+priv fn dot_q4_0_q8_0(a: [u8], b: [u8], n: u64) -> f32
+    requires n % BLOCK == 0 && a.len() >= n / BLOCK * Q4_0_BYTES && b.len() >= n / BLOCK * Q8_0_BYTES
+{
+    let blocks = n / BLOCK
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = acc0
+    let acc2 = acc0
+    let acc3 = acc0
+    let i: u64 = 0
+    while i + 4 <= blocks {
+        let wa = a[i * Q4_0_BYTES..i * Q4_0_BYTES + 4 * Q4_0_BYTES]
+        let wb = b[i * Q8_0_BYTES..i * Q8_0_BYTES + 4 * Q8_0_BYTES]
+        acc0 = step_q4_q8(acc0, wa, 0, wb, 0)
+        acc1 = step_q4_q8(acc1, wa, 18, wb, 34)
+        acc2 = step_q4_q8(acc2, wa, 36, wb, 68)
+        acc3 = step_q4_q8(acc3, wa, 54, wb, 102)
+        i += 4
+    }
+    if i < blocks { acc0 = step_q4_q8(acc0, a, i * Q4_0_BYTES, b, i * Q8_0_BYTES) }
+    if i + 1 < blocks { acc1 = step_q4_q8(acc1, a, (i + 1) * Q4_0_BYTES, b, (i + 1) * Q8_0_BYTES) }
+    if i + 2 < blocks { acc2 = step_q4_q8(acc2, a, (i + 2) * Q4_0_BYTES, b, (i + 2) * Q8_0_BYTES) }
+    fold4(acc0, acc1, acc2, acc3)
+}
+
+priv fn gemv_q8_0(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64)
+    requires k % BLOCK == 0 && out.len() >= n_rows
+{
+    let stride = k / BLOCK * Q8_0_BYTES
+    let x = x_q8[0..stride]
+    for r in 0..n_rows {
+        out[r] = dot_q8_0_q8_0(w_q8[r * stride..(r + 1) * stride], x, k)
+    }
+}
+
+priv fn gemv_q8_0_par(mut out: [f32], w_q8: [u8], x_q8: [u8], n_rows: u64, k: u64) needs { std.tasks.Tasks }
+    requires k % BLOCK == 0 && out.len() >= n_rows
+{
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let stride = k / BLOCK * Q8_0_BYTES
+    let rows = chunk_size(n_rows, workers, 1)
+    std.tasks.par_for_chunks_mut(mut out[0..n_rows], rows) { c, mut part =>
+        let first = c * rows
+        let count = part.len()
+        gemv_q8_0(mut part, w_q8[first * stride..(first + count) * stride], x_q8, count, k)
+    }
+}
+
+priv fn gemv_q4_0(mut out: [f32], w_q4: [u8], x_q8: [u8], n_rows: u64, k: u64)
+    requires k % BLOCK == 0 && out.len() >= n_rows
+{
+    let w_stride = k / BLOCK * Q4_0_BYTES
+    let x_stride = k / BLOCK * Q8_0_BYTES
+    let x = x_q8[0..x_stride]
+    for r in 0..n_rows {
+        out[r] = dot_q4_0_q8_0(w_q4[r * w_stride..(r + 1) * w_stride], x, k)
+    }
+}
+
+priv fn gemv_q4_0_par(mut out: [f32], w_q4: [u8], x_q8: [u8], n_rows: u64, k: u64) needs { std.tasks.Tasks }
+    requires k % BLOCK == 0 && out.len() >= n_rows
+{
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let w_stride = k / BLOCK * Q4_0_BYTES
+    let rows = chunk_size(n_rows, workers, 1)
+    std.tasks.par_for_chunks_mut(mut out[0..n_rows], rows) { c, mut part =>
+        let first = c * rows
+        let count = part.len()
+        gemv_q4_0(mut part, w_q4[first * w_stride..(first + count) * w_stride], x_q8, count, k)
+    }
+}
+
+/// Bit-exact order-sensitive FNV-1a checksum over `out[0..n]` float bits so LLVM cannot drop work
+/// and 1-thread vs N-thread equality is verified down to the last bit.
+@overflow(wrap)
+priv fn checksum_f32_bits(out: [f32]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for v in out {
+        h ^= v.to_bits().to_u64()
+        h *= 0x0100_0000_01b3
+    }
+    h
+}
+
+// --- Benchmark suites --------------------------------------------------------------------------
+
+priv fn bench_raw(slab: [u8], flush: [u8], mut flush_scratch: [u64]) -> u64
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let workers = std.tasks.Tasks.width()
+    let failures: u64 = 0
+    let n_chunks = std.num.max(workers * PAR_SPLIT, 1)
+    let partial_u64: Vec<u64> = Vec.filled(n_chunks, 0)
+    let partial_f32: Vec<f32> = Vec.filled(n_chunks, 0.0)
+
+    say("")?
+    say("[1] Raw streaming read bandwidth (ceiling measurement)")?
+    print_header()?
+
+    let hot = slab[0..RAW_BYTES_HOT]
+    let cold = slab[0..RAW_BYTES_COLD]
+
+    // Raw u64 L2-hot (1t, 12t)
+    let times: Vec<u64> = Vec.filled(HOT_RUNS, 0)
+    let chk1: u64 = 0
+    for _ in 0..HOT_WARMUP { chk1 = stream_u64_chunk(hot).black_box() }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { chk1 = stream_u64_chunk(hot).black_box() }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    print_row("raw u64  L2-hot  (1t)", RAW_BYTES_HOT, median_ns(mut times), min_ns(times), 0, fmt_hex16(chk1))?
+
+    let chk_p: u64 = 0
+    for _ in 0..HOT_WARMUP { chk_p = stream_u64_par(hot, mut partial_u64).black_box() }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { chk_p = stream_u64_par(hot, mut partial_u64).black_box() }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    print_row("raw u64  L2-hot  (${workers}t)", RAW_BYTES_HOT, median_ns(mut times), min_ns(times), 0, fmt_hex16(chk_p))?
+    if chk1 != chk_p { failures += 1; say("  FAIL: raw u64 L2-hot checksum mismatch")? }
+
+    // Raw u64 Cold (1t, 12t)
+    let cold_times: Vec<u64> = Vec.filled(COLD_RUNS, 0)
+    let chk1c: u64 = 0
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        chk1c = stream_u64_chunk(cold).black_box()
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    print_row("raw u64  COLD    (1t)", RAW_BYTES_COLD, median_ns(mut cold_times), min_ns(cold_times), 0, fmt_hex16(chk1c))?
+
+    let chkpc: u64 = 0
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        chkpc = stream_u64_par(cold, mut partial_u64).black_box()
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    print_row("raw u64  COLD    (${workers}t)", RAW_BYTES_COLD, median_ns(mut cold_times), min_ns(cold_times), 0, fmt_hex16(chkpc))?
+    if chk1c != chkpc { failures += 1; say("  FAIL: raw u64 COLD checksum mismatch")? }
+
+    // Raw f32x4 NEON L2-hot (1t, 12t)
+    let f1: f32 = 0.0
+    for _ in 0..HOT_WARMUP { f1 = stream_f32x4_chunk(hot).black_box() }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { f1 = stream_f32x4_chunk(hot).black_box() }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    print_row("raw f32x4 L2-hot (1t)", RAW_BYTES_HOT, median_ns(mut times), min_ns(times), 0, std.text.fmt_f64_fixed(f1.to_f64(), 4))?
+
+    let fp: f32 = 0.0
+    for _ in 0..HOT_WARMUP { fp = stream_f32x4_par(hot, mut partial_f32).black_box() }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { fp = stream_f32x4_par(hot, mut partial_f32).black_box() }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    print_row("raw f32x4 L2-hot (${workers}t)", RAW_BYTES_HOT, median_ns(mut times), min_ns(times), 0, std.text.fmt_f64_fixed(fp.to_f64(), 4))?
+
+    // Raw f32x4 NEON Cold (1t, 12t)
+    let f1c: f32 = 0.0
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        f1c = stream_f32x4_chunk(cold).black_box()
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    print_row("raw f32x4 COLD   (1t)", RAW_BYTES_COLD, median_ns(mut cold_times), min_ns(cold_times), 0, std.text.fmt_f64_fixed(f1c.to_f64(), 4))?
+
+    let fpc: f32 = 0.0
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        fpc = stream_f32x4_par(cold, mut partial_f32).black_box()
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    print_row("raw f32x4 COLD   (${workers}t)", RAW_BYTES_COLD, median_ns(mut cold_times), min_ns(cold_times), 0, std.text.fmt_f64_fixed(fpc.to_f64(), 4))?
+
+    failures
+}
+
+priv fn bench_q8_0(slab: [u8], x_q8: [u8], mut out: [f32], flush: [u8], mut flush_scratch: [u64]) -> u64
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let workers = std.tasks.Tasks.width()
+    let failures: u64 = 0
+    let hot_bytes = Q8_ROWS_HOT * Q8_STRIDE
+    let cold_bytes = Q8_ROWS_COLD * Q8_STRIDE
+    let w_hot = slab[0..hot_bytes]
+    let w_cold = slab[0..cold_bytes]
+
+    say("")?
+    say("[2] Q8_0 GEMV (std.simd.i8x16.sdot, K=$K, hot=${Q8_ROWS_HOT} rows, cold=${Q8_ROWS_COLD} rows)")?
+    print_header()?
+
+    let times: Vec<u64> = Vec.filled(HOT_RUNS, 0)
+    let cold_times: Vec<u64> = Vec.filled(COLD_RUNS, 0)
+
+    // L2-hot 1t
+    for _ in 0..HOT_WARMUP { gemv_q8_0(mut out[0..Q8_ROWS_HOT], w_hot, x_q8, Q8_ROWS_HOT, K) }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { gemv_q8_0(mut out[0..Q8_ROWS_HOT], w_hot, x_q8, Q8_ROWS_HOT, K) }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    let chk_h1 = checksum_f32_bits(out[0..Q8_ROWS_HOT])
+    print_row("Q8_0 GEMV L2-hot (1t)", hot_bytes, median_ns(mut times), min_ns(times), 2 * Q8_ROWS_HOT * K, fmt_hex16(chk_h1))?
+
+    // L2-hot 12t
+    for _ in 0..HOT_WARMUP { gemv_q8_0_par(mut out[0..Q8_ROWS_HOT], w_hot, x_q8, Q8_ROWS_HOT, K) }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { gemv_q8_0_par(mut out[0..Q8_ROWS_HOT], w_hot, x_q8, Q8_ROWS_HOT, K) }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    let chk_hp = checksum_f32_bits(out[0..Q8_ROWS_HOT])
+    print_row("Q8_0 GEMV L2-hot (${workers}t)", hot_bytes, median_ns(mut times), min_ns(times), 2 * Q8_ROWS_HOT * K, fmt_hex16(chk_hp))?
+    if chk_h1 != chk_hp { failures += 1; say("  FAIL: Q8_0 L2-hot 1t vs ${workers}t checksum mismatch")? }
+
+    // Cold 1t
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        gemv_q8_0(mut out[0..Q8_ROWS_COLD], w_cold, x_q8, Q8_ROWS_COLD, K)
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    let chk_c1 = checksum_f32_bits(out[0..Q8_ROWS_COLD])
+    print_row("Q8_0 GEMV COLD   (1t)", cold_bytes, median_ns(mut cold_times), min_ns(cold_times), 2 * Q8_ROWS_COLD * K, fmt_hex16(chk_c1))?
+
+    // Cold 12t
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        gemv_q8_0_par(mut out[0..Q8_ROWS_COLD], w_cold, x_q8, Q8_ROWS_COLD, K)
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    let chk_cp = checksum_f32_bits(out[0..Q8_ROWS_COLD])
+    print_row("Q8_0 GEMV COLD   (${workers}t)", cold_bytes, median_ns(mut cold_times), min_ns(cold_times), 2 * Q8_ROWS_COLD * K, fmt_hex16(chk_cp))?
+    if chk_c1 != chk_cp { failures += 1; say("  FAIL: Q8_0 COLD 1t vs ${workers}t checksum mismatch")? }
+
+    failures
+}
+
+priv fn bench_q4_0(slab: [u8], x_q8: [u8], mut out: [f32], flush: [u8], mut flush_scratch: [u64]) -> u64
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let workers = std.tasks.Tasks.width()
+    let failures: u64 = 0
+    let hot_bytes = Q4_ROWS_HOT * Q4_STRIDE
+    let cold_bytes = Q4_ROWS_COLD * Q4_STRIDE
+    let w_hot = slab[0..hot_bytes]
+    let w_cold = slab[0..cold_bytes]
+
+    say("")?
+    say("[3] Q4_0 GEMV (std.simd.i8x16.sdot, K=$K, hot=${Q4_ROWS_HOT} rows, cold=${Q4_ROWS_COLD} rows)")?
+    print_header()?
+
+    let times: Vec<u64> = Vec.filled(HOT_RUNS, 0)
+    let cold_times: Vec<u64> = Vec.filled(COLD_RUNS, 0)
+
+    // L2-hot 1t
+    for _ in 0..HOT_WARMUP { gemv_q4_0(mut out[0..Q4_ROWS_HOT], w_hot, x_q8, Q4_ROWS_HOT, K) }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { gemv_q4_0(mut out[0..Q4_ROWS_HOT], w_hot, x_q8, Q4_ROWS_HOT, K) }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    let chk_h1 = checksum_f32_bits(out[0..Q4_ROWS_HOT])
+    print_row("Q4_0 GEMV L2-hot (1t)", hot_bytes, median_ns(mut times), min_ns(times), 2 * Q4_ROWS_HOT * K, fmt_hex16(chk_h1))?
+
+    // L2-hot 12t
+    for _ in 0..HOT_WARMUP { gemv_q4_0_par(mut out[0..Q4_ROWS_HOT], w_hot, x_q8, Q4_ROWS_HOT, K) }
+    for r in 0..HOT_RUNS {
+        let t0 = std.perf.now_ns()
+        for _ in 0..HOT_REPS { gemv_q4_0_par(mut out[0..Q4_ROWS_HOT], w_hot, x_q8, Q4_ROWS_HOT, K) }
+        times[r] = (std.perf.now_ns() - t0) / HOT_REPS
+    }
+    let chk_hp = checksum_f32_bits(out[0..Q4_ROWS_HOT])
+    print_row("Q4_0 GEMV L2-hot (${workers}t)", hot_bytes, median_ns(mut times), min_ns(times), 2 * Q4_ROWS_HOT * K, fmt_hex16(chk_hp))?
+    if chk_h1 != chk_hp { failures += 1; say("  FAIL: Q4_0 L2-hot 1t vs ${workers}t checksum mismatch")? }
+
+    // Cold 1t
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        gemv_q4_0(mut out[0..Q4_ROWS_COLD], w_cold, x_q8, Q4_ROWS_COLD, K)
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    let chk_c1 = checksum_f32_bits(out[0..Q4_ROWS_COLD])
+    print_row("Q4_0 GEMV COLD   (1t)", cold_bytes, median_ns(mut cold_times), min_ns(cold_times), 2 * Q4_ROWS_COLD * K, fmt_hex16(chk_c1))?
+
+    // Cold 12t
+    for r in 0..COLD_RUNS {
+        flush_l2(flush, mut flush_scratch)
+        let t0 = std.perf.now_ns()
+        gemv_q4_0_par(mut out[0..Q4_ROWS_COLD], w_cold, x_q8, Q4_ROWS_COLD, K)
+        cold_times[r] = std.perf.now_ns() - t0
+    }
+    let chk_cp = checksum_f32_bits(out[0..Q4_ROWS_COLD])
+    print_row("Q4_0 GEMV COLD   (${workers}t)", cold_bytes, median_ns(mut cold_times), min_ns(cold_times), 2 * Q4_ROWS_COLD * K, fmt_hex16(chk_cp))?
+    if chk_c1 != chk_cp { failures += 1; say("  FAIL: Q4_0 COLD 1t vs ${workers}t checksum mismatch")? }
+
+    failures
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let workers = std.tasks.Tasks.width()
+        say("bench_cold: pure-Blood L2-hot (12 MiB) vs Cold-LPDDR5X (160 MiB) benchmark")?
+        say("  workers=$workers, slab=${std.text.fmt_f64_fixed(SLAB_BYTES.to_f64() / 1_048_576.0, 2)} MiB, L2-flush=${std.text.fmt_f64_fixed(FLUSH_BYTES.to_f64() / 1_048_576.0, 1)} MiB (clean read), peak~225 MiB")?
+        say("  rates: GB/s = 10^9 B/s (LPDDR5X-8448 theoretical = 135.17 GB/s), runs: cold=$COLD_RUNS (flushed before each), hot=$HOT_RUNS x $HOT_REPS reps")?
+
+        let t_alloc = std.perf.now_ns()
+        let slab = Vec.zeroed_u8(SLAB_BYTES)
+        let flush = Vec.zeroed_u8(FLUSH_BYTES)
+        let x_q8 = Vec.zeroed_u8(Q8_STRIDE)
+        let out: Vec<f32> = Vec.filled(Q4_ROWS_COLD, 0.0)
+        let flush_scratch: Vec<u64> = Vec.filled(std.num.max(workers * PAR_SPLIT, 1), 0)
+
+        fill_raw_f32_par(mut flush, 0xfeed_face_cafe_babe)
+        fill_raw_f32_par(mut slab, 0x1234_5678_9abc_def0)
+        fill_q8_0_par(mut x_q8, 0x0f0e_0d0c_0b0a_0908)
+        let t_init_ms = (std.perf.now_ns() - t_alloc).to_f64() / 1.0e6
+        say("  init (alloc + PRNG fill 224 MiB): ${std.text.fmt_f64_fixed(t_init_ms, 1)} ms")?
+
+        let failures: u64 = 0
+        failures += bench_raw(slab, flush, mut flush_scratch)?
+
+        fill_q8_0_par(mut slab[0..Q8_ROWS_COLD * Q8_STRIDE], 0x243f_6a88_85a3_08d3)
+        failures += bench_q8_0(slab, x_q8, mut out, flush, mut flush_scratch)?
+
+        fill_q4_0_par(mut slab[0..Q4_ROWS_COLD * Q4_STRIDE], 0x1319_8a2e_0370_7344)
+        failures += bench_q4_0(slab, x_q8, mut out, flush, mut flush_scratch)?
+
+        say("")?
+        if failures == 0 {
+            say("All checksum verifications PASSED (1t == ${workers}t bit-exact).")?
+            0
+        } else {
+            say("FAILED: $failures checksum verification(s) failed.")?
+            1
+        }
+    }
+}

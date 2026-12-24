@@ -1,0 +1,819 @@
+/// A GGUF v2/v3 reader over any `[u8]`, such as a memory-mapped model file.
+///
+/// Nothing is copied out of the file: keys, strings, arrays and tensor names are `Span`s into the
+/// bytes that were parsed, so callers pass the same `data` back in to read them. The input is
+/// untrusted. Every length is checked against what is left before it is used, so a malformed file
+/// fails with an `Error` and never traps or allocates more than its own size warrants.
+namespace core_engine.gguf
+
+pub const DEFAULT_ALIGNMENT: u64 = 32
+pub const MAX_DIMS: u32 = 4
+
+@derive(Eq, Show)
+pub enum Error {
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    /// `need` bytes were wanted at offset `at`, and the file ends first.
+    Truncated { at: u64, need: u64 }
+    /// A count in the header is larger than the rest of the file could hold.
+    BadCount { count: u64 }
+    BadValueType { at: u64, code: u32 }
+    BadBool { at: u64 }
+    EmptyKey { index: u64 }
+    DuplicateKey { index: u64 }
+    /// `general.alignment` is not a `uint32` power of two.
+    BadAlignment
+    DuplicateTensor { index: u64 }
+    BadDims { tensor: u64, n_dims: u32 }
+    BadTensorType { tensor: u64, code: u32 }
+    /// The shape overflows, or a row is not a whole number of blocks.
+    BadShape { tensor: u64 }
+    /// The offset is misaligned, or the tensor runs past the end of the file.
+    BadOffset { tensor: u64 }
+    MissingKey { key: str }
+    /// The key exists with a type or value the reader can't use.
+    BadKey { key: str }
+}
+
+// --- Metadata values ---------------------------------------------------------------------------
+
+/// `len` bytes at `at` in the parsed file.
+@derive(Copy, Eq)
+pub struct Span {
+    pub at: u64
+    pub len: u64
+}
+
+pub fn Span.bytes(s: Span, data: [u8]) -> [u8] from { data } { data[s.at..s.at + s.len] }
+
+@derive(Copy, Eq, Show)
+pub enum ValueType { U8, I8, U16, I16, U32, I32, F32, Bool, Str, Array, U64, I64, F64 }
+
+pub fn ValueType.from_code(code: u32) -> Option<ValueType> {
+    match code {
+        0 => .Some(.U8)
+        1 => .Some(.I8)
+        2 => .Some(.U16)
+        3 => .Some(.I16)
+        4 => .Some(.U32)
+        5 => .Some(.I32)
+        6 => .Some(.F32)
+        7 => .Some(.Bool)
+        8 => .Some(.Str)
+        9 => .Some(.Array)
+        10 => .Some(.U64)
+        11 => .Some(.I64)
+        12 => .Some(.F64)
+        _ => .None
+    }
+}
+
+/// Bytes per value, or 0 for the variable-length `Str` and `Array`.
+pub fn ValueType.size(t: ValueType) -> u64 {
+    match t {
+        .U8 | .I8 | .Bool => 1
+        .U16 | .I16 => 2
+        .U32 | .I32 | .F32 => 4
+        .U64 | .I64 | .F64 => 8
+        .Str | .Array => 0
+    }
+}
+
+/// An array left in the file: `count` values of type `elem` in the bytes of `body`.
+@derive(Copy, Eq)
+pub struct ArrayRef {
+    pub elem: ValueType
+    pub count: u64
+    pub body: Span
+}
+
+@derive(Copy)
+pub enum Value {
+    U8(u8)
+    I8(i8)
+    U16(u16)
+    I16(i16)
+    U32(u32)
+    I32(i32)
+    F32(f32)
+    Bool(bool)
+    Str(Span)
+    Array(ArrayRef)
+    U64(u64)
+    I64(i64)
+    F64(f64)
+}
+
+/// Any integer value that isn't negative.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .U8(x) => .Some(x.to_u64())
+        .U16(x) => .Some(x.to_u64())
+        .U32(x) => .Some(x.to_u64())
+        .U64(x) => .Some(x)
+        .I8(x) => non_negative(x.to_i64())
+        .I16(x) => non_negative(x.to_i64())
+        .I32(x) => non_negative(x.to_i64())
+        .I64(x) => non_negative(x)
+        _ => .None
+    }
+}
+
+priv fn non_negative(x: i64) -> Option<u64> { if x < 0 { .None } else { .Some(x.to_u64()) } }
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .F32(x) => .Some(x.to_f64())
+        .F64(x) => .Some(x)
+        _ => .None
+    }
+}
+
+/// Element `i` of an array of fixed-size values. `.None` out of range, and for string arrays,
+/// which [[ArrayRef.strings]] walks instead.
+pub fn ArrayRef.at(a: ArrayRef, data: [u8], i: u64) -> Option<Value> {
+    if i >= a.count || a.elem is .Str { return .None }
+    .Some(scalar_at(data, a.body.at + i * a.elem.size(), a.elem))
+}
+
+/// Where each string of a string array lies. Empty for any other array.
+pub fn ArrayRef.strings(a: ArrayRef, data: [u8]) -> Vec<Span> {
+    if !(a.elem is .Str) { return [] }
+    let out = Vec.with_capacity<Span>(a.count)
+    let at = a.body.at
+    for _ in 0..a.count {
+        // `parse` walked these lengths already, so they are in range.
+        let len = std.bytes.load_u64_le(data, at)
+        out.push(Span { at: at + 8, len })
+        at += 8 + len
+    }
+    out
+}
+
+/// The value of type `t` at `at`, which the caller has checked is in range.
+priv fn scalar_at(data: [u8], at: u64, t: ValueType) -> Value {
+    match t {
+        .U8 => .U8(data[at])
+        .I8 => .I8(data[at].to_i8())
+        .U16 => .U16(std.bytes.load_u16_le(data, at))
+        .I16 => .I16(std.bytes.load_i16_le(data, at))
+        .U32 => .U32(std.bytes.load_u32_le(data, at))
+        .I32 => .I32(std.bytes.load_i32_le(data, at))
+        .F32 => .F32(std.f32.from_bits(std.bytes.load_u32_le(data, at)))
+        .Bool => .Bool(data[at] != 0)
+        .U64 => .U64(std.bytes.load_u64_le(data, at))
+        .I64 => .I64(std.bytes.load_i64_le(data, at))
+        .F64 => .F64(std.f64.from_bits(std.bytes.load_u64_le(data, at)))
+        .Str | .Array => .Str(Span { at, len: 0 })
+    }
+}
+
+// --- Tensor types ------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum GgmlType {
+    F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1,
+    Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K,
+    IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS,
+    I8, I16, I32, I64, F64,
+    IQ1_M, BF16, TQ1_0, TQ2_0, MXFP4,
+}
+
+/// A tensor type's file code, and its block: `elems` values in `bytes` bytes.
+@derive(Copy)
+priv struct TypeRow {
+    code: u32
+    ty: GgmlType
+    elems: u64
+    bytes: u64
+}
+
+priv fn row(code: u32, ty: GgmlType, elems: u64, bytes: u64) -> TypeRow { TypeRow { code, ty, elems, bytes } }
+
+/// ggml's type table. The gaps are codes ggml retired.
+priv fn type_row(code: u32) -> Option<TypeRow> {
+    let r = match code {
+        0 => row(0, .F32, 1, 4)
+        1 => row(1, .F16, 1, 2)
+        2 => row(2, .Q4_0, 32, 18)
+        3 => row(3, .Q4_1, 32, 20)
+        6 => row(6, .Q5_0, 32, 22)
+        7 => row(7, .Q5_1, 32, 24)
+        8 => row(8, .Q8_0, 32, 34)
+        9 => row(9, .Q8_1, 32, 40)
+        10 => row(10, .Q2_K, 256, 84)
+        11 => row(11, .Q3_K, 256, 110)
+        12 => row(12, .Q4_K, 256, 144)
+        13 => row(13, .Q5_K, 256, 176)
+        14 => row(14, .Q6_K, 256, 210)
+        15 => row(15, .Q8_K, 256, 292)
+        16 => row(16, .IQ2_XXS, 256, 66)
+        17 => row(17, .IQ2_XS, 256, 74)
+        18 => row(18, .IQ3_XXS, 256, 98)
+        19 => row(19, .IQ1_S, 256, 50)
+        20 => row(20, .IQ4_NL, 32, 18)
+        21 => row(21, .IQ3_S, 256, 110)
+        22 => row(22, .IQ2_S, 256, 82)
+        23 => row(23, .IQ4_XS, 256, 136)
+        24 => row(24, .I8, 1, 1)
+        25 => row(25, .I16, 1, 2)
+        26 => row(26, .I32, 1, 4)
+        27 => row(27, .I64, 1, 8)
+        28 => row(28, .F64, 1, 8)
+        29 => row(29, .IQ1_M, 256, 56)
+        30 => row(30, .BF16, 1, 2)
+        34 => row(34, .TQ1_0, 256, 54)
+        35 => row(35, .TQ2_0, 256, 66)
+        39 => row(39, .MXFP4, 32, 17)
+        _ => return .None
+    }
+    .Some(r)
+}
+
+// --- The parsed file ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct Kv {
+    pub key: Span
+    pub value: Value
+}
+
+@derive(Copy)
+pub struct TensorInfo {
+    pub name: Span
+    pub n_dims: u32
+    /// Innermost first, as GGUF stores them; unused dimensions are 1.
+    pub dims: [u64; 4]
+    pub ggml_type: GgmlType
+    /// From `Gguf.data_offset`.
+    pub offset: u64
+    pub n_bytes: u64
+}
+
+pub fn TensorInfo.n_elements(t: TensorInfo) -> u64 { t.dims[0] * t.dims[1] * t.dims[2] * t.dims[3] }
+
+pub struct Gguf {
+    pub version: u32
+    pub alignment: u64
+    pub kvs: Vec<Kv>
+    pub tensors: Vec<TensorInfo>
+    /// Where the tensor data starts: the end of the tensor table, rounded up to `alignment`.
+    pub data_offset: u64
+    priv kv_order: Vec<u64>
+    priv tensor_order: Vec<u64>
+}
+
+pub fn Gguf.tensor_count(g: Gguf) -> u64 { g.tensors.len() }
+pub fn Gguf.metadata_kv_count(g: Gguf) -> u64 { g.kvs.len() }
+
+pub fn Gguf.value(g: Gguf, data: [u8], key: str) -> Option<Value> {
+    let i = search(data, g.kv_order, key, { i => g.kvs[i].key })
+    if i is .Some(at) { .Some(g.kvs[at].value) } else { .None }
+}
+
+pub fn Gguf.tensor(g: Gguf, data: [u8], name: str) -> Option<TensorInfo> {
+    let i = search(data, g.tensor_order, name, { i => g.tensors[i].name })
+    if i is .Some(at) { .Some(g.tensors[at]) } else { .None }
+}
+
+/// The tensor's bytes, still in the file.
+pub fn Gguf.tensor_bytes(g: Gguf, data: [u8], t: TensorInfo) -> [u8] from { data } {
+    let at = g.data_offset + t.offset
+    data[at..at + t.n_bytes]
+}
+
+/// Indices `0..n` sorted by the bytes of their names: lookups without hashing or copying the names,
+/// and nothing for a hostile file to collide.
+priv fn order_by_name(data: [u8], n: u64, name: u64 -> Span from { name }) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b => std.slice.cmp(name(a).bytes(data), name(b).bytes(data)) }
+    order
+}
+
+priv fn search(data: [u8], order: [u64], want: str, name: u64 -> Span from { name }) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.slice.cmp(name(order[mid]).bytes(data), want) {
+            .Equal => return .Some(order[mid])
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+        }
+    }
+    .None
+}
+
+/// The larger file index of the first pair of equal names.
+priv fn first_duplicate(data: [u8], order: [u64], name: u64 -> Span from { name }) -> Option<u64> {
+    for i in 1..order.len() {
+        if std.slice.eq(name(order[i - 1]).bytes(data), name(order[i]).bytes(data)) {
+            return .Some(std.num.max(order[i - 1], order[i]))
+        }
+    }
+    .None
+}
+
+// --- Parsing -----------------------------------------------------------------------------------
+
+/// Claims `n` bytes and returns where they start.
+priv fn take(data: [u8], mut at: u64, n: u64) -> u64 fails { Error } {
+    if n > data.len() - at { fail Error.Truncated { at, need: n } }
+    let start = at
+    at += n
+    start
+}
+
+priv fn take_u32(data: [u8], mut at: u64) -> u32 fails { Error } {
+    std.bytes.load_u32_le(data, take(data, mut at, 4)?)
+}
+
+priv fn take_u64(data: [u8], mut at: u64) -> u64 fails { Error } {
+    std.bytes.load_u64_le(data, take(data, mut at, 8)?)
+}
+
+priv fn take_string(data: [u8], mut at: u64) -> Span fails { Error } {
+    let len = take_u64(data, mut at)?
+    Span { at: take(data, mut at, len)?, len }
+}
+
+priv fn take_type(data: [u8], mut at: u64) -> ValueType fails { Error } {
+    let start = at
+    let code = take_u32(data, mut at)?
+    let .Some(t) = ValueType.from_code(code) else { fail Error.BadValueType { at: start, code } }
+    t
+}
+
+priv fn take_value(data: [u8], mut at: u64) -> Value fails { Error } {
+    let t = take_type(data, mut at)?
+    if t is .Str { return .Str(take_string(data, mut at)?) }
+    if t is .Array { return .Array(take_array(data, mut at)?) }
+    let start = take(data, mut at, t.size())?
+    if t is .Bool && data[start] > 1 { fail Error.BadBool { at: start } }
+    scalar_at(data, start, t)
+}
+
+priv fn take_array(data: [u8], mut at: u64) -> ArrayRef fails { Error } {
+    let type_at = at
+    let elem = take_type(data, mut at)?
+    // GGUF's own reader refuses arrays of arrays too.
+    if elem is .Array { fail Error.BadValueType { at: type_at, code: 9 } }
+    let count = take_u64(data, mut at)?
+    let body = at
+    if elem is .Str {
+        if count > (data.len() - at) / 8 { fail Error.BadCount { count } }
+        for _ in 0..count { let _ = take_string(data, mut at)? }
+    } else {
+        if count > (data.len() - at) / elem.size() { fail Error.BadCount { count } }
+        let _ = take(data, mut at, count * elem.size())?
+    }
+    if elem is .Bool {
+        for i in body..at { if data[i] > 1 { fail Error.BadBool { at: i } } }
+    }
+    ArrayRef { elem, count, body: Span { at: body, len: at - body } }
+}
+
+priv fn take_tensor(data: [u8], mut at: u64, index: u64, alignment: u64) -> TensorInfo fails { Error } {
+    let name = take_string(data, mut at)?
+    let n_dims = take_u32(data, mut at)?
+    if n_dims > MAX_DIMS { fail Error.BadDims { tensor: index, n_dims } }
+    let dims: [u64; 4] = [1; 4]
+    for d in 0..n_dims.to_u64() { dims[d] = take_u64(data, mut at)? }
+    let code = take_u32(data, mut at)?
+    let .Some(ty) = type_row(code) else { fail Error.BadTensorType { tensor: index, code } }
+    let offset = take_u64(data, mut at)?
+    if offset % alignment != 0 { fail Error.BadOffset { tensor: index } }
+    if dims[0] % ty.elems != 0 { fail Error.BadShape { tensor: index } }
+    // The element count has to fit as well as the byte count, and either may overflow.
+    let elements: u64 = 1
+    for d in dims { elements = mul(elements, d, index)? }
+    let n_bytes = mul(elements / ty.elems, ty.bytes, index)?
+    TensorInfo { name, n_dims, dims, ggml_type: ty.ty, offset, n_bytes }
+}
+
+priv fn mul(a: u64, b: u64, tensor: u64) -> u64 fails { Error } {
+    a.checked_mul(b) catch { std.Overflow {} => fail Error.BadShape { tensor } }
+}
+
+/// Reads the header, the metadata and the tensor table of a GGUF v2 or v3 file.
+pub fn parse(data: [u8]) -> Gguf fails { Error } {
+    let at: u64 = 0
+    let magic = take(data, mut at, 4)?
+    if !std.slice.eq(data[magic..magic + 4], b"GGUF") { fail Error.BadMagic }
+    let version = take_u32(data, mut at)?
+    if version != 2 && version != 3 { fail Error.UnsupportedVersion { version } }
+    let tensor_count = take_u64(data, mut at)?
+    let kv_count = take_u64(data, mut at)?
+
+    // The smallest entry is 13 bytes (key length, type, one byte), or 24 for a tensor. Checking the
+    // counts first keeps a corrupt header from reserving memory the file can't fill.
+    if kv_count > (data.len() - at) / 13 { fail Error.BadCount { count: kv_count } }
+    let kvs = Vec.with_capacity<Kv>(kv_count)
+    for i in 0..kv_count {
+        let key = take_string(data, mut at)?
+        if key.len == 0 { fail Error.EmptyKey { index: i } }
+        kvs.push(Kv { key, value: take_value(data, mut at)? })
+    }
+    let kv_order = order_by_name(data, kv_count, { i => kvs[i].key })
+    if first_duplicate(data, kv_order, { i => kvs[i].key }) is .Some(index) { fail Error.DuplicateKey { index } }
+
+    let alignment = DEFAULT_ALIGNMENT
+    if search(data, kv_order, "general.alignment", { i => kvs[i].key }) is .Some(i) {
+        let .U32(a) = kvs[i].value else { fail Error.BadAlignment }
+        if a == 0 || a & (a - 1) != 0 { fail Error.BadAlignment }
+        alignment = a.to_u64()
+    }
+
+    if tensor_count > (data.len() - at) / 24 { fail Error.BadCount { count: tensor_count } }
+    let tensors = Vec.with_capacity<TensorInfo>(tensor_count)
+    for i in 0..tensor_count { tensors.push(take_tensor(data, mut at, i, alignment)?) }
+    let tensor_order = order_by_name(data, tensor_count, { i => tensors[i].name })
+    if first_duplicate(data, tensor_order, { i => tensors[i].name }) is .Some(index) {
+        fail Error.DuplicateTensor { index }
+    }
+
+    let data_offset = align_up(at, alignment)
+    // A vocabulary-only file may stop right after its metadata, so only tensors need the padding.
+    let room = if data_offset > data.len() { 0 } else { data.len() - data_offset }
+    for i in 0..tensor_count {
+        let t = tensors[i]
+        if t.offset > room || t.n_bytes > room - t.offset { fail Error.BadOffset { tensor: i } }
+    }
+    Gguf { version, alignment, kvs, tensors, data_offset, kv_order, tensor_order }
+}
+
+/// `x` rounded up to a multiple of `alignment`, a power of two.
+pub fn align_up(x: u64, alignment: u64) -> u64 { (x + alignment - 1) & ~(alignment - 1) }
+
+// --- Hyperparameters ---------------------------------------------------------------------------
+
+/// The settings a Llama-style decoder needs.
+pub struct HParams {
+    pub architecture: str
+    pub block_count: u64
+    pub embedding_length: u64
+    pub feed_forward_length: u64
+    pub head_count: u64
+    /// `head_count` when the file doesn't say, which means plain multi-head attention.
+    pub head_count_kv: u64
+    /// `attention.key_length`, or `embedding_length / head_count`.
+    pub head_dim: u64
+    /// 10000 when the file doesn't say.
+    pub rope_freq_base: f32
+    pub layer_norm_rms_epsilon: f32
+    pub alignment: u64
+}
+
+/// Reads the `{architecture}.*` keys. Fails `MissingKey` for a setting with no safe default.
+pub fn Gguf.hparams(g: Gguf, data: [u8]) -> HParams fails { Error } {
+    let arch_key = "general.architecture"
+    let architecture = match g.value(data, arch_key) {
+        .Some(.Str(s)) => s.bytes(data).to_str() catch { std.Malformed { .. } => fail Error.BadKey { key: arch_key } }
+        .Some(_) => fail Error.BadKey { key: arch_key }
+        .None => fail Error.MissingKey { key: arch_key }
+    }
+    let embedding_length = require(uint_key(g, data, architecture, "embedding_length")?, architecture, "embedding_length")?
+    let head_count = require(uint_key(g, data, architecture, "attention.head_count")?, architecture, "attention.head_count")?
+    if head_count == 0 { fail Error.BadKey { key: "${architecture}.attention.head_count" } }
+    let eps = "attention.layer_norm_rms_epsilon"
+    HParams {
+        block_count: require(uint_key(g, data, architecture, "block_count")?, architecture, "block_count")?
+        embedding_length
+        feed_forward_length: require(uint_key(g, data, architecture, "feed_forward_length")?, architecture, "feed_forward_length")?
+        head_count
+        head_count_kv: uint_key(g, data, architecture, "attention.head_count_kv")? ?? head_count
+        head_dim: uint_key(g, data, architecture, "attention.key_length")? ?? (embedding_length / head_count)
+        rope_freq_base: float_key(g, data, architecture, "rope.freq_base")? ?? 10000.0
+        layer_norm_rms_epsilon: require(float_key(g, data, architecture, eps)?, architecture, eps)?
+        alignment: g.alignment
+        architecture
+    }
+}
+
+priv fn require<T: std.Copy>(v: Option<T>, arch: str, name: str) -> T fails { Error } {
+    let .Some(x) = v else { fail Error.MissingKey { key: "${arch}.${name}" } }
+    x.clone()
+}
+
+/// An integer setting. Some models store one value per layer; that is accepted when they all agree.
+priv fn uint_key(g: Gguf, data: [u8], arch: str, name: str) -> Option<u64> fails { Error } {
+    let key = "${arch}.${name}"
+    let .Some(v) = g.value(data, key) else { return .None }
+    let found = v.as_u64()
+    if v is .Array(a) {
+        if a.at(data, 0) is .Some(first) { found = first.as_u64() }
+        for i in 1..a.count {
+            let same = if a.at(data, i) is .Some(x) { x.as_u64() == found } else { false }
+            if !same { found = .None }
+        }
+    }
+    if found.is_none() { fail Error.BadKey { key } }
+    found
+}
+
+priv fn float_key(g: Gguf, data: [u8], arch: str, name: str) -> Option<f32> fails { Error } {
+    let key = "${arch}.${name}"
+    let .Some(v) = g.value(data, key) else { return .None }
+    let .Some(x) = v.as_f64() else { fail Error.BadKey { key } }
+    .Some(x.to_f32())
+}
+
+// --- Writing -----------------------------------------------------------------------------------
+
+/// Builds a GGUF file in memory, for the tests and the self-test. Add the metadata, then the
+/// tensors, then call `finish`.
+pub struct Builder {
+    priv version: u32
+    priv alignment: u64
+    priv kv_count: u64
+    priv tensor_count: u64
+    priv meta: Vec<u8>
+    priv table: Vec<u8>
+    priv blob: Vec<u8>
+}
+
+pub fn Builder.new(version: u32) -> Builder {
+    Builder { version, alignment: DEFAULT_ALIGNMENT, kv_count: 0, tensor_count: 0, meta: [], table: [], blob: [] }
+}
+
+priv fn put_string(mut out: Vec<u8>, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+priv fn begin_kv(mut b: Builder, key: str, code: u32) {
+    b.kv_count += 1
+    put_string(mut b.meta, key)
+    b.meta.push_u32_le(code)
+}
+
+/// A key whose value is given as raw bytes of type `code`: a scalar, or a whole encoded array.
+pub fn Builder.raw(mut b: Builder, key: str, code: u32, bytes: [u8]) {
+    begin_kv(mut b, key, code)
+    b.meta.push_bytes(bytes)
+}
+
+pub fn Builder.uint32(mut b: Builder, key: str, x: u32) {
+    begin_kv(mut b, key, 4)
+    b.meta.push_u32_le(x)
+}
+
+pub fn Builder.float32(mut b: Builder, key: str, x: f32) {
+    begin_kv(mut b, key, 6)
+    b.meta.push_u32_le(x.to_bits())
+}
+
+pub fn Builder.string(mut b: Builder, key: str, s: str) {
+    begin_kv(mut b, key, 8)
+    put_string(mut b.meta, s)
+}
+
+pub fn Builder.strings(mut b: Builder, key: str, items: Vec<str>) {
+    begin_kv(mut b, key, 9)
+    b.meta.push_u32_le(8)
+    b.meta.push_u64_le(items.len())
+    for s in items { put_string(mut b.meta, s) }
+}
+
+/// Writes `general.alignment` and pads the tensors to match.
+pub fn Builder.align(mut b: Builder, alignment: u32) {
+    b.uint32("general.alignment", alignment)
+    b.alignment = alignment.to_u64()
+}
+
+pub fn Builder.tensor(mut b: Builder, name: str, dims: [u64], code: u32, bytes: [u8]) {
+    b.tensor_count += 1
+    put_string(mut b.table, name)
+    b.table.push_u32_le(dims.len().to_u32())
+    for d in dims { b.table.push_u64_le(d) }
+    b.table.push_u32_le(code)
+    b.table.push_u64_le(b.blob.len())
+    b.blob.push_bytes(bytes)
+    b.blob.resize_u8(align_up(b.blob.len(), b.alignment), 0)
+}
+
+pub fn Builder.finish(b: Builder) -> Vec<u8> {
+    let out: Vec<u8> = b"GGUF"
+    out.push_u32_le(b.version)
+    out.push_u64_le(b.tensor_count)
+    out.push_u64_le(b.kv_count)
+    out.push_bytes(b.meta)
+    out.push_bytes(b.table)
+    out.resize_u8(align_up(out.len(), b.alignment), 0)
+    out.push_bytes(b.blob)
+    out
+}
+
+/// A small, valid Llama-style file with an F32, a Q8_0 and an IQ4_NL tensor.
+pub fn sample_file(version: u32) -> Vec<u8> {
+    let b = Builder.new(version)
+    b.string("general.architecture", "llama")
+    b.align(64)
+    b.uint32("llama.block_count", 2)
+    b.uint32("llama.embedding_length", 64)
+    b.uint32("llama.feed_forward_length", 96)
+    b.uint32("llama.attention.head_count", 4)
+    b.uint32("llama.attention.head_count_kv", 2)
+    b.float32("llama.rope.freq_base", 500000.0)
+    b.float32("llama.attention.layer_norm_rms_epsilon", 0.00001)
+    b.strings("tokenizer.ggml.tokens", ["<s>", "", "hello"])
+    let norm: Vec<u8> = []
+    for i in 0..64u32 { norm.push_u32_le(i.to_f32().to_bits()) }
+    b.tensor("output_norm.weight", [64], 0, norm)
+    b.tensor("token_embd.weight", [64, 3], 8, Vec.filled<u8>(204, 7))
+    b.tensor("blk.0.attn_q.weight", [32, 2], 20, Vec.filled<u8>(36, 9))
+    b.finish()
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+test "a synthetic v3 file round-trips" {
+    let d = sample_file(3)
+    let g = parse(d)?
+    assert g.version == 3 && g.alignment == 64
+    assert g.tensor_count() == 3 && g.metadata_kv_count() == 10
+    assert g.data_offset % 64 == 0
+    let h = g.hparams(d)?
+    assert h.architecture == "llama" && h.block_count == 2 && h.embedding_length == 64
+    assert h.feed_forward_length == 96 && h.head_count == 4 && h.head_count_kv == 2 && h.head_dim == 16
+    assert h.rope_freq_base == 500000.0 && h.layer_norm_rms_epsilon == 0.00001 && h.alignment == 64
+
+    let .Some(t) = g.tensor(d, "token_embd.weight") else { assert false; return }
+    assert t.ggml_type == .Q8_0 && t.n_dims == 2 && t.dims[0] == 64 && t.dims[1] == 3 && t.dims[2] == 1
+    assert t.n_elements() == 192 && t.n_bytes == 204 && t.offset == 256
+    let .Some(n) = g.tensor(d, "output_norm.weight") else { assert false; return }
+    let bytes = g.tensor_bytes(d, n)
+    assert n.ggml_type == .F32 && bytes.len() == 256
+    assert std.f32.from_bits(std.bytes.load_u32_le(bytes, 63 * 4)) == 63.0
+    let .Some(q) = g.tensor(d, "blk.0.attn_q.weight") else { assert false; return }
+    assert q.ggml_type == .IQ4_NL && g.tensor_bytes(d, q)[35] == 9
+    assert g.tensor(d, "missing").is_none()
+
+    let .Some(.Array(tokens)) = g.value(d, "tokenizer.ggml.tokens") else { assert false; return }
+    let spans = tokens.strings(d)
+    assert spans.len() == 3 && spans[1].len == 0
+    assert spans[2].bytes(d).to_str()? == "hello"
+    assert tokens.at(d, 0).is_none()
+}
+
+test "a v2 file parses the same way" {
+    assert parse(sample_file(2))?.version == 2
+}
+
+test "every metadata type decodes" {
+    let b = Builder.new(3)
+    b.raw("a.u8", 0, b"\xff")
+    b.raw("a.i8", 1, b"\xff")
+    b.raw("a.u16", 2, b"\x01\x80")
+    b.raw("a.i16", 3, b"\x01\x80")
+    b.raw("a.u32", 4, b"\x00\x00\x00\x80")
+    b.raw("a.i32", 5, b"\xfe\xff\xff\xff")
+    b.raw("a.f32", 6, b"\x00\x00\xc0\x3f")
+    b.raw("a.bool", 7, b"\x01")
+    b.raw("a.u64", 10, b"\x00\x00\x00\x00\x01\x00\x00\x00")
+    b.raw("a.i64", 11, b"\xff\xff\xff\xff\xff\xff\xff\xff")
+    b.raw("a.f64", 12, b"\x00\x00\x00\x00\x00\x00\x04\xc0")
+    // An array: elem type i16, count 3, values 1, -1, 2.
+    b.raw("a.arr", 9, b"\x03\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\xff\xff\x02\x00")
+    let d = b.finish()
+    let g = parse(d)?
+    assert g.value(d, "a.u8") is .Some(.U8(255))
+    assert g.value(d, "a.i8") is .Some(.I8(-1))
+    assert g.value(d, "a.u16") is .Some(.U16(32769))
+    assert g.value(d, "a.i16") is .Some(.I16(-32767))
+    assert g.value(d, "a.u32") is .Some(.U32(2147483648))
+    assert g.value(d, "a.i32") is .Some(.I32(-2))
+    assert if g.value(d, "a.f32") is .Some(v) { v.as_f64() == .Some(1.5) } else { false }
+    assert g.value(d, "a.bool") is .Some(.Bool(true))
+    assert g.value(d, "a.u64") is .Some(.U64(4294967296))
+    assert if g.value(d, "a.i64") is .Some(v) { v.as_u64().is_none() } else { false }
+    assert if g.value(d, "a.f64") is .Some(v) { v.as_f64() == .Some(-2.5) } else { false }
+    let .Some(.Array(a)) = g.value(d, "a.arr") else { assert false; return }
+    assert a.elem == .I16 && a.count == 3
+    assert a.at(d, 1) is .Some(.I16(-1)) && a.at(d, 2) is .Some(.I16(2)) && a.at(d, 3).is_none()
+}
+
+/// The error `parse` gives, or `.None` when it accepts the bytes.
+priv fn error_of(d: [u8]) -> Option<Error> {
+    match move (try parse(d)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.clone())
+    }
+}
+
+test "every truncation is an error, never a trap" {
+    let d = sample_file(3)
+    // The last tensor's data ends 36 bytes into its padding slot, so cut before that.
+    let g = parse(d)?
+    let end = g.data_offset + g.tensors[2].offset + g.tensors[2].n_bytes
+    let accepted: u64 = 0
+    for n in 0..end { if error_of(d[..n]).is_none() { accepted += 1 } }
+    assert accepted == 0
+    assert error_of(d[..end]).is_none()
+}
+
+test "corrupt bytes never trap" {
+    let clean = sample_file(3)
+    let seed: u64 = 99
+    let refused: u64 = 0
+    for _ in 0..4000u64 {
+        let d = clean.clone()
+        for _ in 0..3u64 {
+            let r = core_engine.quant.next_u64(mut seed)
+            d[r % 700] = (r >> 32).to_u8()
+        }
+        match move (try parse(d)) {
+            .Ok(g) => {
+                // Whatever still parses must stay readable.
+                for t in g.tensors { let _ = g.tensor_bytes(d, t).len().black_box() }
+                let _ = (try g.hparams(d)).is_ok()
+            }
+            .Err(_) => { refused += 1 }
+        }
+    }
+    assert refused > 1000
+}
+
+/// `sample_file(3)` with the four bytes at `at` replaced.
+priv fn patched(at: u64, x: u32) -> Vec<u8> {
+    let d = sample_file(3)
+    d.put_u32_le(at, x)
+    d
+}
+
+test "header faults are named" {
+    assert error_of(patched(0, 0x46554746)) == .Some(Error.BadMagic)
+    assert error_of(patched(4, 1)) == .Some(Error.UnsupportedVersion { version: 1 })
+    assert error_of(patched(4, 4)) == .Some(Error.UnsupportedVersion { version: 4 })
+    // A big-endian v3 header reads as this.
+    assert error_of(patched(4, 0x0300_0000)) == .Some(Error.UnsupportedVersion { version: 0x0300_0000 })
+    assert error_of(patched(12, 0xffff_ffff)) is .Some(.BadCount { .. })
+    assert error_of(patched(20, 0xffff_ffff)) is .Some(.BadCount { .. })
+}
+
+test "metadata faults are named" {
+    let twice = Builder.new(3)
+    twice.uint32("k", 1)
+    twice.uint32("j", 1)
+    twice.uint32("k", 2)
+    assert error_of(twice.finish()) == .Some(Error.DuplicateKey { index: 2 })
+    let empty = Builder.new(3)
+    empty.uint32("", 1)
+    assert error_of(empty.finish()) == .Some(Error.EmptyKey { index: 0 })
+    let odd = Builder.new(3)
+    odd.uint32("general.alignment", 48)
+    assert error_of(odd.finish()) == .Some(Error.BadAlignment)
+    let bad_bool = Builder.new(3)
+    bad_bool.raw("b", 7, b"\x02")
+    assert error_of(bad_bool.finish()) is .Some(.BadBool { .. })
+    let bad_type = Builder.new(3)
+    bad_type.raw("t", 13, b"\x00\x00\x00\x00")
+    assert error_of(bad_type.finish()) is .Some(.BadValueType { .. })
+    let nested = Builder.new(3)
+    nested.raw("n", 9, b"\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    assert error_of(nested.finish()) is .Some(.BadValueType { .. })
+    let huge = Builder.new(3)
+    huge.raw("h", 9, b"\x04\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff")
+    assert error_of(huge.finish()) is .Some(.BadCount { .. })
+}
+
+priv fn one_tensor(dims: [u64], code: u32, bytes: u64) -> Vec<u8> {
+    let b = Builder.new(3)
+    b.tensor("t", dims, code, Vec.filled<u8>(bytes, 0))
+    b.finish()
+}
+
+test "tensor faults are named" {
+    assert error_of(one_tensor([32], 8, 34)).is_none()
+    assert error_of(one_tensor([1, 1, 1, 1, 1], 0, 4)) == .Some(Error.BadDims { tensor: 0, n_dims: 5 })
+    assert error_of(one_tensor([32], 4, 34)) == .Some(Error.BadTensorType { tensor: 0, code: 4 })
+    assert error_of(one_tensor([33], 8, 68)) == .Some(Error.BadShape { tensor: 0 })
+    assert error_of(one_tensor([4294967296, 4294967296], 0, 4)) == .Some(Error.BadShape { tensor: 0 })
+    assert error_of(one_tensor([4611686018427387904], 0, 4)) == .Some(Error.BadShape { tensor: 0 })
+    assert error_of(one_tensor([64], 0, 32)) == .Some(Error.BadOffset { tensor: 0 })
+    let twice = Builder.new(3)
+    twice.tensor("t", [1], 0, b"\x00\x00\x00\x00")
+    twice.tensor("t", [1], 0, b"\x00\x00\x00\x00")
+    assert error_of(twice.finish()) == .Some(Error.DuplicateTensor { index: 1 })
+}
+
+test "hyperparameter defaults, per-layer arrays and missing keys" {
+    let b = Builder.new(3)
+    b.string("general.architecture", "qwen2")
+    b.uint32("qwen2.block_count", 1)
+    b.uint32("qwen2.embedding_length", 64)
+    b.uint32("qwen2.feed_forward_length", 96)
+    b.uint32("qwen2.attention.head_count", 4)
+    let d = b.finish()
+    let r = try parse(d)?.hparams(d)
+    assert if r is .Err(e) { e == Error.MissingKey { key: "qwen2.attention.layer_norm_rms_epsilon" } } else { false }
+    b.float32("qwen2.attention.layer_norm_rms_epsilon", 0.000001)
+    let full = b.finish()
+    let h = parse(full)?.hparams(full)?
+    assert h.head_count_kv == 4 && h.rope_freq_base == 10000.0 && h.alignment == 32
+    // u32 array [2, 2]: one value per layer, all equal.
+    b.raw("qwen2.attention.head_count_kv", 9, b"\x04\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00")
+    let per_layer = b.finish()
+    assert parse(per_layer)?.hparams(per_layer)?.head_count_kv == 2
+}
