@@ -1,0 +1,421 @@
+// FastRPC, RPCMEM and DSPQueue over the Qualcomm driver's own `libcdsprpc.dll`. The library lives
+// in the driver store, so it is loaded by path and every export is called through its
+// `GetProcAddress` pointer. Signatures and constants follow the Hexagon SDK 6.6 headers
+// `remote.h`, `rpcmem.h` and `dspqueue.h`.
+namespace npu_transport.fastrpc
+
+pub const CDSP_DOMAIN: u32 = 3
+
+/// `DSPQUEUE_TIMEOUT_NONE`. The Windows driver refuses every other timeout with AEE_EBADPARM.
+const DSPQUEUE_TIMEOUT_NONE: u32 = 0xffff_ffff
+
+// AEEStdErr.h codes, without the 0x8000_0400 offset the DSP side adds (see [[aee_base]]).
+pub const AEE_EFAILED: u32 = 0x01
+pub const AEE_ENOMEMORY: u32 = 0x02
+pub const AEE_EUNABLETOLOAD: u32 = 0x06
+pub const AEE_EWOULDBLOCK: u32 = 0x204
+
+// enum handle_control_req_id, enum session_control_req_id
+const DSPRPC_GET_DSP_INFO: u32 = 2
+const DSPRPC_CONTROL_UNSIGNED_MODULE: u32 = 2
+
+const RPCMEM_HEAP_ID_SYSTEM: i32 = 25
+const RPCMEM_DEFAULT_FLAGS: u32 = 1
+
+const DRIVER_SERVICE: str = "qcnspmcdm"
+const DRIVER_LIBRARY: str = "libcdsprpc.dll"
+
+// enum remote_dsp_attributes: what [[Driver.query]] can ask for.
+pub const ATTR_DOMAIN_SUPPORT: u32 = 0
+pub const ATTR_UNSIGNED_PD: u32 = 1
+pub const ATTR_HVX_64B: u32 = 2
+pub const ATTR_HVX_128B: u32 = 3
+pub const ATTR_VTCM_PAGE: u32 = 4
+pub const ATTR_VTCM_COUNT: u32 = 5
+pub const ATTR_ARCH_VER: u32 = 6
+pub const ATTR_HMX_DEPTH: u32 = 7
+pub const ATTR_HMX_SPATIAL: u32 = 8
+pub const ATTR_ASYNC_FASTRPC: u32 = 9
+pub const ATTR_DSPQUEUE: u32 = 15
+
+// enum fastrpc_map_flags, for [[Driver.fastrpc_mmap]].
+/// Mapped now, write-back; the driver cleans caches for buffers passed to calls.
+pub const MAP_STATIC: u32 = 0
+/// Mapped now and tagged with the fd; the caller maintains both caches.
+pub const MAP_FD: u32 = 2
+/// Mapped when the DSP calls `HAP_mmap`.
+pub const MAP_FD_DELAYED: u32 = 3
+
+// enum dspqueue_buffer_flags
+pub const BUFFER_REF: u32 = 0x04
+pub const BUFFER_DEREF: u32 = 0x08
+pub const BUFFER_FLUSH_SENDER: u32 = 0x10
+pub const BUFFER_INVALIDATE_SENDER: u32 = 0x20
+pub const BUFFER_FLUSH_RECIPIENT: u32 = 0x40
+pub const BUFFER_INVALIDATE_RECIPIENT: u32 = 0x80
+
+/// `struct remote_dsp_capability`
+@repr(C) @derive(Copy)
+pub struct DspCapability {
+    pub domain: u32
+    pub attribute: u32
+    pub capability: u32
+}
+
+/// `struct remote_rpc_control_unsigned_module`
+@repr(C) @derive(Copy)
+pub struct UnsignedModule {
+    pub domain: i32
+    pub enable: i32
+}
+
+/// `struct dspqueue_buffer`: a reference to memory mapped with [[fastrpc_mmap]].
+@repr(C) @derive(Copy)
+pub struct QueueBuffer {
+    pub fd: u32 = 0
+    pub size: u32 = 0
+    pub offset: u32 = 0
+    pub flags: u32 = 0
+    pub addr: u64 = 0
+}
+
+/// A refused driver call. `code` is the raw AEE result, or a Win32 code when loading failed.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: u32
+}
+
+/// Every driver entry point in use. The first argument is the export's address; the rest is the C
+/// signature. Pointers the caller owns cross as `u64`.
+pub shareable extern service Abi {
+    @indirect
+    fn remote_handle_control(fp: u64, req: u32, mut data: DspCapability, bytes: u32) -> i32;
+    @indirect
+    fn remote_session_control(fp: u64, req: u32, mut data: UnsignedModule, bytes: u32) -> i32;
+    @indirect
+    fn remote_handle64_open(fp: u64, uri: std.ffi.CStr, mut handle: u64) -> i32;
+    @indirect
+    fn remote_handle64_invoke(fp: u64, handle: u64, scalars: u32, args: u64) -> i32;
+    @indirect
+    fn remote_handle64_close(fp: u64, handle: u64) -> i32;
+
+    @indirect
+    fn rpcmem_alloc2(fp: u64, heap: i32, flags: u32, bytes: u64) -> u64;
+    @indirect
+    fn rpcmem_free(fp: u64, addr: u64);
+    @indirect
+    fn rpcmem_to_fd(fp: u64, addr: u64) -> i32;
+    @indirect
+    fn fastrpc_mmap(fp: u64, domain: i32, fd: i32, addr: u64, offset: i32, bytes: u64, flags: u32) -> i32;
+    @indirect
+    fn fastrpc_munmap(fp: u64, domain: i32, fd: i32, addr: u64, bytes: u64) -> i32;
+
+    @indirect
+    fn dspqueue_create(fp: u64, domain: i32, flags: u32, req_bytes: u32, resp_bytes: u32, on_packet: u64, on_error: u64, context: u64, mut queue: u64) -> i32;
+    @indirect
+    fn dspqueue_export(fp: u64, queue: u64, mut id: u64) -> i32;
+    @indirect
+    fn dspqueue_write(fp: u64, queue: u64, flags: u32, count: u32, @ptr mut buffers: [QueueBuffer], message_bytes: u32, @ptr message: [u8], timeout_us: u32) -> i32;
+    @indirect
+    fn dspqueue_write_noblock(fp: u64, queue: u64, flags: u32, count: u32, @ptr mut buffers: [QueueBuffer], message_bytes: u32, @ptr message: [u8]) -> i32;
+    @indirect
+    fn dspqueue_read(fp: u64, queue: u64, mut flags: u32, max_buffers: u32, mut count: u32, @ptr mut buffers: [QueueBuffer], max_message: u32, mut message_bytes: u32, @ptr mut message: [u8], timeout_us: u32) -> i32;
+    @indirect
+    fn dspqueue_read_noblock(fp: u64, queue: u64, mut flags: u32, max_buffers: u32, mut count: u32, @ptr mut buffers: [QueueBuffer], max_message: u32, mut message_bytes: u32, @ptr mut message: [u8]) -> i32;
+    @indirect
+    fn dspqueue_close(fp: u64, queue: u64) -> i32;
+}
+
+/// The loaded `libcdsprpc.dll` and its resolved exports. Not `Copy`: [[Driver.unload]] takes it.
+pub struct Driver {
+    pub path: str
+    priv module: u64
+    priv handle_control: u64
+    priv session_control: u64
+    priv open: u64
+    priv invoke: u64
+    priv close: u64
+    priv mem_alloc: u64
+    priv mem_free: u64
+    priv mem_to_fd: u64
+    priv map: u64
+    priv unmap: u64
+    priv queue_create: u64
+    priv queue_export: u64
+    priv queue_write: u64
+    priv queue_write_noblock: u64
+    priv queue_read: u64
+    priv queue_read_noblock: u64
+    priv queue_close: u64
+}
+
+/// `code` without the 0x8000_0400 offset that errors raised on the DSP carry, so it compares
+/// against the `AEE_*` constants wherever it came from.
+pub fn aee_base(code: u32) -> u32 {
+    if code >= 0x8000_0400 && code < 0x8000_0800 { code - 0x8000_0400 } else { code }
+}
+
+priv fn check(op: str, rc: i32) fails { Error } {
+    if rc != 0 { fail Error { op: op.clone(), code: rc.to_u32() } }
+}
+
+// ---- Loading ---------------------------------------------------------------------------------
+
+/// Loads `libcdsprpc.dll` from the installed NPU driver's directory: the one service `qcnspmcdm`
+/// runs from, else any `qcnspmcdm*` package in the driver store that loads.
+pub fn Driver.load() -> Driver needs { npu_transport.win32_mem.Kernel32, npu_transport.win32_mem.Advapi32, std.Unsafe } fails { Error } {
+    try {
+        let windows = npu_transport.win32_mem.windows_directory()?
+        let image = npu_transport.win32_mem.service_image_path(DRIVER_SERVICE) ?? ""
+        if driver_dir(image, windows) is .Some(dir) {
+            let path = "$dir\\$DRIVER_LIBRARY"
+            let loaded = try npu_transport.win32_mem.load_library(path)
+            if loaded is .Ok(module) { return resolve(path, module)? }
+        }
+        let store = "$windows\\System32\\DriverStore\\FileRepository"
+        let last: u32 = 2 // ERROR_FILE_NOT_FOUND, unless a candidate says otherwise
+        for name in npu_transport.win32_mem.find_names("$store\\$DRIVER_SERVICE*")? {
+            let path = "$store\\$name\\$DRIVER_LIBRARY"
+            match try npu_transport.win32_mem.load_library(path) {
+                .Ok(module) => { return resolve(path, module)? }
+                .Err(e) => { last = e.code }
+            }
+        }
+        fail Error { op: "load libcdsprpc.dll", code: last }
+    } catch {
+        npu_transport.win32_mem.Error { op, code } => fail Error { op, code }
+        Error { op, code } => fail Error { op, code }
+    }
+}
+
+/// Directory of service image `image` as a Win32 path. The service manager stores kernel paths:
+/// `\SystemRoot\...`, `\??\C:\...`, or relative to the Windows directory.
+priv fn driver_dir(image: str, windows: str) -> Option<str> {
+    let cut: u64 = 0
+    for i in 0..image.len() {
+        if image.byte(i) == '\\' { cut = i }
+    }
+    if cut == 0 { return .None }
+    let dir = image[0..cut]
+    let root = "\\SystemRoot\\"
+    if dir.starts_with(root) { return .Some("$windows\\${dir[root.len()..]}") }
+    if dir.starts_with("\\??\\") { return .Some("${dir[4..]}") }
+    if dir.len() > 1 && dir.byte(1) == ':' { return .Some(dir.clone()) }
+    .Some("$windows\\$dir")
+}
+
+priv fn resolve(path: str, module: u64) -> Driver needs { npu_transport.win32_mem.Kernel32 } fails { Error } {
+    Driver {
+        path: path.clone()
+        module
+        handle_control: symbol(module, c"remote_handle_control")?
+        session_control: symbol(module, c"remote_session_control")?
+        open: symbol(module, c"remote_handle64_open")?
+        invoke: symbol(module, c"remote_handle64_invoke")?
+        close: symbol(module, c"remote_handle64_close")?
+        mem_alloc: symbol(module, c"rpcmem_alloc2")?
+        mem_free: symbol(module, c"rpcmem_free")?
+        mem_to_fd: symbol(module, c"rpcmem_to_fd")?
+        map: symbol(module, c"fastrpc_mmap")?
+        unmap: symbol(module, c"fastrpc_munmap")?
+        queue_create: symbol(module, c"dspqueue_create")?
+        queue_export: symbol(module, c"dspqueue_export")?
+        queue_write: symbol(module, c"dspqueue_write")?
+        queue_write_noblock: symbol(module, c"dspqueue_write_noblock")?
+        queue_read: symbol(module, c"dspqueue_read")?
+        queue_read_noblock: symbol(module, c"dspqueue_read_noblock")?
+        queue_close: symbol(module, c"dspqueue_close")?
+    }
+}
+
+priv fn symbol(module: u64, name: std.ffi.CStr) -> u64 needs { npu_transport.win32_mem.Kernel32 } fails { Error } {
+    match npu_transport.win32_mem.find_symbol(module, name) {
+        .Some(addr) => addr
+        .None => fail Error { op: "resolve ${name.to_str() ?? "?"}", code: AEE_EUNABLETOLOAD }
+    }
+}
+
+/// Unloads the library. Close every handle, queue and mapping first.
+pub fn Driver.unload(move d: Driver) needs { npu_transport.win32_mem.Kernel32 } fails { npu_transport.win32_mem.Error } {
+    npu_transport.win32_mem.free_library(d.module)?
+}
+
+// ---- Capabilities ----------------------------------------------------------------------------
+
+/// One raw capability of `domain`. Works without opening a session.
+pub fn Driver.query(d: Driver, domain: u32, attribute: u32) -> u32 needs { Abi } fails { Error } {
+    let cap = DspCapability { domain, attribute, capability: 0 }
+    check("remote_handle_control(GET_DSP_INFO)", Abi.remote_handle_control(d.handle_control, DSPRPC_GET_DSP_INFO, mut cap, 12))?
+    cap.capability
+}
+
+/// Hexagon version of the compute DSP as a decimal number, such as `73`.
+pub fn Driver.query_cdsp_arch(d: Driver) -> u32 needs { Abi } fails { Error } {
+    arch_number(d.query(CDSP_DOMAIN, ATTR_ARCH_VER)?)
+}
+
+/// `ARCH_VER` holds the version in its low byte, one hex digit per decimal one (0x73 is v73).
+priv fn arch_number(raw: u32) -> u32 { ((raw >> 4) & 0xf) * 10 + (raw & 0xf) }
+
+/// What the compute DSP reports. Fields hold the driver's raw values unless noted.
+@derive(Copy)
+pub struct Caps {
+    pub arch: u32
+    pub unsigned_pd: bool
+    pub hvx_128b: u32
+    pub vtcm_page: u32
+    pub vtcm_count: u32
+    pub hmx_depth: u32
+    pub hmx_spatial: u32
+    pub dspqueue: bool
+}
+
+/// Total VTCM in bytes.
+pub fn Caps.vtcm_bytes(c: Caps) -> u64 { c.vtcm_page.to_u64() * c.vtcm_count.to_u64() }
+
+pub fn Driver.query_cdsp_caps(d: Driver) -> Caps needs { Abi } fails { Error } {
+    Caps {
+        arch: d.query_cdsp_arch()?
+        unsigned_pd: d.query(CDSP_DOMAIN, ATTR_UNSIGNED_PD)? != 0
+        hvx_128b: d.query(CDSP_DOMAIN, ATTR_HVX_128B)?
+        vtcm_page: d.query(CDSP_DOMAIN, ATTR_VTCM_PAGE)?
+        vtcm_count: d.query(CDSP_DOMAIN, ATTR_VTCM_COUNT)?
+        hmx_depth: d.query(CDSP_DOMAIN, ATTR_HMX_DEPTH)?
+        hmx_spatial: d.query(CDSP_DOMAIN, ATTR_HMX_SPATIAL)?
+        dspqueue: d.query(CDSP_DOMAIN, ATTR_DSPQUEUE)? != 0
+    }
+}
+
+// ---- Sessions and calls ----------------------------------------------------------------------
+
+/// Lets `domain` load unsigned modules. Call it before the first [[Driver.open_handle]], which
+/// starts the DSP process.
+pub fn Driver.enable_unsigned_pd(d: Driver, domain: u32) needs { Abi } fails { Error } {
+    let req = UnsignedModule { domain: domain.to_i32(), enable: 1 }
+    check("remote_session_control(UNSIGNED_MODULE)", Abi.remote_session_control(d.session_control, DSPRPC_CONTROL_UNSIGNED_MODULE, mut req, 8))?
+}
+
+/// Opens a DSP module, such as `file:///libfoo.so?foo_skel_handle_invoke&_modver=1.0&_dom=cdsp`.
+pub fn Driver.open_handle(d: Driver, uri: str) -> u64 needs { Abi } fails { Error } {
+    let handle: u64 = 0
+    let rc: i32 = provide { std.mem.Arena } {
+        try { Abi.remote_handle64_open(d.open, std.ffi.CStr.from_str(uri)?, mut handle) } catch {
+            std.Malformed { .. } => fail Error { op: "open_handle: NUL in uri", code: 0x0e }
+        }
+    }
+    check("remote_handle64_open", rc)?
+    handle
+}
+
+pub fn Driver.close_handle(d: Driver, handle: u64) needs { Abi } fails { Error } {
+    check("remote_handle64_close", Abi.remote_handle64_close(d.close, handle))?
+}
+
+/// Packs `REMOTE_SCALARS_MAKE(method, inputs, outputs)`.
+pub fn scalars(method: u32, inputs: u32, outputs: u32) -> u32
+    requires method < 32 && inputs < 256 && outputs < 256
+{
+    (method << 24) | (inputs << 16) | (outputs << 8)
+}
+
+/// Calls a method. `args` is the address of a `remote_arg` array, 16 bytes each
+/// (`{ addr: u64, bytes: u64 }`), inputs before outputs as `scalars` counts them.
+/// `std.Unsafe`: the driver trusts every address in it.
+pub fn Driver.invoke_raw(d: Driver, handle: u64, scalars: u32, args: u64) needs { Abi, std.Unsafe } fails { Error } {
+    check("remote_handle64_invoke", Abi.remote_handle64_invoke(d.invoke, handle, scalars, args))?
+}
+
+// ---- Shared memory ---------------------------------------------------------------------------
+
+/// Address of `bytes` of cached memory the DSP can map. Free it with [[Driver.rpcmem_free]].
+pub fn Driver.rpcmem_alloc(d: Driver, bytes: u64) -> u64 needs { Abi } fails { Error } {
+    let addr = Abi.rpcmem_alloc2(d.mem_alloc, RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, bytes)
+    if addr == 0 { fail Error { op: "rpcmem_alloc2", code: AEE_ENOMEMORY } }
+    addr
+}
+
+pub fn Driver.rpcmem_free(d: Driver, addr: u64) needs { Abi } { Abi.rpcmem_free(d.mem_free, addr) }
+
+/// The fd that names an [[Driver.rpcmem_alloc]] buffer to the DSP.
+pub fn Driver.rpcmem_to_fd(d: Driver, addr: u64) -> i32 needs { Abi } fails { Error } {
+    let fd = Abi.rpcmem_to_fd(d.mem_to_fd, addr)
+    if fd < 0 { fail Error { op: "rpcmem_to_fd", code: AEE_EFAILED } }
+    fd
+}
+
+/// Maps an rpcmem buffer into the DSP process. Call [[Driver.open_handle]] first: `remote.h` says
+/// this starts a missing process, but the Windows driver fails with AEE_ERPC (0x200) instead.
+pub fn Driver.fastrpc_mmap(d: Driver, domain: u32, fd: i32, addr: u64, bytes: u64, flags: u32) needs { Abi } fails { Error } {
+    check("fastrpc_mmap", Abi.fastrpc_mmap(d.map, domain.to_i32(), fd, addr, 0, bytes, flags))?
+}
+
+pub fn Driver.fastrpc_munmap(d: Driver, domain: u32, fd: i32, addr: u64, bytes: u64) needs { Abi } fails { Error } {
+    check("fastrpc_munmap", Abi.fastrpc_munmap(d.unmap, domain.to_i32(), fd, addr, bytes))?
+}
+
+// ---- DSPQueue --------------------------------------------------------------------------------
+
+/// Creates a request/response queue pair, in bytes (0 = the driver's default). It registers no
+/// callbacks: poll with [[Driver.dspqueue_read]].
+pub fn Driver.dspqueue_create(d: Driver, domain: u32, req_bytes: u32, resp_bytes: u32) -> u64 needs { Abi } fails { Error } {
+    let queue: u64 = 0
+    check("dspqueue_create", Abi.dspqueue_create(d.queue_create, domain.to_i32(), 0, req_bytes, resp_bytes, 0, 0, 0, mut queue))?
+    queue
+}
+
+/// The id a DSP module passes to `dspqueue_import`.
+pub fn Driver.dspqueue_export(d: Driver, queue: u64) -> u64 needs { Abi } fails { Error } {
+    let id: u64 = 0
+    check("dspqueue_export", Abi.dspqueue_export(d.queue_export, queue, mut id))?
+    id
+}
+
+/// Sends one packet. When the queue is full, waits for space if `wait`, else returns `false`.
+/// `buffers` must be mapped with [[Driver.fastrpc_mmap]]; `mut` because the C API takes them
+/// non-const.
+pub fn Driver.dspqueue_write(d: Driver, queue: u64, mut buffers: [QueueBuffer], message: [u8], wait: bool) -> bool needs { Abi } fails { Error } {
+    let count = buffers.len().to_u32()
+    let bytes = message.len().to_u32()
+    let rc = if wait {
+        Abi.dspqueue_write(d.queue_write, queue, 0, count, mut buffers, bytes, message, DSPQUEUE_TIMEOUT_NONE)
+    } else {
+        Abi.dspqueue_write_noblock(d.queue_write_noblock, queue, 0, count, mut buffers, bytes, message)
+    }
+    if aee_base(rc.to_u32()) == AEE_EWOULDBLOCK { return false }
+    check("dspqueue_write", rc)?
+    true
+}
+
+/// The size of a packet [[Driver.dspqueue_read]] stored.
+@derive(Copy)
+pub struct Packet {
+    pub flags: u32
+    pub buffers: u32
+    pub message_bytes: u32
+}
+
+/// Reads one packet into `buffers` and `message`. When the queue is empty, waits for a packet if
+/// `wait` (forever, if the DSP never answers), else returns `.None`. Fails when the packet is
+/// larger than either slice.
+pub fn Driver.dspqueue_read(d: Driver, queue: u64, mut buffers: [QueueBuffer], mut message: [u8], wait: bool) -> Option<Packet> needs { Abi } fails { Error } {
+    let flags: u32 = 0
+    let count: u32 = 0
+    let bytes: u32 = 0
+    let max_buffers = buffers.len().to_u32()
+    let max_message = message.len().to_u32()
+    let rc = if wait {
+        Abi.dspqueue_read(d.queue_read, queue, mut flags, max_buffers, mut count, mut buffers, max_message, mut bytes, mut message, DSPQUEUE_TIMEOUT_NONE)
+    } else {
+        Abi.dspqueue_read_noblock(d.queue_read_noblock, queue, mut flags, max_buffers, mut count, mut buffers, max_message, mut bytes, mut message)
+    }
+    if aee_base(rc.to_u32()) == AEE_EWOULDBLOCK { return .None }
+    check("dspqueue_read", rc)?
+    .Some(Packet { flags, buffers: count, message_bytes: bytes })
+}
+
+/// Closes the queue. With no module handle open this also ends the DSP process, so unmap buffers
+/// first.
+pub fn Driver.dspqueue_close(d: Driver, queue: u64) needs { Abi } fails { Error } {
+    check("dspqueue_close", Abi.dspqueue_close(d.queue_close, queue))?
+}

@@ -1,0 +1,296 @@
+// Direct Win32 memory, file-mapping, CPU and module calls. No C shim: every op below binds the
+// OS export itself. HANDLE, HMODULE and raw addresses cross as `u64`; BOOL as `i32` (0 = failure).
+namespace npu_transport.win32_mem
+
+pub const MEM_COMMIT: u32 = 0x1000
+pub const MEM_RESERVE: u32 = 0x2000
+pub const MEM_RELEASE: u32 = 0x8000
+pub const PAGE_NOACCESS: u32 = 0x01
+pub const PAGE_READONLY: u32 = 0x02
+pub const PAGE_READWRITE: u32 = 0x04
+
+const GENERIC_READ: u32 = 0x8000_0000
+const FILE_SHARE_READ: u32 = 0x1
+const OPEN_EXISTING: u32 = 3
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80
+const FILE_MAP_READ: u32 = 0x4
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+const SC_MANAGER_CONNECT: u32 = 0x1
+const SERVICE_QUERY_CONFIG: u32 = 0x1
+/// `QueryServiceConfigW` never needs more than 8 KiB.
+const SERVICE_CONFIG_MAX: u32 = 8192
+/// `QUERY_SERVICE_CONFIGW.lpBinaryPathName`, after three DWORDs and their padding.
+const SERVICE_CONFIG_BINARY_PATH: u64 = 16
+/// `WIN32_FIND_DATAW`: 592 bytes, with `cFileName: [u16; 260]` at 44.
+const FIND_DATA_SIZE: u64 = 592
+const FIND_DATA_NAME: u64 = 44
+const FIND_DATA_NAME_UNITS: u64 = 260
+
+/// `SYSTEM_INFO` (48 bytes).
+@repr(C) @derive(Copy)
+pub struct SystemInfo {
+    pub arch: u16 = 0
+    pub reserved: u16 = 0
+    pub page_size: u32 = 0
+    pub min_app_addr: u64 = 0
+    pub max_app_addr: u64 = 0
+    pub active_mask: u64 = 0
+    pub processors: u32 = 0
+    pub processor_type: u32 = 0
+    pub alloc_granularity: u32 = 0
+    pub processor_level: u16 = 0
+    pub processor_revision: u16 = 0
+}
+
+/// A failed Win32 call and its `GetLastError` code.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: u32
+}
+
+pub shareable extern service Kernel32 {
+    fn virtual_alloc(addr: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc";
+    fn virtual_free(addr: u64, size: u64, kind: u32) -> i32 = "VirtualFree";
+    fn virtual_protect(addr: u64, size: u64, protect: u32, mut old: u32) -> i32 = "VirtualProtect";
+
+    fn create_file_w(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn get_file_size_ex(file: u64, mut size: i64) -> i32 = "GetFileSizeEx";
+    fn create_file_mapping_w(file: u64, security: u64, protect: u32, size_hi: u32, size_lo: u32, name: u64) -> u64 = "CreateFileMappingW";
+    fn map_view_of_file(mapping: u64, access: u32, offset_hi: u32, offset_lo: u32, bytes: u64) -> u64 = "MapViewOfFile";
+    fn unmap_view_of_file(base: u64) -> i32 = "UnmapViewOfFile";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+
+    fn get_system_info(mut info: SystemInfo) = "GetSystemInfo";
+    fn get_current_thread() -> u64 = "GetCurrentThread";
+    fn get_current_processor_number() -> u32 = "GetCurrentProcessorNumber";
+    fn set_thread_affinity_mask(thread: u64, mask: u64) -> u64 = "SetThreadAffinityMask";
+    fn query_performance_counter(mut count: i64) -> i32 = "QueryPerformanceCounter";
+    fn query_performance_frequency(mut hz: i64) -> i32 = "QueryPerformanceFrequency";
+
+    fn load_library_a(path: std.ffi.CStr) -> u64 = "LoadLibraryA";
+    fn load_library_w(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn free_library(module: u64) -> i32 = "FreeLibrary";
+    fn get_last_error() -> u32 = "GetLastError";
+
+    fn get_windows_directory_w(@ptr mut buf: [u16], units: u32) -> u32 = "GetWindowsDirectoryW";
+    fn find_first_file_w(@ptr pattern: [u16], data: u64) -> u64 = "FindFirstFileW";
+    fn find_next_file_w(find: u64, data: u64) -> i32 = "FindNextFileW";
+    fn find_close(find: u64) -> i32 = "FindClose";
+}
+
+pub shareable extern service Advapi32 {
+    fn open_sc_manager_w(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn open_service_w(scm: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn query_service_config_w(service: u64, config: u64, bytes: u32, mut needed: u32) -> i32 = "QueryServiceConfigW";
+    fn close_service_handle(handle: u64) -> i32 = "CloseServiceHandle";
+}
+
+priv fn last_error(op: str) -> Error needs { Kernel32 } {
+    // Read the code first: building the message must not disturb it.
+    let code = Kernel32.get_last_error()
+    Error { op: op.clone(), code }
+}
+
+// ---- Slab: one VirtualAlloc reservation, bump-allocated ------------------------------------
+
+/// A committed read-write region carved up by [[Slab.alloc]]. `linear`: the compiler requires
+/// exactly one [[Slab.release]].
+pub linear struct Slab {
+    priv base: u64
+    priv size: u64
+    priv used: u64
+}
+
+/// Reserves and commits `bytes` (rounded up to pages by the OS), zeroed, 64 KiB aligned.
+pub fn Slab.reserve(bytes: u64) -> Slab needs { Kernel32 } fails { Error } {
+    let base = Kernel32.virtual_alloc(0, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+    if base == 0 { fail last_error("VirtualAlloc") }
+    Slab { base, size: bytes, used: 0 }
+}
+
+pub fn Slab.base(s: Slab) -> u64 { s.base }
+
+pub fn Slab.size(s: Slab) -> u64 { s.size }
+
+pub fn Slab.used(s: Slab) -> u64 { s.used }
+
+/// Address of the next `bytes` aligned to `align` (a power of two), or `.None` when they do not fit.
+pub fn Slab.alloc(mut s: Slab, bytes: u64, align: u64) -> Option<u64>
+    requires align != 0 && (align & (align - 1)) == 0
+{
+    let at = s.base + s.used
+    let pad = (align - (at & (align - 1))) & (align - 1)
+    let room = s.size - s.used
+    if pad > room || bytes > room - pad { return .None }
+    s.used += pad + bytes
+    .Some(at + pad)
+}
+
+/// Forgets every allocation, keeping the pages.
+pub fn Slab.reset(mut s: Slab) { s.used = 0 }
+
+/// Changes the whole slab's page protection (`PAGE_*`) and returns the previous one.
+pub fn Slab.protect(s: Slab, protect: u32) -> u32 needs { Kernel32 } fails { Error } {
+    let old: u32 = 0
+    if Kernel32.virtual_protect(s.base, s.size, protect, mut old) == 0 { fail last_error("VirtualProtect") }
+    old
+}
+
+pub fn Slab.release(move s: Slab) needs { Kernel32 } fails { Error } {
+    let Slab { base, .. } = s
+    if Kernel32.virtual_free(base, 0, MEM_RELEASE) == 0 { fail last_error("VirtualFree") }
+}
+
+// ---- Read-only file mapping ------------------------------------------------------------------
+
+/// A whole file mapped read-only. `linear`: the compiler requires exactly one
+/// [[MappedFile.close]].
+pub linear struct MappedFile {
+    priv base: u64
+    priv size: u64
+}
+
+/// Maps `path` without copying it. Both OS handles are closed before returning: the view alone
+/// keeps the file open. An empty file fails, as `CreateFileMappingW` refuses it.
+pub fn MappedFile.open(path: str) -> MappedFile needs { Kernel32 } fails { Error } {
+    let file = Kernel32.create_file_w(to_wide(path), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    if file == INVALID_HANDLE { fail last_error("CreateFileW") }
+    defer close_quiet(file)
+    let size: i64 = 0
+    if Kernel32.get_file_size_ex(file, mut size) == 0 { fail last_error("GetFileSizeEx") }
+    let mapping = Kernel32.create_file_mapping_w(file, 0, PAGE_READONLY, 0, 0, 0)
+    if mapping == 0 { fail last_error("CreateFileMappingW") }
+    defer close_quiet(mapping)
+    let base = Kernel32.map_view_of_file(mapping, FILE_MAP_READ, 0, 0, 0)
+    if base == 0 { fail last_error("MapViewOfFile") }
+    MappedFile { base, size: size.to_u64() }
+}
+
+pub fn MappedFile.base(m: MappedFile) -> u64 { m.base }
+
+pub fn MappedFile.size(m: MappedFile) -> u64 { m.size }
+
+pub fn MappedFile.close(move m: MappedFile) needs { Kernel32 } fails { Error } {
+    let MappedFile { base, .. } = m
+    if Kernel32.unmap_view_of_file(base) == 0 { fail last_error("UnmapViewOfFile") }
+}
+
+priv fn close_quiet(handle: u64) needs { Kernel32 } { let _ = Kernel32.close_handle(handle) }
+
+// ---- CPU -------------------------------------------------------------------------------------
+
+pub fn system_info() -> SystemInfo needs { Kernel32 } {
+    let info = SystemInfo {}
+    Kernel32.get_system_info(mut info)
+    info
+}
+
+/// Restricts the calling thread to the cores in `mask` and returns its previous mask.
+pub fn pin_current_thread(mask: u64) -> u64 needs { Kernel32 } fails { Error } {
+    let old = Kernel32.set_thread_affinity_mask(Kernel32.get_current_thread(), mask)
+    if old == 0 { fail last_error("SetThreadAffinityMask") }
+    old
+}
+
+pub fn current_core() -> u32 needs { Kernel32 } { Kernel32.get_current_processor_number() }
+
+/// Ticks of the monotonic performance counter; see [[qpc_frequency]]. Cannot fail since Windows XP.
+pub fn qpc_now() -> u64 needs { Kernel32 } {
+    let t: i64 = 0
+    let _ = Kernel32.query_performance_counter(mut t)
+    t.to_u64()
+}
+
+pub fn qpc_frequency() -> u64 needs { Kernel32 } {
+    let hz: i64 = 0
+    let _ = Kernel32.query_performance_frequency(mut hz)
+    hz.to_u64()
+}
+
+// ---- Modules ---------------------------------------------------------------------------------
+
+pub fn load_library(path: str) -> u64 needs { Kernel32 } fails { Error } {
+    let module = Kernel32.load_library_w(to_wide(path))
+    if module == 0 { fail last_error("LoadLibraryW") }
+    module
+}
+
+/// Address of export `name`, or `.None` when `module` lacks it.
+pub fn find_symbol(module: u64, name: std.ffi.CStr) -> Option<u64> needs { Kernel32 } {
+    let addr = Kernel32.get_proc_address(module, name)
+    if addr == 0 { .None } else { .Some(addr) }
+}
+
+pub fn free_library(module: u64) needs { Kernel32 } fails { Error } {
+    if Kernel32.free_library(module) == 0 { fail last_error("FreeLibrary") }
+}
+
+/// The Windows directory, such as `C:\Windows`.
+pub fn windows_directory() -> str needs { Kernel32 } fails { Error } {
+    let buf: [u16; 260] = [0; 260]
+    let n = Kernel32.get_windows_directory_w(mut buf, 260).to_u64()
+    if n == 0 || n >= 260 { fail last_error("GetWindowsDirectoryW") }
+    std.utf16.utf16_to_utf8_lossy(buf[0..n])
+}
+
+// ---- Service and file lookup -----------------------------------------------------------------
+
+/// The configured image path of service `name`, exactly as the service manager stores it (often
+/// `\SystemRoot\...`). Needs no elevation.
+pub fn service_image_path(name: str) -> str needs { Kernel32, Advapi32, std.Unsafe } fails { Error } {
+    let scm = Advapi32.open_sc_manager_w(0, 0, SC_MANAGER_CONNECT)
+    if scm == 0 { fail last_error("OpenSCManagerW") }
+    defer close_service_quiet(scm)
+    let service = Advapi32.open_service_w(scm, to_wide(name), SERVICE_QUERY_CONFIG)
+    if service == 0 { fail last_error("OpenServiceW") }
+    defer close_service_quiet(service)
+    // The record points into its own buffer, so it lives in pages whose lifetime is explicit.
+    let scratch = Slab.reserve(SERVICE_CONFIG_MAX.to_u64())?
+    defer Slab.release(move scratch)?
+    let needed: u32 = 0
+    let ok = Advapi32.query_service_config_w(service, scratch.base, SERVICE_CONFIG_MAX, mut needed)
+    if ok == 0 { fail last_error("QueryServiceConfigW") }
+    let at: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(scratch.base + SERVICE_CONFIG_BINARY_PATH)
+    read_wide(at.read(), SERVICE_CONFIG_MAX.to_u64() / 2)
+}
+
+/// Names (not paths) of the entries matching `pattern`, which may hold `*` in its last part.
+pub fn find_names(pattern: str) -> Vec<str> needs { Kernel32, std.Unsafe } fails { Error } {
+    let names: Vec<str> = []
+    let scratch = Slab.reserve(FIND_DATA_SIZE)?
+    defer Slab.release(move scratch)?
+    let find = Kernel32.find_first_file_w(to_wide(pattern), scratch.base)
+    if find != INVALID_HANDLE {
+        names.push(read_wide(scratch.base + FIND_DATA_NAME, FIND_DATA_NAME_UNITS))
+        while Kernel32.find_next_file_w(find, scratch.base) != 0 {
+            names.push(read_wide(scratch.base + FIND_DATA_NAME, FIND_DATA_NAME_UNITS))
+        }
+        let _ = Kernel32.find_close(find)
+    }
+    names
+}
+
+priv fn close_service_quiet(handle: u64) needs { Advapi32 } { let _ = Advapi32.close_service_handle(handle) }
+
+// ---- UTF-16 ----------------------------------------------------------------------------------
+
+/// `s` as NUL-terminated UTF-16.
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// The NUL-terminated UTF-16 text at `addr`, reading at most `max` units.
+priv fn read_wide(addr: u64, max: u64) -> str needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u16> = std.ffi.Ptr.from_raw(addr)
+    let units: Vec<u16> = []
+    for i in 0..max {
+        let u = p.read_at(i)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}

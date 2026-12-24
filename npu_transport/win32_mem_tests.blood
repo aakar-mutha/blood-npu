@@ -1,0 +1,83 @@
+namespace npu_transport.win32_mem
+
+test "slab aligns, bounds and resets" {
+    provide { Kernel32 } {
+        let s = Slab.reserve(4096)?
+        defer Slab.release(move s)?
+        assert s.base() % 65536 == 0
+        assert s.alloc(1, 1) == .Some(s.base())
+        assert s.alloc(64, 128) == .Some(s.base() + 128)
+        assert s.used() == 192
+        assert s.alloc(4096 - 192 + 1, 1) == .None
+        assert s.alloc(std.u64.MAX, 1) == .None
+        assert s.alloc(1, 1048576 * 1048576) == .None
+        assert s.alloc(4096 - 192, 64) == .Some(s.base() + 192)
+        assert s.alloc(1, 1) == .None
+        s.reset()
+        assert s.used() == 0
+    }
+}
+
+test "slab protection changes and reports the old one" {
+    provide { Kernel32 } {
+        let s = Slab.reserve(4096)?
+        defer Slab.release(move s)?
+        assert s.protect(PAGE_READONLY)? == PAGE_READWRITE
+        assert s.protect(PAGE_READWRITE)? == PAGE_READONLY
+    }
+}
+
+test "mapped file shows the file's bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("npu-map")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = std.path.join(dir.path(), "wëights.bin")
+        std.sys.write_text(path, "GGUF-bytes")?
+        provide { Kernel32 } {
+            provide { std.Unsafe } {
+                let m = MappedFile.open(path)?
+                defer MappedFile.close(move m)?
+                assert m.size() == 10
+                let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(m.base())
+                assert p.read_at(0) == 'G' && p.read_at(9) == 's'
+            }
+        }
+    }
+}
+
+test "a missing file fails with ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND" {
+    provide { Kernel32 } {
+        let code: u32 = 0
+        let r = try MappedFile.open("Z:\\no\\such\\file.gguf")
+        match move r {
+            .Ok(m) => { MappedFile.close(move m)? }
+            .Err(e) => { code = e.code }
+        }
+        assert code == 2 || code == 3
+    }
+}
+
+test "both library loaders and symbol lookup" {
+    provide { Kernel32 } {
+        let w = load_library("kernel32.dll")?
+        let a = Kernel32.load_library_a(c"kernel32.dll")
+        assert a == w
+        assert find_symbol(w, c"GetTickCount64").is_some()
+        assert find_symbol(w, c"NoSuchExport").is_none()
+        free_library(a)?
+        free_library(w)?
+    }
+}
+
+test "directory search and service lookup" {
+    provide { Kernel32, Advapi32 } {
+        provide { std.Unsafe } {
+            let system = "${windows_directory()?}\\System32"
+            let hits = find_names("$system\\kernel32.dl*")?
+            assert hits.len() == 1 && hits[0].len() == 12
+            assert find_names("$system\\no-such-*.zzz")?.is_empty()
+            let code = try { let _ = service_image_path("no-such-service")?; 0u32 } catch { Error { code, .. } => code }
+            assert code == 1060 // ERROR_SERVICE_DOES_NOT_EXIST
+        }
+    }
+}

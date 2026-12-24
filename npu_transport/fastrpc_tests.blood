@@ -1,0 +1,26 @@
+namespace npu_transport.fastrpc
+
+test "driver_dir resolves every form the service manager stores" {
+    let w = "C:\\Windows"
+    assert driver_dir("\\SystemRoot\\System32\\a\\x.sys", w) == .Some("C:\\Windows\\System32\\a")
+    assert driver_dir("\\??\\D:\\drv\\x.sys", w) == .Some("D:\\drv")
+    assert driver_dir("D:\\drv\\x.sys", w) == .Some("D:\\drv")
+    assert driver_dir("System32\\drivers\\x.sys", w) == .Some("C:\\Windows\\System32\\drivers")
+    assert driver_dir("", w) == .None
+}
+
+test "arch, error and scalar encodings match the SDK macros" {
+    assert arch_number(0x1008c73) == 73
+    assert arch_number(0x8c81) == 81
+    assert aee_base(0x8000_0406) == AEE_EUNABLETOLOAD
+    assert aee_base(0x8000_0604) == AEE_EWOULDBLOCK
+    assert aee_base(0x204) == AEE_EWOULDBLOCK
+    assert scalars(2, 1, 3) == 0x0201_0300
+}
+
+test "structs have their C sizes" {
+    assert std.mem.size_of<DspCapability>() == 12
+    assert std.mem.size_of<UnsignedModule>() == 8
+    assert std.mem.size_of<QueueBuffer>() == 24
+    assert std.mem.size_of<npu_transport.win32_mem.SystemInfo>() == 48
+}

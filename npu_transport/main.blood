@@ -1,0 +1,313 @@
+// npu_probe: exercises the transport layer on this machine. `--session` also starts an unsigned
+// process on the NPU to check mapping and queue calls. `--dsp` runs the ops of our own DSP module, and
+// `--puli-npu` checks and times it on the matrices of Loyal-Puli-1.5-30B. Both need ADSP_LIBRARY_PATH to
+// name the module's directory.
+namespace npu_transport
+
+const MIB: u64 = 1024 * 1024
+const DMA_BYTES: u64 = 64 * 1024
+
+/// A buffer did not read back what was written.
+@derive(Copy)
+struct Mismatch { at: u64 }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn hex(x: u64) -> str {
+    let s = "0x"
+    s.push_hex_u64(x, 1)
+    s
+}
+
+priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }
+
+@overflow(wrap)
+priv fn pattern(i: u64) -> u64 { i * 0x9e37_79b9_7f4a_7c15 ^ 0xa5a5_5a5a_c3c3_3c3c }
+
+/// Writes a distinct word at every 8 bytes of `[addr, addr + bytes)`, then reads all of them back.
+priv fn fill_and_verify(addr: u64, bytes: u64) needs { std.Unsafe } fails { Mismatch } {
+    let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(addr)
+    let words = bytes / 8
+    for i in 0..words { p.write_at(i, pattern(i)) }
+    for i in 0..words {
+        if p.read_at(i) != pattern(i) { fail Mismatch { at: i * 8 } }
+    }
+}
+
+priv fn probe_memory() needs { win32_mem.Kernel32, std.Unsafe, std.sys.Stdio } fails { win32_mem.Error, Mismatch, std.sys.IoError } {
+    probe_slab()?
+    say("[mem] VirtualFree ok")?
+}
+
+priv fn probe_slab() needs { win32_mem.Kernel32, std.Unsafe, std.sys.Stdio } fails { win32_mem.Error, Mismatch, std.sys.IoError } {
+    let hz = win32_mem.qpc_frequency()
+    let slab = win32_mem.Slab.reserve(4 * MIB)?
+    defer win32_mem.Slab.release(move slab)?
+    let t0 = win32_mem.qpc_now()
+    fill_and_verify(slab.base(), slab.size())?
+    let us = (win32_mem.qpc_now() - t0) * 1_000_000 / hz
+    say("[mem] VirtualAlloc 4 MiB at ${hex(slab.base())}, page-aligned: ${yes_no(slab.base() % 4096 == 0)}")?
+    say("[mem] wrote and verified ${slab.size()} bytes in $us us")?
+}
+
+priv fn probe_cpu() needs { win32_mem.Kernel32, std.sys.Stdio } fails { win32_mem.Error, std.sys.IoError } {
+    let info = win32_mem.system_info()
+    say("[cpu] ${info.processors} logical processors, ${info.page_size} B pages, arch ${info.arch} (12 = ARM64)")?
+    say("[cpu] QPC frequency ${win32_mem.qpc_frequency()} Hz")?
+    let old = win32_mem.pin_current_thread(1)?
+    say("[cpu] pinned to core 0, running on core ${win32_mem.current_core()}, previous mask ${hex(old)}")?
+}
+
+priv fn probe_caps(d: fastrpc.Driver) needs { fastrpc.Abi, std.sys.Stdio } fails { fastrpc.Error, std.sys.IoError } {
+    let c = d.query_cdsp_caps()?
+    say("[npu] Hexagon arch       v${c.arch}")?
+    say("[npu] unsigned PD        ${yes_no(c.unsigned_pd)}")?
+    say("[npu] HVX 128B           ${c.hvx_128b}")?
+    say("[npu] VTCM               ${c.vtcm_bytes()} bytes (page ${c.vtcm_page} x ${c.vtcm_count})")?
+    say("[npu] HMX depth/spatial  ${c.hmx_depth} / ${c.hmx_spatial} (as the driver reports)")?
+    say("[npu] DSPQueue           ${yes_no(c.dspqueue)}")?
+}
+
+priv fn probe_dma(d: fastrpc.Driver) needs { fastrpc.Abi, std.Unsafe, std.sys.Stdio } fails { fastrpc.Error, Mismatch, std.sys.IoError } {
+    let buf = d.rpcmem_alloc(DMA_BYTES)?
+    defer d.rpcmem_free(buf)
+    let fd = d.rpcmem_to_fd(buf)?
+    fill_and_verify(buf, DMA_BYTES)?
+    say("[dma] rpcmem_alloc 64 KiB at ${hex(buf)}, fd $fd, wrote and verified $DMA_BYTES bytes")?
+}
+
+/// Every raw attribute, or the code the driver refused it with.
+priv fn dump_attributes(d: fastrpc.Driver) needs { fastrpc.Abi, std.sys.Stdio } fails { std.sys.IoError } {
+    for attribute in 0..17 {
+        match try d.query(fastrpc.CDSP_DOMAIN, attribute.to_u32()) {
+            .Ok(raw) => { say("[session] attribute $attribute = ${hex(raw.to_u64())}")? }
+            .Err(e) => { say("[session] attribute $attribute refused: ${hex(e.code.to_u64())}")? }
+        }
+    }
+}
+
+/// Starts an unsigned NPU process, maps a buffer into it and opens a queue nobody serves.
+priv fn probe_session(d: fastrpc.Driver) needs { fastrpc.Abi, std.sys.Stdio } fails { fastrpc.Error, std.sys.IoError } {
+    let cdsp = fastrpc.CDSP_DOMAIN
+    d.enable_unsigned_pd(cdsp)?
+    say("[session] unsigned PD enabled")?
+    // No module of ours exists yet. The attempt still starts the DSP process, which mapping needs.
+    match try d.open_handle("file:///libnot_there.so?x_skel_handle_invoke&_modver=1.0&_dom=cdsp") {
+        .Ok(h) => { d.close_handle(h)? }
+        .Err(e) => { say("[session] missing module refused as expected: ${e.op} ${hex(e.code.to_u64())}")? }
+    }
+    let buf = d.rpcmem_alloc(DMA_BYTES)?
+    defer d.rpcmem_free(buf)
+    let fd = d.rpcmem_to_fd(buf)?
+    d.fastrpc_mmap(cdsp, fd, buf, DMA_BYTES, fastrpc.MAP_FD)?
+    say("[session] fastrpc_mmap 64 KiB ok")?
+    let queue = d.dspqueue_create(cdsp, 4096, 4096)?
+    say("[session] dspqueue_create ok, exported id ${hex(d.dspqueue_export(queue)?)}")?
+    let refs: [fastrpc.QueueBuffer; 1] = [fastrpc.QueueBuffer {}]
+    let msg: [u8; 64] = [0; 64]
+    say("[session] dspqueue_write, no wait: sent ${yes_no(d.dspqueue_write(queue, mut refs[0..0], b"ping", false)?)}")?
+    say("[session] dspqueue_write, waiting: sent ${yes_no(d.dspqueue_write(queue, mut refs[0..0], b"pong", true)?)}")?
+    refs[0] = fastrpc.QueueBuffer { fd: fd.to_u32(), size: DMA_BYTES.to_u32(), offset: 0, flags: fastrpc.BUFFER_FLUSH_SENDER, addr: buf }
+    say("[session] dspqueue_write, mapped buffer: sent ${yes_no(d.dspqueue_write(queue, mut refs, b"data", false)?)}")?
+    say("[session] dspqueue_read, no wait: empty ${yes_no(d.dspqueue_read(queue, mut refs, mut msg, false)?.is_none())}")?
+    d.fastrpc_munmap(cdsp, fd, buf, DMA_BYTES)?
+    d.dspqueue_close(queue)?
+    say("[session] buffer unmapped, queue closed")?
+}
+
+priv fn abs_f32(x: f32) -> f32 { if x < 0.0 { 0.0 - x } else { x } }
+
+/// Runs live compute ops on our clean-room Hexagon v73 DSP skel (`libblood_htp_v73.so`)
+/// and verifies every result against pure-Blood CPU math.
+priv fn probe_dsp(d: fastrpc.Driver) needs { win32_mem.Kernel32, fastrpc.Abi, std.Unsafe, std.sys.Stdio } fails { fastrpc.Error, win32_mem.Error, Mismatch, std.sys.IoError } {
+    let hz = win32_mem.qpc_frequency()
+    let sess = blood_htp.Session.open(d)?
+    let info = sess.hwinfo(d)?
+    say("[dsp] hwinfo: magic=${hex(info.magic.to_u64())} arch=v${info.arch} hvx=${info.n_hvx} hmx=${info.n_hmx} vtcm=${info.vtcm_size_bytes} B")?
+    if info.magic != blood_htp.MAGIC_BLD1 { fail Mismatch { at: 0 } }
+
+    // 1. Ping round-trip
+    let t0 = win32_mem.qpc_now()
+    let pr = sess.ping(d, 41)?
+    let ping_us = (win32_mem.qpc_now() - t0) * 1_000_000 / hz
+    say("[dsp] ping(41) -> ${pr.val}, host_rtt=${ping_us} us, dsp_elapsed=${pr.elapsed_us} us")?
+    if pr.val != 42 { fail Mismatch { at: 1 } }
+
+    // 2. Allocate one 12 MiB mapped DMA buffer for all compute tests (weights + activations + out)
+    let dma = sess.alloc_mapped(d, 12 * MIB)?
+    let base = dma.addr
+    let bid = dma.buf_id
+    say("[dsp] mapped 12 MiB shared DMA buffer: addr=${hex(base)} fd=${dma.fd} buf_id=${hex(bid.to_u64())}")?
+
+    // 2a. OP_VEC_ADD_F32 (1024 floats)
+    let n_add: u64 = 1024
+    let off_a: u64 = 0
+    let off_b: u64 = 4096
+    let off_out: u64 = 8192
+    let pa: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + off_a)
+    let pb: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + off_b)
+    let po: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + off_out)
+    for i in 0..n_add {
+        let fi = i.to_f32()
+        pa.write_at(i, fi * 0.25 + 1.0)
+        pb.write_at(i, fi * 0.5 - 2.0)
+        po.write_at(i, 0.0)
+    }
+    let add_rsp = sess.exec_mapped(d, blood_htp.OpReq {
+        op: blood_htp.OP_VEC_ADD_F32
+        n: n_add.to_u32()
+        a: blood_htp.BufRef { buf: bid, off: off_a.to_u32() }
+        b: blood_htp.BufRef { buf: bid, off: off_b.to_u32() }
+        out: blood_htp.BufRef { buf: bid, off: off_out.to_u32() }
+    })?
+    let max_add_err: f32 = 0.0
+    for i in 0..n_add {
+        let fi = i.to_f32()
+        let expected = (fi * 0.25 + 1.0) + (fi * 0.5 - 2.0)
+        let err = abs_f32(po.read_at(i) - expected)
+        if err > max_add_err { max_add_err = err }
+    }
+    say("[dsp] OP_VEC_ADD_F32(n=1024): dsp=${add_rsp.elapsed_us} us, max_err=$max_add_err")?
+    if max_add_err > 0.01 { fail Mismatch { at: 2 } }
+
+    // 2b. OP_MATMUL_F32: [16, 256] x [64, 256]^T -> [16, 64]
+    let mm_m: u64 = 16
+    let mm_n: u64 = 64
+    let mm_k: u64 = 256
+    let mm_a_off: u64 = 65536
+    let mm_b_off: u64 = 131072
+    let mm_o_off: u64 = 262144
+    let ma: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + mm_a_off)
+    let mb: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + mm_b_off)
+    let mo: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + mm_o_off)
+    for i in 0..(mm_m * mm_k) {
+        let v = ((i * 17 + 3) % 19).to_f32() * 0.05 - 0.45
+        ma.write_at(i, v)
+    }
+    for i in 0..(mm_n * mm_k) {
+        let v = ((i * 13 + 7) % 23).to_f32() * 0.04 - 0.44
+        mb.write_at(i, v)
+    }
+    let t_mm = win32_mem.qpc_now()
+    let mm_rsp = sess.exec_mapped(d, blood_htp.OpReq {
+        op: blood_htp.OP_MATMUL_F32
+        m: mm_m.to_u32()
+        n: mm_n.to_u32()
+        k: mm_k.to_u32()
+        a: blood_htp.BufRef { buf: bid, off: mm_a_off.to_u32() }
+        b: blood_htp.BufRef { buf: bid, off: mm_b_off.to_u32() }
+        out: blood_htp.BufRef { buf: bid, off: mm_o_off.to_u32() }
+    })?
+    let mm_host_us = (win32_mem.qpc_now() - t_mm) * 1_000_000 / hz
+    let max_mm_err: f32 = 0.0
+    for r in 0..mm_m {
+        for c in 0..mm_n {
+            let acc: f32 = 0.0
+            for kk in 0..mm_k {
+                acc += ma.read_at(r * mm_k + kk) * mb.read_at(c * mm_k + kk)
+            }
+            let got = mo.read_at(r * mm_n + c)
+            let err = abs_f32(got - acc)
+            if err > max_mm_err { max_mm_err = err }
+        }
+    }
+    say("[dsp] OP_MATMUL_F32(16x256x64): host=${mm_host_us} us, dsp=${mm_rsp.elapsed_us} us, max_err=$max_mm_err")?
+    if max_mm_err > 0.05 { fail Mismatch { at: 3 } }
+
+    // 2c. OP_GEMV_Q8_0 benchmark at LLM shape: M=2048, N=4096 (8.91 MB Q8_0 weights in mapped DMA)
+    let gm: u64 = 2048
+    let gn: u64 = 4096
+    let blocks_per_row: u64 = gn / 32
+    let w_bytes: u64 = gm * blocks_per_row * 34
+    let w_off: u64 = 524288
+    let x_off: u64 = w_off + ((w_bytes + 4095) / 4096) * 4096
+    let y_off: u64 = x_off + 32768
+    let pw_u16: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(base + w_off)
+    let pw_u8: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(base + w_off)
+    // Fill every block with scale = 0x3C00 (fp16 1.0) and qs = 1 (so each row dot with x=1.0 equals 4096.0)
+    for blk in 0..(gm * blocks_per_row) {
+        let bo = blk * 34
+        pw_u16.write_at(bo / 2, 0x3C00)
+        for q in 0..32 {
+            pw_u8.write_at(bo + 2 + q, 1)
+        }
+    }
+    let px: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + x_off)
+    for i in 0..gn { px.write_at(i, 1.0) }
+    let py: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + y_off)
+    for i in 0..gm { py.write_at(i, 0.0) }
+
+    // Warmup + 5 timed runs with F_A_CLEAN (weights already in DSP view)
+    let _ = sess.exec_mapped(d, blood_htp.OpReq {
+        op: blood_htp.OP_GEMV_Q8_0
+        m: gm.to_u32()
+        n: gn.to_u32()
+        a: blood_htp.BufRef { buf: bid, off: w_off.to_u32() }
+        b: blood_htp.BufRef { buf: bid, off: x_off.to_u32() }
+        out: blood_htp.BufRef { buf: bid, off: y_off.to_u32() }
+    })?
+    let t_g0 = win32_mem.qpc_now()
+    let dsp_sum: u64 = 0
+    for _iter in 0..5 {
+        let gr = sess.exec_mapped(d, blood_htp.OpReq {
+            op: blood_htp.OP_GEMV_Q8_0
+            flags: blood_htp.F_A_CLEAN | blood_htp.F_B_CLEAN
+            m: gm.to_u32()
+            n: gn.to_u32()
+            a: blood_htp.BufRef { buf: bid, off: w_off.to_u32() }
+            b: blood_htp.BufRef { buf: bid, off: x_off.to_u32() }
+            out: blood_htp.BufRef { buf: bid, off: y_off.to_u32() }
+        })?
+        dsp_sum += gr.elapsed_us
+    }
+    let host_avg_us = ((win32_mem.qpc_now() - t_g0) * 1_000_000 / hz) / 5
+    let dsp_avg_us = dsp_sum / 5
+    let max_gemv_err: f32 = 0.0
+    for r in 0..gm {
+        let err = abs_f32(py.read_at(r) - 4096.0)
+        if err > max_gemv_err { max_gemv_err = err }
+    }
+    say("[dsp] OP_GEMV_Q8_0(2048x4096, ${w_bytes} B): host_avg=${host_avg_us} us, dsp_avg=${dsp_avg_us} us, y[0]=${py.read_at(0)}, max_err=$max_gemv_err")?
+    if max_gemv_err > 1.0 { fail Mismatch { at: 4 } }
+
+    sess.free_mapped(d, move dma)?
+    sess.close(d)?
+    say("[dsp] session closed cleanly")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    try {
+        provide { win32_mem.Kernel32, win32_mem.Advapi32 } {
+            provide { std.Unsafe } {
+                provide { fastrpc.Abi } {
+                    probe_memory()?
+                    probe_cpu()?
+                    let d = fastrpc.Driver.load()?
+                    say("[npu] loaded ${d.path}")?
+                    probe_caps(d)?
+                    probe_dma(d)?
+                    say("[dma] rpcmem_free ok")?
+                    if std.os.args().contains("--session") {
+                        dump_attributes(d)?
+                        probe_session(d)?
+                    }
+                    if std.os.args().contains("--dsp") {
+                        probe_dsp(d)?
+                    }
+                    if std.os.args().contains("--puli-npu") {
+                        puli_npu.run(d)?
+                    }
+                    fastrpc.Driver.unload(move d)?
+                    say("npu_probe: ok")?
+                }
+            }
+        }
+        0
+    } catch {
+        win32_mem.Error { op, code } => { std.sys.Stdio.eprintln("npu_probe: $op failed, Win32 error $code"); 1 }
+        fastrpc.Error { op, code } => { std.sys.Stdio.eprintln("npu_probe: $op failed, ${hex(code.to_u64())}"); 1 }
+        Mismatch { at } => { std.sys.Stdio.eprintln("npu_probe: memory mismatch at byte $at"); 1 }
+        puli_npu.Failed { what } => { std.sys.Stdio.eprintln("npu_probe: $what"); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}

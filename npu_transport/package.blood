@@ -1,0 +1,40 @@
+Package {
+    name: "npu_transport"
+    version: "0.1.0"
+    entry: "npu_transport.main"
+    ffi: Ffi {
+        symbols: [
+            "VirtualAlloc"
+            "VirtualFree"
+            "VirtualProtect"
+            "CreateFileW"
+            "GetFileSizeEx"
+            "CreateFileMappingW"
+            "MapViewOfFile"
+            "UnmapViewOfFile"
+            "CloseHandle"
+            "GetSystemInfo"
+            "GetCurrentThread"
+            "GetCurrentProcessorNumber"
+            "SetThreadAffinityMask"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            "LoadLibraryA"
+            "LoadLibraryW"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "GetWindowsDirectoryW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            // Calls through GetProcAddress pointers (fastrpc.Abi).
+            "@indirect"
+        ]
+        windows: Link { libs: ["advapi32"] }
+    }
+}

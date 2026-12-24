@@ -1,0 +1,453 @@
+// `npu_probe --dsp --puli-npu`: the matrix products of LoyalAI/Loyal-Puli-1.5-30B on the NPU, through
+// our own DSP module. Checks OP_GEMV_Q4_0, OP_TERN_PULI_GEMV and exec_batch against f64 on the CPU, times
+// them at the model's shapes and projects its 52 layers. The weights are synthetic, in the model's format.
+namespace npu_transport.puli_npu
+
+const HIDDEN: u64 = 6656
+const INTERMEDIATE: u64 = 19968
+const QUERIES: u64 = 4096
+const LAYERS: u64 = 52
+const RUNS: u64 = 25
+
+/// Both inputs are unchanged since the DSP last saw them.
+const CLEAN: u32 = npu_transport.blood_htp.F_A_CLEAN | npu_transport.blood_htp.F_B_CLEAN
+
+/// Largest allowed errors of an output, relative to the row's sum of |w * x|. Against the DSP's documented
+/// quantization of x only float rounding remains, plus an element or two that lie so close to halfway
+/// between two steps that f32 and f64 round them apart. Against x itself, int8 is the limit.
+const MAX_QUANTIZED: f64 = 1.0e-5
+const MAX_EXACT: f64 = 5.0e-3
+/// And of all outputs together: |y - exact| / |exact|, as vectors.
+const MAX_RMS: f64 = 1.5e-2
+
+/// A result was wrong.
+pub struct Failed { pub what: str }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64(mut s, x, decimals)
+    s
+}
+
+priv fn sci(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_sci(mut s, x, 1)
+    s
+}
+
+priv fn abs(x: f64) -> f64 { if x < 0.0 { 0.0 - x } else { x } }
+
+priv fn larger(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn median(mut xs: Vec<u64>) -> u64 {
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+/// GB/s; 1 byte/us is 1 MB/s.
+priv fn rate(bytes: u64, us: f64) -> str { fixed(bytes.to_f64() / us / 1000.0, 1) }
+
+priv fn floats(addr: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(addr) }
+
+priv fn bytes_at(addr: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(addr) }
+
+// ---- Synthetic data ----------------------------------------------------------------------------
+
+struct Rng { state: u64 }
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Uniform in [0, 1).
+priv fn Rng.unit(mut r: Rng) -> f64 { (r.next() >> 11).to_f64() / 9_007_199_254_740_992.0 }
+
+/// Roughly normal, which is what the model's rotation makes of its activations.
+priv fn Rng.normals(mut r: Rng, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let sum: f64 = -6.0
+        for _ in 0..12 { sum += r.unit() }
+        out.push(sum.to_f32())
+    }
+    out
+}
+
+/// Writes ternary weights at `addr`: a quarter of the trits 0, any gain, scales of 2^-1 .. 2^1.
+priv fn put_ternary(addr: u64, m: u64, k: u64, mut r: Rng) needs { std.Unsafe } requires k % 128 == 0 {
+    let at = npu_transport.blood_htp.tern_layout(m, k)
+    let q: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(addr)
+    for i in 0..m * k / 32 {
+        // The low bit of a code says that the weight is not 0, the high bit that it is negative.
+        let a = r.next()
+        let some = (a | (a >> 1)) & 0x5555_5555_5555_5555
+        q.write_at(i, some | ((r.next() & some) << 1))
+    }
+    let g: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(addr + at.g)
+    for i in 0..m * k / 512 { g.write_at(i, r.next()) }
+    let s = bytes_at(addr + at.s)
+    for i in 0..m * k / 128 { s.write_at(i, (104 + r.next() % 49).to_u8()) }
+    let row = floats(addr + at.r)
+    for i in 0..m { row.write_at(i, (0.02 + 0.08 * r.unit()).to_f32()) }
+}
+
+/// Writes q4_0 weights at `addr`, scales between 0.005 and 0.02.
+priv fn put_q4_0(addr: u64, m: u64, n: u64, mut r: Rng) needs { std.Unsafe } requires n % 32 == 0 {
+    let p: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(addr)
+    for block in 0..m * (n / 32) {
+        p.write_at(block * 9, (0.005 + 0.015 * r.unit()).to_f32().to_f16().to_bits())
+        for i in 0..8 { p.write_at(block * 9 + 1 + i, (r.next() & 0xffff).to_u16()) }
+    }
+}
+
+priv fn put_floats(addr: u64, xs: [f32]) needs { std.Unsafe } {
+    let p = floats(addr)
+    for i in 0..xs.len() { p.write_at(i, xs[i]) }
+}
+
+// ---- References in f64 -------------------------------------------------------------------------
+
+/// What a product should be: with x itself, with x as the DSP quantizes it, and its rows' sums of |w * x|.
+struct Reference {
+    exact: Vec<f64>
+    quantized: Vec<f64>
+    size: Vec<f64>
+}
+
+priv fn largest(xs: [f32], from: u64, count: u64) -> f64 requires from <= xs.len() && count <= xs.len() - from {
+    let top: f64 = 0.0
+    for i in from..from + count { top = larger(top, abs(xs[i].to_f64())) }
+    top
+}
+
+/// `x` rounded to a multiple of `unit`, halves away from zero.
+priv fn to_steps(x: f64, unit: f64) -> f64 {
+    let half = if x < 0.0 { -0.5 } else { 0.5 }
+    (x / unit + half).to_i64().to_f64() * unit
+}
+
+/// x as OP_TERN_PULI_GEMV sees it (ABI.md, "Quantization of x").
+priv fn ternary_input(x: [f32]) -> Vec<f64> requires x.len() % 16 == 0 {
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    let top = largest(x, 0, x.len())
+    for group in 0..x.len() / 16 {
+        let ratio = if top > 0.0 { largest(x, group * 16, 16) / top } else { 0.0 }
+        let rel = (ratio * 256.0 * (1.0 - 1.0 / 65536.0)).to_i64().to_f64() + 1.0
+        let unit = top * (if rel > 256.0 { 256.0 } else { rel }) / (127.0 * 256.0)
+        for i in group * 16..group * 16 + 16 { out.push(if top > 0.0 { to_steps(x[i].to_f64(), unit) } else { 0.0 }) }
+    }
+    out
+}
+
+/// x as the q8_0 and q4_0 GEMVs see it: int8 steps of a 127th of each 32 elements' largest.
+priv fn q8_0_input(x: [f32]) -> Vec<f64> requires x.len() % 32 == 0 {
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    for block in 0..x.len() / 32 {
+        let unit = largest(x, block * 32, 32) / 127.0
+        for i in block * 32..block * 32 + 32 { out.push(if unit > 0.0 { to_steps(x[i].to_f64(), unit) } else { 0.0 }) }
+    }
+    out
+}
+
+priv fn gain(index: u64) -> f64 requires index < 4 {
+    if index == 0 { 0.62 } else if index == 1 { 0.86 } else if index == 2 { 1.12 } else { 1.48 }
+}
+
+/// The product of the ternary weights at `addr` with `x`, straight from the format's definition.
+priv fn ternary_reference(addr: u64, m: u64, x: [f32]) -> Reference needs { std.Unsafe } requires x.len() % 128 == 0 {
+    let k = x.len()
+    let at = npu_transport.blood_htp.tern_layout(m, k)
+    let q: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(addr)
+    let g = bytes_at(addr + at.g)
+    let s = bytes_at(addr + at.s)
+    let row = floats(addr + at.r)
+    let xq = ternary_input(x)
+    let xe: Vec<f64> = Vec.with_capacity(k)
+    for i in 0..k { xe.push(x[i].to_f64()) }
+    let powers: Vec<f64> = Vec.with_capacity(256)
+    for i in 0..256u32 { powers.push(std.f64.exp2((i.to_f64() - 128.0) / 24.0)) }
+    let out = Reference { exact: Vec.with_capacity(m), quantized: Vec.with_capacity(m), size: Vec.with_capacity(m) }
+    for r in 0..m {
+        let exact: f64 = 0.0
+        let quantized: f64 = 0.0
+        let size: f64 = 0.0
+        for word in 0..k / 16 {
+            let bits = q.read_at(r * (k / 16) + word)
+            let e: f64 = 0.0
+            let d: f64 = 0.0
+            let a: f64 = 0.0
+            for i in word * 16..word * 16 + 16 {
+                let code = bits & 3
+                bits >>= 2
+                if code == 1 {
+                    e += xe[i]
+                    d += xq[i]
+                    a += abs(xe[i])
+                } else if code == 3 {
+                    e -= xe[i]
+                    d -= xq[i]
+                    a += abs(xe[i])
+                }
+            }
+            let index = (g.read_at(r * (k / 64) + word / 4).to_u64() >> (word % 4 * 2).to_u32()) & 3
+            let w = gain(index) * powers[s.read_at(r * (k / 128) + word / 8).to_u64()]
+            exact += e * w
+            quantized += d * w
+            size += a * w
+        }
+        let factor = row.read_at(r).to_f64()
+        out.exact.push(exact * factor)
+        out.quantized.push(quantized * factor)
+        out.size.push(size * abs(factor))
+    }
+    out
+}
+
+/// The same for q4_0 weights.
+priv fn q4_0_reference(addr: u64, m: u64, x: [f32]) -> Reference needs { std.Unsafe } requires x.len() % 32 == 0 {
+    let blocks = x.len() / 32
+    let p = bytes_at(addr)
+    let xq = q8_0_input(x)
+    let out = Reference { exact: Vec.with_capacity(m), quantized: Vec.with_capacity(m), size: Vec.with_capacity(m) }
+    for r in 0..m {
+        let exact: f64 = 0.0
+        let quantized: f64 = 0.0
+        let size: f64 = 0.0
+        for block in 0..blocks {
+            let at = (r * blocks + block) * 18
+            let scale = std.f16.from_bits(p.read_at(at).to_u16() | (p.read_at(at + 1).to_u16() << 8)).to_f64()
+            for i in 0..16 {
+                let byte = p.read_at(at + 2 + i).to_u32()
+                let low = ((byte & 15).to_f64() - 8.0) * scale
+                let high = ((byte >> 4).to_f64() - 8.0) * scale
+                let c = block * 32 + i
+                exact += low * x[c].to_f64() + high * x[c + 16].to_f64()
+                quantized += low * xq[c] + high * xq[c + 16]
+                size += abs(low * x[c].to_f64()) + abs(high * x[c + 16].to_f64())
+            }
+        }
+        out.exact.push(exact)
+        out.quantized.push(quantized)
+        out.size.push(size)
+    }
+    out
+}
+
+/// Compares the floats at `addr` with `want` and reports; fails if they are too far off.
+priv fn check(name: str, addr: u64, want: Reference) needs { std.Unsafe, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let y = floats(addr)
+    let quantized: f64 = 0.0
+    let exact: f64 = 0.0
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    let nan = false
+    for i in 0..want.exact.len() {
+        let got = y.read_at(i).to_f64()
+        // Every comparison with a NaN is false, so it would pass the tests below.
+        if got != got { nan = true }
+        let size = larger(want.size[i], 1.0e-30)
+        quantized = larger(quantized, abs(got - want.quantized[i]) / size)
+        exact = larger(exact, abs(got - want.exact[i]) / size)
+        off += (got - want.exact[i]) * (got - want.exact[i])
+        all += want.exact[i] * want.exact[i]
+    }
+    let rms = std.f64.sqrt(off / larger(all, 1.0e-300))
+    say("[check] $name: ${want.exact.len()} rows, max err ${sci(quantized)} vs f64 on int8 x, ${sci(exact)} vs exact f64 (of sum|w*x|); rms ${fixed(rms * 100.0, 2)}% of exact")?
+    if nan || quantized > MAX_QUANTIZED || exact > MAX_EXACT || rms > MAX_RMS { fail Failed { what: "$name differs from the f64 reference" } }
+}
+
+// ---- Products ----------------------------------------------------------------------------------
+
+/// A ternary matrix in the shared buffer, its input and its output, as offsets.
+struct Product {
+    name: str
+    m: u64
+    k: u64
+    w: u64
+    x: u64
+    y: u64
+}
+
+priv fn Product.weight_bytes(p: Product) -> u64 requires p.k % 128 == 0 { npu_transport.blood_htp.tern_layout(p.m, p.k).bytes }
+
+priv fn Product.request(p: Product, buf: u32, flags: u32) -> npu_transport.blood_htp.OpReq requires p.k % 128 == 0 {
+    npu_transport.blood_htp.tern_puli_gemv_req(p.m.to_u32(), p.k.to_u32(), at(buf, p.w), at(buf, p.x), at(buf, p.y), flags)
+}
+
+priv fn at(buf: u32, off: u64) -> npu_transport.blood_htp.BufRef { npu_transport.blood_htp.BufRef { buf, off: off.to_u32() } }
+
+/// Hands out page-aligned spans of the shared buffer.
+struct Bump { used: u64 }
+
+priv fn Bump.take(mut b: Bump, bytes: u64) -> u64 {
+    let start = b.used
+    b.used = (start + bytes + 4095) / 4096 * 4096
+    start
+}
+
+/// Medians of one kind of call.
+@derive(Copy)
+struct Times {
+    dsp_us: f64
+    host_us: f64
+}
+
+/// Runs `req` once to let the DSP sync its operands, then times it.
+priv fn bench(d: npu_transport.fastrpc.Driver, s: npu_transport.blood_htp.Session, name: str, req: npu_transport.blood_htp.OpReq, bytes: u64) -> Times
+    needs { npu_transport.win32_mem.Kernel32, npu_transport.fastrpc.Abi, std.Unsafe, std.sys.Stdio }
+    fails { npu_transport.fastrpc.Error, std.sys.IoError }
+{
+    let hz = npu_transport.win32_mem.qpc_frequency()
+    let first = req
+    first.flags = 0
+    let _ = s.exec_mapped(d, first)?
+    let dsp: Vec<u64> = Vec.with_capacity(RUNS)
+    let host: Vec<u64> = Vec.with_capacity(RUNS)
+    for _ in 0..RUNS {
+        let t0 = npu_transport.win32_mem.qpc_now()
+        let r = s.exec_mapped(d, req)?
+        host.push(npu_transport.win32_mem.qpc_now() - t0)
+        dsp.push(r.elapsed_us)
+    }
+    let t = Times { dsp_us: median(mut dsp).to_f64(), host_us: median(mut host).to_f64() * 1.0e6 / hz.to_f64() }
+    say("[bench] $name: dsp ${fixed(t.dsp_us, 0)} us (${rate(bytes, t.dsp_us)} GB/s), host ${fixed(t.host_us, 0)} us (${rate(bytes, t.host_us)} GB/s), ${fixed(bytes.to_f64() / 1.0e6, 2)} MB of weights")?
+    t
+}
+
+priv fn check_q4_0(d: npu_transport.fastrpc.Driver, s: npu_transport.blood_htp.Session, mut r: Rng)
+    needs { npu_transport.win32_mem.Kernel32, npu_transport.fastrpc.Abi, std.Unsafe, std.sys.Stdio }
+    fails { npu_transport.fastrpc.Error, Failed, std.sys.IoError }
+{
+    let m: u64 = 2048
+    let n: u64 = 4096
+    let bytes = npu_transport.blood_htp.q4_0_bytes(m, n)
+    let b = Bump { used: 0 }
+    let w = b.take(bytes)
+    let x = b.take(n * 4)
+    let y = b.take(m * 4)
+    let buf = s.alloc_mapped(d, b.used)?
+    let input = r.normals(n)
+    put_q4_0(buf.addr + w, m, n, mut r)
+    put_floats(buf.addr + x, input)
+    let id = buf.buf_id
+    let req = npu_transport.blood_htp.gemv_q4_0_req(m.to_u32(), n.to_u32(), at(id, w), at(id, x), at(id, y), CLEAN)
+    let _ = bench(d, s, "OP_GEMV_Q4_0 2048 x 4096", req, bytes)?
+    check("OP_GEMV_Q4_0 2048 x 4096", buf.addr + y, q4_0_reference(buf.addr + w, m, input))?
+    s.free_mapped(d, move buf)?
+}
+
+/// All that [[run]] does with the ternary matrices of one layer.
+priv fn check_ternary(d: npu_transport.fastrpc.Driver, s: npu_transport.blood_htp.Session, mut r: Rng)
+    needs { npu_transport.win32_mem.Kernel32, npu_transport.fastrpc.Abi, std.Unsafe, std.sys.Stdio }
+    fails { npu_transport.fastrpc.Error, Failed, std.sys.IoError }
+{
+    let hz = npu_transport.win32_mem.qpc_frequency()
+    let b = Bump { used: 0 }
+    let x6656 = b.take(HIDDEN * 4)
+    let x4096 = b.take(QUERIES * 4)
+    let x19968 = b.take(INTERMEDIATE * 4)
+    // One layer's products in the order the model needs them. The first of each shape is also timed alone.
+    let layer: Vec<Product> = []
+    layer.push(Product { name: "q_proj 4096 x 6656", m: QUERIES, k: HIDDEN, w: 0, x: x6656, y: 0 })
+    layer.push(Product { name: "self gate 4096 x 6656", m: QUERIES, k: HIDDEN, w: 0, x: x6656, y: 0 })
+    layer.push(Product { name: "o_proj 6656 x 4096", m: HIDDEN, k: QUERIES, w: 0, x: x4096, y: 0 })
+    layer.push(Product { name: "gate_proj 19968 x 6656", m: INTERMEDIATE, k: HIDDEN, w: 0, x: x6656, y: 0 })
+    layer.push(Product { name: "up_proj 19968 x 6656", m: INTERMEDIATE, k: HIDDEN, w: 0, x: x6656, y: 0 })
+    layer.push(Product { name: "down_proj 6656 x 19968", m: HIDDEN, k: INTERMEDIATE, w: 0, x: x19968, y: 0 })
+    let bytes: u64 = 0
+    for i in 0..layer.len() {
+        layer[i].w = b.take(layer[i].weight_bytes())
+        layer[i].y = b.take(layer[i].m * 4)
+        bytes += layer[i].weight_bytes()
+    }
+    let buf = s.alloc_mapped(d, b.used)?
+    say("[puli] one layer's ternary weights: ${layer.len()} matrices, ${fixed(bytes.to_f64() / 1.0e6, 2)} MB, in one ${b.used} B rpcmem buffer mapped on the NPU")?
+
+    let hidden = r.normals(HIDDEN)
+    let narrow = r.normals(QUERIES)
+    let wide = r.normals(INTERMEDIATE)
+    put_floats(buf.addr + x6656, hidden)
+    put_floats(buf.addr + x4096, narrow)
+    put_floats(buf.addr + x19968, wide)
+    let want: Vec<Reference> = Vec.with_capacity(layer.len())
+    for i in 0..layer.len() {
+        let p = layer[i]
+        put_ternary(buf.addr + p.w, p.m, p.k, mut r)
+        let x: view [f32] = if p.k == HIDDEN { hidden.view_of() } else if p.k == QUERIES { narrow.view_of() } else { wide.view_of() }
+        want.push(ternary_reference(buf.addr + p.w, p.m, x))
+    }
+
+    // Each product in a call of its own.
+    let separate = Times { dsp_us: 0.0, host_us: 0.0 }
+    for i in 0..layer.len() {
+        let p = layer[i]
+        let t = bench(d, s, "OP_TERN_PULI_GEMV ${p.name}", p.request(buf.buf_id, CLEAN), p.weight_bytes())?
+        check("OP_TERN_PULI_GEMV ${p.name}", buf.addr + p.y, want[i])?
+        separate.dsp_us += t.dsp_us
+        separate.host_us += t.host_us
+    }
+
+    // All in one call. Clear the outputs first, so that they cannot pass for the batch's.
+    let batch: Vec<npu_transport.blood_htp.OpReq> = []
+    for i in 0..layer.len() {
+        let p = layer[i]
+        let y = floats(buf.addr + p.y)
+        for j in 0..p.m { y.write_at(j, 0.0) }
+        batch.push(p.request(buf.buf_id, CLEAN))
+    }
+    let dsp: Vec<u64> = Vec.with_capacity(RUNS)
+    let host: Vec<u64> = Vec.with_capacity(RUNS)
+    for _ in 0..RUNS {
+        let t0 = npu_transport.win32_mem.qpc_now()
+        let done = s.exec_batch(d, batch)?
+        host.push(npu_transport.win32_mem.qpc_now() - t0)
+        dsp.push(done.total_dsp_us)
+        if done.ops_completed.to_u64() != batch.len() { fail Failed { what: "exec_batch completed ${done.ops_completed} of ${batch.len()} ops" } }
+    }
+    let t = Times { dsp_us: median(mut dsp).to_f64(), host_us: median(mut host).to_f64() * 1.0e6 / hz.to_f64() }
+    say("[batch] exec_batch, one layer's ${batch.len()} products: dsp ${fixed(t.dsp_us, 0)} us (${rate(bytes, t.dsp_us)} GB/s), host ${fixed(t.host_us, 0)} us (${rate(bytes, t.host_us)} GB/s)")?
+    say("[batch] as ${batch.len()} separate calls: dsp ${fixed(separate.dsp_us, 0)} us, host ${fixed(separate.host_us, 0)} us")?
+    for i in 0..layer.len() { check("exec_batch ${layer[i].name}", buf.addr + layer[i].y, want[i])? }
+
+    // 52 layers back to back, each reading this layer's weights from DDR again.
+    let at_once = npu_transport.blood_htp.MAX_BATCH / batch.len()
+    let left = LAYERS
+    let calls: u64 = 0
+    let dsp_us: u64 = 0
+    let t0 = npu_transport.win32_mem.qpc_now()
+    while left > 0 {
+        let now = if left < at_once { left } else { at_once }
+        let ops: Vec<npu_transport.blood_htp.OpReq> = Vec.with_capacity(now * batch.len())
+        for _ in 0..now { for i in 0..batch.len() { ops.push(batch[i]) } }
+        dsp_us += s.exec_batch(d, ops)?.total_dsp_us
+        left -= now
+        calls += 1
+    }
+    let host_us = (npu_transport.win32_mem.qpc_now() - t0).to_f64() * 1.0e6 / hz.to_f64()
+
+    let layers = LAYERS.to_f64()
+    say("[step] ternary products only: no k/v_proj or lm_head (4 bit), rotations, norms or attention, and no CPU or GPU work between products")?
+    say("[step] projected, 52 x one layer's exec_batch: dsp ${fixed(t.dsp_us * layers / 1000.0, 1)} ms -> ${fixed(1.0e6 / (t.dsp_us * layers), 2)} tok/s; host ${fixed(t.host_us * layers / 1000.0, 1)} ms -> ${fixed(1.0e6 / (t.host_us * layers), 2)} tok/s")?
+    say("[step] measured, ${LAYERS * batch.len()} products in $calls calls (one layer's weights, 52 times): dsp ${fixed(dsp_us.to_f64() / 1000.0, 1)} ms, host ${fixed(host_us / 1000.0, 1)} ms -> ${fixed(1.0e6 / host_us, 2)} tok/s, ${rate(bytes * LAYERS, host_us)} GB/s")?
+    s.free_mapped(d, move buf)?
+}
+
+pub fn run(d: npu_transport.fastrpc.Driver)
+    needs { npu_transport.win32_mem.Kernel32, npu_transport.fastrpc.Abi, std.Unsafe, std.sys.Stdio }
+    fails { npu_transport.fastrpc.Error, npu_transport.win32_mem.Error, Failed, std.sys.IoError }
+{
+    let s = npu_transport.blood_htp.Session.open(d)?
+    let r = Rng { state: 1 }
+    check_q4_0(d, s, mut r)?
+    check_ternary(d, s, mut r)?
+    s.close(d)?
+    say("[puli] session closed cleanly")?
+}

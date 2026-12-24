@@ -1,0 +1,31 @@
+namespace npu_transport.blood_htp
+
+test "wire structs have the sizes in ABI.md" {
+    assert std.mem.size_of<RemoteArg>() == 16
+    assert std.mem.size_of<HwInfo>() == 32
+    assert std.mem.size_of<OpReq>() == 64
+    assert std.mem.size_of<OpRsp>() == 32
+    assert std.mem.size_of<BatchRsp>() == 24
+    assert std.mem.size_of<MapReq>() == 8
+    assert std.mem.size_of<UnmapRsp>() == 8
+}
+
+test "method scalars match the SDK macro" {
+    assert SC_EXEC_MAPPED == npu_transport.fastrpc.scalars(3, 1, 1)
+    assert SC_EXEC_BATCH == npu_transport.fastrpc.scalars(6, 1, 1)
+}
+
+test "ternary arrays start at multiples of 256 and the blob ends with the row factors" {
+    // 4096 x 6656: every array but the last already ends on a multiple of 256.
+    assert tern_layout(4096, 6656) == TernLayout { g: 6_815_744, s: 7_241_728, r: 7_454_720, bytes: 7_471_104 }
+    // 32, 2 and 1 bytes, each padded.
+    assert tern_layout(1, 128) == TernLayout { g: 256, s: 512, r: 768, bytes: 772 }
+}
+
+test "GEMV requests put the columns in n" {
+    let at = BufRef { buf: 0x8000_0001, off: 256 }
+    let t = tern_puli_gemv_req(4096, 6656, at, at, at, F_A_CLEAN)
+    assert t.op == 6 && t.m == 4096 && t.n == 6656 && t.k == 0 && t.flags == 1
+    let q = gemv_q4_0_req(256, 6656, at, at, at, 0)
+    assert q.op == 5 && q.m == 256 && q.n == 6656 && q4_0_bytes(256, 6656) == 958_464
+}
