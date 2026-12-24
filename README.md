@@ -64,4 +64,4 @@ blood build --target windows-arm64 --release -o core_engine.exe
 
 ## License
 
-MIT
+No Anthropic License v1.0 (NAL) — see [`LICENSE`](LICENSE).
