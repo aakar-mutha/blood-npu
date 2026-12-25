@@ -287,8 +287,7 @@ priv fn Sink.put(mut s: Sink, conn: blood_infer.win32_net.TcpStream, pieces: Vec
         }
         s.pending.push(p.text)
         if s.in_tool { continue }
-        if s.pending.contains("<tool_call>") {
-            let at = s.pending.find("<tool_call>") catch { _ => 0 }
+        if blood_infer.openai.find_tool_tag(s.pending) is .Some(at) {
             if at > 0 {
                 let lead: str = s.pending[0..at].clone()
                 s.say(conn, s.reply.text_chunk(blood_infer.openai.Piece { reasoning: false, text: lead }))?
@@ -399,11 +398,12 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
     }
 
     // First with a warm engine, if this conversation can be told to one.
+    let atem = m.kind == .Puli
     if app.warm && a.chat && usage.contains("--chat") {
         let chat_args = args.clone()
         chat_args.push("--chat")
         let supports_file = usage.contains("/file")
-        if plan_turn_with_tools(slot, blood_infer.runner.key_of(engine, chat_args), a, supports_file) is .Some(turn) {
+        if plan_turn_with_tools(slot, blood_infer.runner.key_of(engine, chat_args), a, atem, supports_file) is .Some(turn) {
             let end = generate_warm(app, board, live, conn, a, m, engine, chat_args, turn, mut slot, mut s, created, n)?
             if end is .Some(status) { return status }
             if !app.quiet { std.sys.Stdio.eprintln("the warm engine couldn't answer; starting a new one for this request") }
@@ -413,7 +413,7 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
     drop_worker(board, mut slot)
     check_memory(app, m)?
     if !a.chat && usage.contains("--raw") { args.push("--raw") }
-    let rendered = blood_infer.openai.render_prompt(a.messages, a.tools, a.tool_choice, a.json_mode, "\n\n")
+    let rendered = blood_infer.openai.render_prompt(a.messages, a.tools, a.tool_choice, a.json_mode, atem, "\n\n")
     let prompt_file = ""
     if usage.contains("--prompt-file") && (rendered.len() > 4000 || rendered.contains("\n")) {
         prompt_file = write_prompt_file(app.temp_dir, created, n, rendered)
@@ -598,7 +598,7 @@ struct Turn {
 }
 
 /// How a chat engine can be told `a`, supporting `/file PATH` for multi-line / >32K prompts when available.
-priv fn plan_turn_with_tools(slot: Option<blood_infer.runner.Worker>, key: str, a: blood_infer.openai.Ask, supports_file: bool) -> Option<Turn> needs { blood_infer.win32_proc.Kernel32 } {
+priv fn plan_turn_with_tools(slot: Option<blood_infer.runner.Worker>, key: str, a: blood_infer.openai.Ask, atem: bool, supports_file: bool) -> Option<Turn> needs { blood_infer.win32_proc.Kernel32 } {
     let has_tools = !a.tools.is_empty() && a.tool_choice != "none"
     if !has_tools && !a.json_mode && !supports_file {
         return plan_turn(slot, key, a.messages)
@@ -621,7 +621,7 @@ priv fn plan_turn_with_tools(slot: Option<blood_infer.runner.Worker>, key: str, 
                 blood_infer.openai.format_message_body(last)
             }
         } else {
-            blood_infer.openai.render_prompt(a.messages, a.tools, a.tool_choice, a.json_mode, "\n\n")
+            blood_infer.openai.render_prompt(a.messages, a.tools, a.tool_choice, a.json_mode, atem, "\n\n")
         }
         let trimmed = text.trim().clone()
         if trimmed.is_empty() { return .None }

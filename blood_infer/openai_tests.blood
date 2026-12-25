@@ -50,10 +50,14 @@ test "OpenAI tools, tool_calls, and tool results parse and extract cleanly" {
     let a = parse_ask(body, true)?
     assert a.tools.len() == 1 && a.tools[0].name == "read_file" && a.tool_choice == "auto"
     assert a.messages.len() == 4 && a.messages[2].tool_calls.len() == 1 && a.messages[3].tool_call_id == "call_1"
-    let rendered = render_prompt(a.messages, a.tools, a.tool_choice, false, "\n\n")
+    let rendered = render_prompt(a.messages, a.tools, a.tool_choice, false, false, "\n\n")
     assert rendered.contains("read_file") && rendered.contains("<tool_call>") && rendered.contains("tool result (call_1)")
+    let rendered_atem = render_prompt(a.messages, a.tools, a.tool_choice, false, true, "\n\n")
+    assert rendered_atem.contains("<atem:function_calls>") && rendered_atem.contains("// Function schemas")
     let (clean, calls) = extract_tool_calls("Let me read that.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>", a.tools, "x")
     assert clean == "Let me read that." && calls.len() == 1 && calls[0].name == "read_file" && calls[0].arguments.contains("a.txt")
+    let (clean_a, calls_a) = extract_tool_calls("Inspecting now. [read_file] <atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">README.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", a.tools, "p")
+    assert clean_a == "Inspecting now." && calls_a.len() == 1 && calls_a[0].name == "read_file" && calls_a[0].arguments == "{\"path\":\"README.md\"}"
     let r = Reply { id: "chatcmpl-9", created: 1, model: "loyal-puli-1.5-30b", chat: true }
     let chunk = std.json.Doc.parse(r.tool_call_chunk(0, calls[0]))?
     assert text_at(chunk.root(), ["choices", "0", "delta", "tool_calls", "0", "function", "name"]) == "read_file"

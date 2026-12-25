@@ -310,9 +310,29 @@ pub fn format_message_body(m: Message) -> str {
     body
 }
 
-/// Instructions telling the model how to emit structured `<tool_call>` blocks.
-pub fn tool_instructions(tools: Vec<ToolDef>, tool_choice: str) -> str {
+/// Instructions telling the model how to emit tool calls. When `atem` is true (Loyal Puli),
+/// uses Puli's native `<atem:function_calls>` schema & syntax from its chat template; otherwise uses `<tool_call>` JSON.
+pub fn tool_instructions(tools: Vec<ToolDef>, tool_choice: str, atem: bool) -> str {
     if tools.is_empty() || tool_choice == "none" { return "" }
+    if atem {
+        let lines: Vec<str> = [
+            "In this environment you have access to a set of tools you can use to answer the user's question.",
+            "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$$FUNCTION_NAME\">\n<atem:parameter name=\"$$PARAMETER_NAME\">$$PARAMETER_VALUE</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. Only call functions listed below by their exact name."
+        ]
+        if tool_choice == "required" {
+            lines.push("You MUST invoke at least one function from the list below in your response.")
+        } else if tool_choice.starts_with("function:") {
+            lines.push("You MUST invoke the function \"${tool_choice[9..]}\" in your response.")
+        }
+        let defs: Vec<str> = ["// Tool metadata", "{\"name\": \"\", \"description\": \"\"}", "// Function schemas"]
+        for t in tools {
+            let p = if t.parameters.trim().is_empty() { "{\"type\": \"object\", \"properties\": {}}" } else { t.parameters.trim().clone() }
+            defs.push("{\"name\": ${quoted(t.name)}, \"description\": ${quoted(t.description)}, \"parameters\": $p}")
+        }
+        lines.push("Here are the functions available in JSONSchema format:\n${std.text.join(defs, "\n")}")
+        return std.text.join(lines, "\n\n")
+    }
     let lines: Vec<str> = [
         "You have access to the following tools. To call a tool, output a <tool_call> block containing a single JSON object with keys \"name\" and \"arguments\" (a JSON object matching the parameters schema):",
         "<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>",
@@ -332,8 +352,8 @@ pub fn tool_instructions(tools: Vec<ToolDef>, tool_choice: str) -> str {
 }
 
 /// The conversation as one user message, with optional tool definitions and JSON mode hints.
-pub fn render_prompt(messages: Vec<Message>, tools: Vec<ToolDef>, tool_choice: str, json_mode: bool, gap: str) -> str {
-    let tool_doc = tool_instructions(tools, tool_choice)
+pub fn render_prompt(messages: Vec<Message>, tools: Vec<ToolDef>, tool_choice: str, json_mode: bool, atem: bool, gap: str) -> str {
+    let tool_doc = tool_instructions(tools, tool_choice, atem)
     let has_extra = !tool_doc.is_empty() || json_mode
     if messages.len() == 1 && !has_extra && messages[0].tool_calls.is_empty() { return messages[0].text.clone() }
     let rules: Vec<str> = []
@@ -378,11 +398,121 @@ pub fn render_prompt(messages: Vec<Message>, tools: Vec<ToolDef>, tool_choice: s
 /// The conversation as one user message. The engines render exactly one, and quote any control tokens
 /// in it, so earlier turns and system messages have to be told as text. `gap` goes between the parts:
 /// a blank line, or a space to keep it all on one line.
-pub fn render(messages: Vec<Message>, gap: str) -> str { render_prompt(messages, [], "auto", false, gap) }
+pub fn render(messages: Vec<Message>, gap: str) -> str { render_prompt(messages, [], "auto", false, false, gap) }
 
 priv fn is_known_tool(tools: Vec<ToolDef>, name: str) -> bool {
     for t in tools { if t.name == name { return true } }
     false
+}
+
+priv fn unescape_xml_attr(s: str) -> str {
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+/// Finds the JSON schema `"type"` of parameter `param` for tool `tool_name`, or empty if unknown.
+priv fn param_schema_type(tools: Vec<ToolDef>, tool_name: str, param: str) -> str {
+    for t in tools {
+        if t.name != tool_name { continue }
+        let doc = std.json.Doc.parse(t.parameters) catch { _ => return "" }
+        let .Some(props) = doc.root().get("properties") else { return "" }
+        let .Some(p) = props.get(param) else { return "" }
+        if p.get("type") is .Some(kind) { return kind.as_str() ?? "" }
+    }
+    ""
+}
+
+/// Encodes one `<atem:parameter>` value as a JSON value, honoring schema type when known.
+priv fn encode_atem_param(val: str, schema_type: str) -> str {
+    if schema_type == "string" { return quoted(val) }
+    let tr = val.trim()
+    if tr == "true" || tr == "false" || tr == "null" { return tr.clone() }
+    if (tr.starts_with("{") && tr.ends_with("}")) || (tr.starts_with("[") && tr.ends_with("]")) {
+        if (try std.json.Doc.parse(tr)).is_ok() { return tr.clone() }
+    }
+    if schema_type == "integer" || schema_type == "number" {
+        if (try std.json.Doc.parse(tr)).is_ok() { return tr.clone() }
+    }
+    quoted(val)
+}
+
+/// Parses `<atem:invoke name="...">...</atem:invoke>` blocks inside `content`.
+priv fn extract_atem_calls(content: str, tools: Vec<ToolDef>, base_id: str) -> (str, Vec<ToolCall>) {
+    let calls: Vec<ToolCall> = []
+    let kept = ""
+    let at: u64 = 0
+    while at < content.len() {
+        let blk = content.find_from("<atem:function_calls>", at) catch { _ => content.len() }
+        let inv_only = content.find_from("<atem:invoke", at) catch { _ => content.len() }
+        let start = std.num.min(blk, inv_only)
+        if start == content.len() {
+            kept.push(content[at..])
+            break
+        }
+        // Strip a leading `[tool_name] ` label emitted by Puli right before `<atem:function_calls>`.
+        let prefix: str = content[at..start].clone()
+        let ptrim = prefix.trim_end().clone()
+        if ptrim.ends_with("]") {
+            let lb: Option<u64> = .None
+            let k = ptrim.len()
+            while k > 0 {
+                k -= 1
+                if ptrim.byte(k) == '[' {
+                    lb = .Some(k)
+                    break
+                }
+                if ptrim.byte(k) == '\n' { break }
+            }
+            if lb is .Some(pos) {
+                let lead: str = ptrim[0..pos].clone()
+                prefix = lead
+            }
+        }
+        kept.push(prefix)
+        let close_blk = if blk == start {
+            let e = content.find_from("</atem:function_calls>", start) catch { _ => content.len() }
+            if e < content.len() { e + 22 } else { content.len() }
+        } else {
+            let e = content.find_from("</atem:invoke>", start) catch { _ => content.len() }
+            if e < content.len() { e + 14 } else { content.len() }
+        }
+        let seg: str = content[start..close_blk].clone()
+        let pos: u64 = 0
+        while pos < seg.len() {
+            let open_inv = seg.find_from("<atem:invoke", pos) catch { _ => break }
+            let gt = seg.find_from(">", open_inv) catch { _ => break }
+            let head: str = seg[open_inv..gt].clone()
+            let end_inv = seg.find_from("</atem:invoke>", gt + 1) catch { _ => seg.len() }
+            let inner: str = seg[gt + 1..end_inv].clone()
+            pos = if end_inv < seg.len() { end_inv + 14 } else { seg.len() }
+            let nkey = head.find("name=\"") catch { _ => continue }
+            let nstart = nkey + 6
+            let nend = head.find_from("\"", nstart) catch { _ => continue }
+            let fn_name = unescape_xml_attr(head[nstart..nend].clone())
+            if fn_name.is_empty() { continue }
+            if !tools.is_empty() && !is_known_tool(tools, fn_name) { continue }
+            let pairs: Vec<str> = []
+            let ppos: u64 = 0
+            while ppos < inner.len() {
+                let open_p = inner.find_from("<atem:parameter", ppos) catch { _ => break }
+                let pgt = inner.find_from(">", open_p) catch { _ => break }
+                let phead: str = inner[open_p..pgt].clone()
+                let end_p = inner.find_from("</atem:parameter>", pgt + 1) catch { _ => inner.len() }
+                let pval: str = inner[pgt + 1..end_p].clone()
+                ppos = if end_p < inner.len() { end_p + 17 } else { inner.len() }
+                let pk = phead.find("name=\"") catch { _ => continue }
+                let pns = pk + 6
+                let pne = phead.find_from("\"", pns) catch { _ => continue }
+                let pname = unescape_xml_attr(phead[pns..pne].clone())
+                if pname.is_empty() { continue }
+                let stype = param_schema_type(tools, fn_name, pname)
+                pairs.push("${quoted(pname)}:${encode_atem_param(pval, stype)}")
+            }
+            let args_json = "{${std.text.join(pairs, ",")}}"
+            calls.push(ToolCall { id: "call_${base_id}_${calls.len()}", name: fn_name, arguments: args_json })
+        }
+        at = close_blk
+    }
+    (kept.trim().clone(), calls)
 }
 
 priv fn parse_one_tool_call(raw: str, tools: Vec<ToolDef>, base_id: str, idx: u64) -> Option<ToolCall> {
@@ -402,10 +532,14 @@ priv fn parse_one_tool_call(raw: str, tools: Vec<ToolDef>, base_id: str, idx: u6
     .Some(ToolCall { id: "call_${base_id}_$idx", name, arguments })
 }
 
-/// Extracts `<tool_call>...</tool_call>` blocks (or a single bare JSON tool call matching `tools`)
-/// from model output, returning `(remaining_text, tool_calls)`.
+/// Extracts `<atem:function_calls>` / `<atem:invoke>` or `<tool_call>...</tool_call>` blocks
+/// (or a single bare JSON tool call matching `tools`) from model output.
 pub fn extract_tool_calls(content: str, tools: Vec<ToolDef>, base_id: str) -> (str, Vec<ToolCall>) {
     if tools.is_empty() || content.is_empty() { return (content.clone(), []) }
+    if content.contains("<atem:invoke") {
+        let (clean_a, atem_calls) = extract_atem_calls(content, tools, base_id)
+        if !atem_calls.is_empty() { return (clean_a, atem_calls) }
+    }
     let calls: Vec<ToolCall> = []
     let kept = ""
     let at: u64 = 0
@@ -447,10 +581,16 @@ pub fn extract_tool_calls(content: str, tools: Vec<ToolDef>, base_id: str) -> (s
     (content.clone(), [])
 }
 
-/// How many trailing bytes of `text` could be a prefix of `<tool_call>`.
+/// Index where a tool-call block begins in `text`, or `.None`.
+pub fn find_tool_tag(text: str) -> Option<u64> {
+    let b: [u8] = text
+    if find_first(b, ["<tool_call>", "<atem:function_calls>", "<atem:invoke"]) is .Some((at, _)) { .Some(at) } else { .None }
+}
+
+/// How many trailing bytes of `text` could be a prefix of any tool-call opening tag.
 pub fn partial_tool_tag(text: str) -> u64 {
     let b: [u8] = text
-    partial(b, ["<tool_call>"])
+    partial(b, ["<tool_call>", "<atem:function_calls>", "<atem:invoke"])
 }
 
 // --- Output ------------------------------------------------------------------------------------
