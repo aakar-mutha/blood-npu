@@ -40,9 +40,26 @@ test "bad requests name what is wrong" {
     assert blamed(r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#, true) == "messages"
     assert blamed(r#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}"#, true) == "messages"
     for (extra, param) in [("\"n\":2", "n"), ("\"temperature\":-1", "temperature"), ("\"temperature\":\"hot\"", "temperature"), ("\"top_p\":2", "top_p"), ("\"max_tokens\":0", "max_tokens"),
-        ("\"max_tokens\":1.5", "max_tokens"), ("\"loops\":5", "loops"), ("\"backend\":\"tpu\"", "backend"), ("\"stream\":1", "stream"), ("\"fp16\":\"yes\"", "fp16"), ("\"fp16\":1", "fp16"), ("\"tools\":[{}]", "tools"), ("\"stop\":3", "stop")] {
+        ("\"max_tokens\":1.5", "max_tokens"), ("\"loops\":5", "loops"), ("\"backend\":\"tpu\"", "backend"), ("\"stream\":1", "stream"), ("\"fp16\":\"yes\"", "fp16"), ("\"fp16\":1", "fp16"), ("\"tools\":[{}]", "tools"), ("\"tool_choice\":\"bogus\"", "tool_choice"), ("\"stop\":3", "stop")] {
         assert blamed("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],$extra}", true) == param
     }
+}
+
+test "OpenAI tools, tool_calls, and tool results parse and extract cleanly" {
+    let body = r#"{"model":"loyal-puli-1.5-30b","stream":true,"tool_choice":"auto","tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"messages":[{"role":"system","content":"You are Cline."},{"role":"user","content":"Check a.txt"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"hello"}]}"#
+    let a = parse_ask(body, true)?
+    assert a.tools.len() == 1 && a.tools[0].name == "read_file" && a.tool_choice == "auto"
+    assert a.messages.len() == 4 && a.messages[2].tool_calls.len() == 1 && a.messages[3].tool_call_id == "call_1"
+    let rendered = render_prompt(a.messages, a.tools, a.tool_choice, false, "\n\n")
+    assert rendered.contains("read_file") && rendered.contains("<tool_call>") && rendered.contains("tool result (call_1)")
+    let (clean, calls) = extract_tool_calls("Let me read that.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>", a.tools, "x")
+    assert clean == "Let me read that." && calls.len() == 1 && calls[0].name == "read_file" && calls[0].arguments.contains("a.txt")
+    let r = Reply { id: "chatcmpl-9", created: 1, model: "loyal-puli-1.5-30b", chat: true }
+    let chunk = std.json.Doc.parse(r.tool_call_chunk(0, calls[0]))?
+    assert text_at(chunk.root(), ["choices", "0", "delta", "tool_calls", "0", "function", "name"]) == "read_file"
+    let whole = std.json.Doc.parse(r.complete_tools("", "", calls, "tool_calls", Stats {}))?
+    assert text_at(whole.root(), ["choices", "0", "finish_reason"]) == "tool_calls"
+    assert text_at(whole.root(), ["choices", "0", "message", "tool_calls", "0", "function", "name"]) == "read_file"
 }
 
 test "conversations are told as one message" {

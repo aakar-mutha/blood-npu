@@ -7,7 +7,7 @@ namespace gguf_runner
 
 const USAGE: str = "usage: gguf_runner.exe --inspect FILE.gguf [--ctx N]
        gguf_runner.exe --self-test
-       gguf_runner.exe --model FILE.gguf --prompt TEXT [--max-tokens N] [--raw] [--no-think]
+       gguf_runner.exe --model FILE.gguf --prompt TEXT [--prompt-file FILE] [--max-tokens N] [--raw] [--no-think]
                        [--backend cpu|gpu|tri] [--ctx N] [--kv-quant f16|q8]
                        [--temp T] [--top-p P] [--top-k K] [--seed N]
                        [--tri-split CPU,NPU | CPU,GPU,NPU] [--dsp-dir DIR]
@@ -20,7 +20,7 @@ Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16 and F32, such as Q4_K_M, Q5_K_M and Q8_0
 
 --prompt streams the reply to stdout; everything else goes to stderr. The chat format is the one the file asks for;
 --raw continues the text as it is.
---chat answers one line of stdin at a time and keeps the conversation in memory. /reset forgets it, /quit leaves.
+--chat answers one line of stdin at a time (or /file PATH for multi-line prompts) and keeps the conversation in memory. /reset forgets it, /quit leaves.
 --score prints the five likeliest tokens after TEXT, taken as it is, with their logits and probabilities.
 --backend gpu multiplies the large matrices on the Adreno GPU, which copies them out of the file's mapping. Formats its
 shaders don't know (Q4_1, Q5_0, Q5_1 and floats) stay on the CPU.
@@ -76,6 +76,7 @@ struct Options {
     inspect: str = ""
     model: str = ""
     prompt: Option<str> = .None
+    prompt_file: str = ""
     score: Option<str> = .None
     chat: bool = false
     raw: bool = false
@@ -114,6 +115,7 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             "--inspect" => { o.inspect = value.clone() }
             "--model" => { o.model = value.clone() }
             "--prompt" => { o.prompt = .Some(value.clone()) }
+            "--prompt-file" => { o.prompt_file = value.clone() }
             "--score" => { o.score = .Some(value.clone()) }
             "--backend" => {
                 o.backend = match value {
@@ -146,7 +148,7 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
     }
     if o.help || o.self_test || !o.inspect.is_empty() { return o }
     let jobs: u64 = 0
-    for asked in [o.prompt.is_some(), o.score.is_some(), o.chat] { if asked { jobs += 1 } }
+    for asked in [o.prompt.is_some() || !o.prompt_file.is_empty(), o.score.is_some(), o.chat] { if asked { jobs += 1 } }
     if o.model.is_empty() || jobs != 1 { fail BadUsage { why: "give --inspect, --self-test, or --model with one of --prompt, --chat and --score" } }
     if o.split.is_some() && o.backend != .Tri { fail BadUsage { why: "--tri-split goes with --backend tri" } }
     if o.chat && o.raw { fail BadUsage { why: "--raw goes with --prompt only" } }
@@ -191,6 +193,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     try {
         let o = parse_args(args)?
+        if !o.prompt_file.is_empty() {
+            let raw = std.sys.Fs.read_regular_bounded(o.prompt_file, 32 << 20)?
+            o.prompt = .Some(std.text.from_utf8_lossy(raw))
+        }
         if o.help {
             say(USAGE)?
             return 0
@@ -444,7 +450,7 @@ priv fn run(o: Options) -> u8
 
 /// [[work]] on the GPU. A layer may borrow only what a parameter lends it.
 priv fn work_on(w: view gguf_runner.gpu.Work, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, context: u64)
-    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Queue }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Queue }
     fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
 {
     provide { gguf_runner.gpu.LinearBackend.Gpu(w) } { work(m, k, o, context)? }
@@ -452,7 +458,7 @@ priv fn work_on(w: view gguf_runner.gpu.Work, m: gguf_runner.model.Model, k: ggu
 
 /// [[work]] on the NPU, the CPU and the GPU.
 priv fn work_on_all(w: view gguf_runner.tri.Work, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, context: u64)
-    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Queue, gguf_runner.npu.Calls }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Queue, gguf_runner.npu.Calls }
     fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
 {
     provide { gguf_runner.tri.LinearBackend.Tri(w) } { work(m, k, o, context)? }
@@ -460,7 +466,7 @@ priv fn work_on_all(w: view gguf_runner.tri.Work, m: gguf_runner.model.Model, k:
 
 /// Whatever the options ask for, on the backend at hand.
 priv fn work(m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, context: u64)
-    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.memory.Win32, gguf_runner.model.LinearBackend }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gguf_runner.memory.Win32, gguf_runner.model.LinearBackend }
     fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
 {
     let s = gguf_runner.model.State.new(m, context, o.backend.batch(), o.format)
@@ -606,7 +612,7 @@ priv fn score(mut s: gguf_runner.model.State, m: gguf_runner.model.Model, k: ggu
 
 /// Answers each line of stdin, continuing from the cache that the lines before left.
 priv fn chat(mut s: gguf_runner.model.State, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options)
-    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.model.LinearBackend } fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gguf_runner.model.LinearBackend } fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
 {
     let rng = start_draws(o)
     let owed: Option<u32> = .None
@@ -636,8 +642,17 @@ priv fn chat(mut s: gguf_runner.model.State, m: gguf_runner.model.Model, k: gguf
             note("[0 of ${s.context} tokens in memory]")
             continue
         }
-        if text.starts_with("/") {
-            note("unknown command; there are /reset and /quit")
+        if text.starts_with("/file ") {
+            let raw = std.sys.Fs.read_regular_bounded(text[6..].trim(), 32 << 20) catch {
+                e => {
+                    note("couldn't read prompt file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            text = std.text.from_utf8_lossy(raw).trim().clone()
+            if text.is_empty() { continue }
+        } else if text.starts_with("/") {
+            note("unknown command; there are /reset, /file PATH and /quit")
             continue
         }
         let tokens: Vec<u32> = []

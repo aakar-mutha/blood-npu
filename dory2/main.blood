@@ -6,7 +6,7 @@ namespace dory2
 
 const USAGE: str = "usage: dory2.exe --inspect FILE.gguf
        dory2.exe --self-test [--part core|speculation|engines|speed] [--dsp-dir DIR]
-       dory2.exe --model FILE.gguf --prompt TEXT [--loops 1..4] [--max-tokens N] [--no-think] [--raw]
+       dory2.exe --model FILE.gguf --prompt TEXT [--prompt-file FILE] [--loops 1..4] [--max-tokens N] [--no-think] [--raw]
                  [--temp T] [--top-p P] [--top-k K] [--seed N]
                  [--speculate] [--draft-k 1..8] [--draft-p P]
                  [--backend cpu|gpu|tri] [--tri-split C,G,N] [--tri-split-1 C,G,N] [--dsp-dir DIR]
@@ -23,7 +23,7 @@ chat format.
 --speculate lets the model draft tokens at 1 loop and check them at --loops in one batch. The output is what
 --loops alone gives. --draft-k is how many it drafts at a time (default 4). It stops drafting early once
 the draft gives all its guesses together a chance below --draft-p (default 0.4; 0 always drafts --draft-k).
---chat answers one line of stdin at a time and keeps the conversation in memory, up to --context tokens
+--chat answers one line of stdin at a time (or /file PATH for multi-line prompts) and keeps the conversation in memory, up to --context tokens
 (default 4096). /reset forgets it, /loops N rereads it at N loops, /quit leaves.
 --backend says what computes the large matrix products: the CPU (default), the Adreno GPU, or tri: the CPU, the
 GPU and the Hexagon NPU together. The last two copy their part of the weights and drop it from the file's
@@ -83,6 +83,7 @@ struct Options {
     inspect: str = ""
     model: str = ""
     prompt: str = ""
+    prompt_file: str = ""
     max_tokens: u64 = 256
     /// 0 for the file's own.
     loops: u64 = 0
@@ -143,6 +144,7 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             "--inspect" => { o.inspect = value.clone() }
             "--model" => { o.model = value.clone() }
             "--prompt" => { o.prompt = value.clone() }
+            "--prompt-file" => { o.prompt_file = value.clone() }
             "--max-tokens" => { o.max_tokens = parse_count(value)? }
             "--loops" => {
                 o.loops = parse_count(value)?
@@ -181,7 +183,7 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             _ => fail BadUsage { why: "unknown option '$name'" }
         }
     }
-    if !o.self_test && o.inspect.is_empty() && (o.model.is_empty() || (o.prompt.is_empty() && !o.chat && !o.prefix_bench)) {
+    if !o.self_test && o.inspect.is_empty() && (o.model.is_empty() || (o.prompt.is_empty() && o.prompt_file.is_empty() && !o.chat && !o.prefix_bench)) {
         fail BadUsage { why: "give --inspect, --self-test, or --model with --prompt, --chat or --prefix-bench" }
     }
     o
@@ -205,6 +207,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     try {
         let o = parse_args(args)?
+        if !o.prompt_file.is_empty() {
+            let raw = std.sys.Fs.read_regular_bounded(o.prompt_file, 32 << 20)?
+            o.prompt = std.text.from_utf8_lossy(raw)
+        }
         provide { std.tasks.PoolTasks, dory2.memory.Win32, dory2.memory.Copies, dory2.vulkan.Win32, dory2.npu.Win32, dory2.kernels.Symbols, std.Unsafe, dory2.model.LinearBackend.CpuPool } {
             provide { dory2.kernels.KernelAbi, dory2.kernels.Kernel.Live, dory2.vulkan.Vk, dory2.vulkan.Queue.Live, dory2.npu.Abi, dory2.npu.Calls.Live } {
                 if o.self_test { self_test(o)? } else if !o.inspect.is_empty() { inspect(o.inspect)? } else { run(o)? }
@@ -373,7 +379,7 @@ priv fn run(o: Options) -> u8
 
 /// [[work]] on the devices. A layer may borrow only what a parameter lends it.
 priv fn work_on(w: view dory2.engines.Work, m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options) -> u8
-    needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.memory.Copies, dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.npu.Calls, std.Unsafe }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, dory2.memory.Win32, dory2.memory.Copies, dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.npu.Calls, std.Unsafe }
     fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, BadUsage }
 {
     provide { dory2.engines.LinearBackend.Engines(w) } { work(m, k, o)? }
@@ -404,7 +410,7 @@ priv fn find_library(asked: str) -> str
 
 /// Whatever the options ask for, on the backend at hand.
 priv fn work(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options) -> u8
-    needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
     fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, BadUsage }
 {
     let loops = if o.loops > 0 { o.loops } else { m.config.loops }
@@ -560,7 +566,7 @@ priv fn agreeing(a: [u32], b: [u32]) -> u64 {
 
 /// Answers each line of stdin, continuing from the state that the lines before left.
 priv fn chat(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, loops: u64)
-    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError }
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError }
 {
     let context = std.num.min(std.num.max(o.context, 64), m.config.context)
     let t = new_talk(m, o, context, loops, o.speculate)
@@ -608,8 +614,17 @@ priv fn chat(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, loo
             note("[$n loops, ${past.len()} tokens reread in ${fixed(seconds(std.perf.now_ns() - began), 2)} s]")
             continue
         }
-        if text.starts_with("/") {
-            note("unknown command; there are /reset, /loops N and /quit")
+        if text.starts_with("/file ") {
+            let raw = std.sys.Fs.read_regular_bounded(text[6..].trim(), 32 << 20) catch {
+                e => {
+                    note("couldn't read prompt file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            text = std.text.from_utf8_lossy(raw).trim().clone()
+            if text.is_empty() { continue }
+        } else if text.starts_with("/") {
+            note("unknown command; there are /reset, /loops N, /file PATH and /quit")
             continue
         }
         let tokens: Vec<u32> = []

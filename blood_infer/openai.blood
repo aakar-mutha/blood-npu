@@ -6,9 +6,24 @@ namespace blood_infer.openai
 @derive(Copy, Eq)
 pub enum Role { System, User, Assistant, Tool }
 
+pub struct ToolDef {
+    pub name: str
+    pub description: str = ""
+    pub parameters: str = "{}"
+}
+
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
 pub struct Message {
     pub role: Role
-    pub text: str
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    pub tool_call_id: str = ""
+    pub name: str = ""
 }
 
 /// How to generate. Whatever is missing is left to the engine.
@@ -39,6 +54,9 @@ pub struct Ask {
     pub stream: bool = false
     pub include_usage: bool = false
     pub stop: Vec<str> = []
+    pub tools: Vec<ToolDef> = []
+    pub tool_choice: str = "auto"
+    pub json_mode: bool = false
     pub params: Params = Params {}
 }
 
@@ -103,9 +121,17 @@ pub fn parse_ask(body: [u8], chat: bool) -> Ask fails { Refusal } {
     if field(n, "stream_options") is .Some(o) { a.include_usage = read_flag(o, "include_usage")? }
     // Better to say so than to answer as if these had worked.
     if (read_count(n, "n")? ?? 1) != 1 { fail wrong("n", "can only be 1") }
-    if field(n, "tools") is .Some(t) { if t.len() > 0 { fail wrong("tools", "isn't supported") } }
+    a.tools = read_tools(n)?
+    a.tool_choice = read_tool_choice(n)?
     if field(n, "response_format") is .Some(f) {
-        if f.get("type") is .Some(t) { if (t.as_str() ?? "") != "text" { fail wrong("response_format", "can only be text") } }
+        if f.get("type") is .Some(t) {
+            let kind = t.as_str() ?? ""
+            if kind == "json_object" || kind == "json_schema" {
+                a.json_mode = true
+            } else if kind != "text" {
+                fail wrong("response_format", "must be text, json_object or json_schema")
+            }
+        }
     }
     if chat { a.messages = read_messages(n)? } else { a.messages = [Message { role: .User, text: read_prompt(n)? }] }
     a.stop = read_stops(n)?
@@ -172,6 +198,57 @@ priv fn read_prompt(n: std.json.DocNode) -> str fails { Refusal } {
 /// A NUL would end the engine's command line early.
 priv fn usable(param: str, text: str) fails { Refusal } { if text.contains("\0") { fail wrong(param, "contains a NUL character") } }
 
+priv fn read_tools(n: std.json.DocNode) -> Vec<ToolDef> fails { Refusal } {
+    let out: Vec<ToolDef> = []
+    let .Some(list) = field(n, "tools") else { return out }
+    if !list.is_array() { fail wrong("tools", "must be a list") }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        if !item.is_object() { fail wrong("tools", "each entry must be an object") }
+        let func = if field(item, "function") is .Some(f) { f } else { item }
+        let name = if field(func, "name") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if name.is_empty() { fail wrong("tools", "each tool needs a function name") }
+        let description = if field(func, "description") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let parameters = if field(func, "parameters") is .Some(p) { std.text.from_utf8_lossy(p.raw_bytes()) } else { "{}" }
+        out.push(ToolDef { name, description, parameters })
+    }
+    out
+}
+
+priv fn read_tool_choice(n: std.json.DocNode) -> str fails { Refusal } {
+    let .Some(c) = field(n, "tool_choice") else { return "auto" }
+    if c.as_str() is .Some(s) {
+        if s == "none" || s == "auto" || s == "required" { return s }
+        fail wrong("tool_choice", "must be none, auto, required or a function object")
+    }
+    if c.is_object() {
+        if field(c, "function") is .Some(f) {
+            if field(f, "name") is .Some(x) {
+                if x.as_str() is .Some(name) && !name.is_empty() { return "function:$name" }
+            }
+        }
+    }
+    fail wrong("tool_choice", "must be none, auto, required or a function object")
+}
+
+priv fn read_tool_calls(m: std.json.DocNode) -> Vec<ToolCall> fails { Refusal } {
+    let out: Vec<ToolCall> = []
+    let .Some(list) = field(m, "tool_calls") else { return out }
+    if !list.is_array() { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        let id = if field(item, "id") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let func = if field(item, "function") is .Some(f) { f } else { item }
+        let name = if field(func, "name") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if name.is_empty() { continue }
+        let arguments = if field(func, "arguments") is .Some(a) {
+            if a.as_str() is .Some(s) { s } else { std.text.from_utf8_lossy(a.raw_bytes()) }
+        } else { "{}" }
+        out.push(ToolCall { id, name, arguments })
+    }
+    out
+}
+
 priv fn read_messages(n: std.json.DocNode) -> Vec<Message> fails { Refusal } {
     let out: Vec<Message> = []
     let .Some(list) = field(n, "messages") else { fail wrong("messages", "is missing") }
@@ -189,11 +266,20 @@ priv fn read_messages(n: std.json.DocNode) -> Vec<Message> fails { Refusal } {
         let text = ""
         if field(m, "content") is .Some(c) { text = read_content(c)? }
         usable("messages", text)?
-        out.push(Message { role, text })
+        let tool_calls = read_tool_calls(m)?
+        let tool_call_id = if field(m, "tool_call_id") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let msg_name = if field(m, "name") is .Some(x) { x.as_str() ?? "" } else { "" }
+        out.push(Message { role, text, tool_calls, tool_call_id, name: msg_name })
     }
     let last = out[out.len() - 1]
     if last.role == .Assistant { fail wrong("messages", "must end with a message to answer") }
-    if last.text.trim().is_empty() { fail wrong("messages", "ends with an empty message") }
+    if last.text.trim().is_empty() {
+        if last.role == .Tool {
+            out[out.len() - 1].text = "(empty tool result)"
+        } else {
+            fail wrong("messages", "ends with an empty message")
+        }
+    }
     out
 }
 
@@ -213,35 +299,158 @@ priv fn read_content(c: std.json.DocNode) -> str fails { Refusal } {
 
 // --- Prompts -----------------------------------------------------------------------------------
 
-/// The conversation as one user message. The engines render exactly one, and quote any control tokens
-/// in it, so earlier turns and system messages have to be told as text. `gap` goes between the parts:
-/// a blank line, or a space to keep it all on one line.
-pub fn render(messages: Vec<Message>, gap: str) -> str {
-    if messages.len() == 1 { return messages[0].text.clone() }
+/// Formats one message's text, including any tool calls it made.
+pub fn format_message_body(m: Message) -> str {
+    let body = m.text.clone()
+    for tc in m.tool_calls {
+        if !body.is_empty() { body.push("\n") }
+        let args = if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.trim().clone() }
+        body.push("<tool_call>{\"name\":${quoted(tc.name)},\"arguments\":$args}</tool_call>")
+    }
+    body
+}
+
+/// Instructions telling the model how to emit structured `<tool_call>` blocks.
+pub fn tool_instructions(tools: Vec<ToolDef>, tool_choice: str) -> str {
+    if tools.is_empty() || tool_choice == "none" { return "" }
+    let lines: Vec<str> = [
+        "You have access to the following tools. To call a tool, output a <tool_call> block containing a single JSON object with keys \"name\" and \"arguments\" (a JSON object matching the parameters schema):",
+        "<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>",
+        "Do not wrap <tool_call> in markdown code fences. You may call multiple tools using separate <tool_call> blocks."
+    ]
+    if tool_choice == "required" {
+        lines.push("You MUST call at least one tool in your response.")
+    } else if tool_choice.starts_with("function:") {
+        lines.push("You MUST call the tool \"${tool_choice[9..]}\" in your response.")
+    }
+    lines.push("Available tools:")
+    for t in tools {
+        let desc = if t.description.is_empty() { "" } else { " — ${t.description}" }
+        lines.push("- ${t.name}$desc\n  parameters: ${t.parameters}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The conversation as one user message, with optional tool definitions and JSON mode hints.
+pub fn render_prompt(messages: Vec<Message>, tools: Vec<ToolDef>, tool_choice: str, json_mode: bool, gap: str) -> str {
+    let tool_doc = tool_instructions(tools, tool_choice)
+    let has_extra = !tool_doc.is_empty() || json_mode
+    if messages.len() == 1 && !has_extra && messages[0].tool_calls.is_empty() { return messages[0].text.clone() }
     let rules: Vec<str> = []
+    if !tool_doc.is_empty() { rules.push(tool_doc) }
+    if json_mode { rules.push("Respond with valid JSON only, with no surrounding markdown fences or commentary.") }
     let turns: Vec<str> = []
     let last = messages.len() - 1
     for i in 0..last {
         let m = messages[i]
+        let body = format_message_body(m)
         match m.role {
-            .System => { rules.push(m.text.clone()) }
-            .User => { turns.push("User: ${m.text}") }
-            .Assistant => { turns.push("Assistant: ${m.text}") }
-            .Tool => { turns.push("Tool result: ${m.text}") }
+            .System => { rules.push(body) }
+            .User => { turns.push("User: $body") }
+            .Assistant => { turns.push("Assistant: $body") }
+            .Tool => {
+                let tag = if !m.tool_call_id.is_empty() { " (${m.tool_call_id})" } else if !m.name.is_empty() { " (${m.name})" } else { "" }
+                turns.push("Tool result$tag: $body")
+            }
         }
     }
     let end = messages[last]
-    // A system message may come last too.
+    let end_body = format_message_body(end)
     if end.role == .System && turns.is_empty() {
-        rules.push(end.text.clone())
+        rules.push(end_body)
         return std.text.join(rules, gap)
     }
     let parts: Vec<str> = []
     if !rules.is_empty() { parts.push("Follow these instructions:$gap${std.text.join(rules, gap)}") }
     if !turns.is_empty() { parts.push("This is the conversation so far:$gap${std.text.join(turns, gap)}") }
-    let what = match end.role { .Tool => "this tool result", .System => "this instruction", _ => "this message from the user" }
-    parts.push("Now answer $what:$gap${end.text}")
+    let what = match end.role {
+        .Tool => {
+            let tag = if !end.tool_call_id.is_empty() { " (${end.tool_call_id})" } else { "" }
+            "this tool result$tag"
+        }
+        .System => "this instruction"
+        _ => "this message from the user"
+    }
+    parts.push("Now answer $what:$gap$end_body")
     std.text.join(parts, gap)
+}
+
+/// The conversation as one user message. The engines render exactly one, and quote any control tokens
+/// in it, so earlier turns and system messages have to be told as text. `gap` goes between the parts:
+/// a blank line, or a space to keep it all on one line.
+pub fn render(messages: Vec<Message>, gap: str) -> str { render_prompt(messages, [], "auto", false, gap) }
+
+priv fn is_known_tool(tools: Vec<ToolDef>, name: str) -> bool {
+    for t in tools { if t.name == name { return true } }
+    false
+}
+
+priv fn parse_one_tool_call(raw: str, tools: Vec<ToolDef>, base_id: str, idx: u64) -> Option<ToolCall> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let doc = std.json.Doc.parse(trimmed) catch { _ => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let name = if field(root, "name") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if name.is_empty() { return .None }
+    if !tools.is_empty() && !is_known_tool(tools, name) { return .None }
+    let arguments = if field(root, "arguments") is .Some(a) {
+        if a.as_str() is .Some(s) { s } else { std.text.from_utf8_lossy(a.raw_bytes()) }
+    } else if field(root, "parameters") is .Some(a) {
+        if a.as_str() is .Some(s) { s } else { std.text.from_utf8_lossy(a.raw_bytes()) }
+    } else { "{}" }
+    .Some(ToolCall { id: "call_${base_id}_$idx", name, arguments })
+}
+
+/// Extracts `<tool_call>...</tool_call>` blocks (or a single bare JSON tool call matching `tools`)
+/// from model output, returning `(remaining_text, tool_calls)`.
+pub fn extract_tool_calls(content: str, tools: Vec<ToolDef>, base_id: str) -> (str, Vec<ToolCall>) {
+    if tools.is_empty() || content.is_empty() { return (content.clone(), []) }
+    let calls: Vec<ToolCall> = []
+    let kept = ""
+    let at: u64 = 0
+    while at < content.len() {
+        let open = content.find_from("<tool_call>", at) catch { _ => content.len() }
+        if open == content.len() {
+            kept.push(content[at..])
+            break
+        }
+        kept.push(content[at..open])
+        let body_start = open + 11
+        let close = content.find_from("</tool_call>", body_start) catch { _ => content.len() }
+        let body: str = content[body_start..close].clone()
+        if parse_one_tool_call(body, tools, base_id, calls.len()) is .Some(tc) {
+            calls.push(tc)
+        } else {
+            // Not a valid tool call: keep the original text so nothing is lost.
+            let end_all = if close < content.len() { close + 12 } else { content.len() }
+            kept.push(content[open..end_all])
+        }
+        at = if close < content.len() { close + 12 } else { content.len() }
+    }
+    if !calls.is_empty() { return (kept.trim().clone(), calls) }
+    // Fallback: if the entire trimmed reply (or fenced JSON block) is a single JSON object matching a declared tool.
+    let stripped = content.trim().clone()
+    if stripped.starts_with("```") {
+        let nl = stripped.find("\n") catch { _ => stripped.len() }
+        if nl < stripped.len() {
+            let inner: str = stripped[nl + 1..].clone()
+            let fence = inner.find("```") catch { _ => inner.len() }
+            stripped = inner[0..fence].trim().clone()
+        }
+    }
+    if stripped.starts_with("{") && stripped.ends_with("}") {
+        if parse_one_tool_call(stripped, tools, base_id, 0) is .Some(tc) {
+            return ("", [tc])
+        }
+    }
+    (content.clone(), [])
+}
+
+/// How many trailing bytes of `text` could be a prefix of `<tool_call>`.
+pub fn partial_tool_tag(text: str) -> u64 {
+    let b: [u8] = text
+    partial(b, ["<tool_call>"])
 }
 
 // --- Output ------------------------------------------------------------------------------------
@@ -541,6 +750,32 @@ pub fn Reply.text_chunk(r: Reply, p: Piece) -> str {
     if !r.chat { return r.chunk("\"text\":${quoted(p.text)},\"logprobs\":null,\"finish_reason\":null") }
     let key = if p.reasoning { "reasoning_content" } else { "content" }
     r.chunk("\"delta\":{\"$key\":${quoted(p.text)}},\"finish_reason\":null")
+}
+
+pub fn Reply.tool_call_chunk(r: Reply, index: u64, tc: ToolCall) -> str {
+    let entry = "{\"index\":$index,\"id\":${quoted(tc.id)},\"type\":\"function\",\"function\":{\"name\":${quoted(tc.name)},\"arguments\":${quoted(tc.arguments)}}}"
+    r.chunk("\"delta\":{\"tool_calls\":[$entry]},\"finish_reason\":null")
+}
+
+priv fn tool_calls_json(calls: Vec<ToolCall>) -> str {
+    if calls.is_empty() { return "" }
+    let items: Vec<str> = []
+    for tc in calls {
+        items.push("{\"id\":${quoted(tc.id)},\"type\":\"function\",\"function\":{\"name\":${quoted(tc.name)},\"arguments\":${quoted(tc.arguments)}}}")
+    }
+    ",\"tool_calls\":[${std.text.join(items, ",")}]"
+}
+
+pub fn Reply.complete_tools(r: Reply, content: str, reasoning: str, calls: Vec<ToolCall>, reason: str, s: Stats) -> str {
+    let choice = if r.chat {
+        let thought = if reasoning.is_empty() { "" } else { ",\"reasoning_content\":${quoted(reasoning)}" }
+        let body = if content.is_empty() && !calls.is_empty() { "null" } else { quoted(content) }
+        "\"message\":{\"role\":\"assistant\",\"content\":$body$thought${tool_calls_json(calls)}}"
+    } else {
+        "\"text\":${quoted(content)},\"logprobs\":null"
+    }
+    let object = if r.chat { "chat.completion" } else { "text_completion" }
+    "${r.open(object)},\"choices\":[{\"index\":0,$choice,\"finish_reason\":\"$reason\"}]${usage(s)}${timings(s)}}"
 }
 
 pub fn Reply.last_chunk(r: Reply, reason: str, s: Stats) -> str {

@@ -304,7 +304,7 @@ priv fn pass_on(mut w: blood_infer.runner.Worker) needs { std.sys.Stdio, blood_i
 const DEFAULT_TOKENS: u64 = 512
 
 priv fn serve(o: Options, home: str) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_infer.win32_proc.Kernel32, blood_infer.win32_net.Winsock }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_infer.win32_proc.Kernel32, blood_infer.win32_net.Winsock }
     fails { std.sys.IoError, Failure, blood_infer.win32_net.Error }
 {
     let .Some(ip) = blood_infer.win32_net.parse_host(o.host) else { fail Failure { why: "'${o.host}' isn't an IPv4 address" } }
@@ -330,7 +330,8 @@ priv fn serve(o: Options, home: str) -> u8
     let d = o.params.clone()
     if d.max_tokens.is_none() { d.max_tokens = .Some(DEFAULT_TOKENS) }
     let started = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
-    let app = blood_infer.server.App { models: move models, default_model: preset, defaults: move d, warm: o.warm, check_memory: o.check_memory, started, page }
+    let temp_dir = std.sys.temp_dir()
+    let app = blood_infer.server.App { models: move models, default_model: preset, defaults: move d, warm: o.warm, check_memory: o.check_memory, started, page, temp_dir }
 
     let session = blood_infer.win32_net.Session.open()?
     defer blood_infer.win32_net.Session.close(move session)

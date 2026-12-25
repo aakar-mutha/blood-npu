@@ -13,6 +13,8 @@ pub struct App {
     pub quiet: bool = false
     /// The chat page's file, for `GET /`. Empty if there is none.
     pub page: str = ""
+    /// Directory for temporary prompt files (used for >4K or multi-line prompts).
+    pub temp_dir: str = ""
     /// Seconds since 1970.
     pub started: u64 = 0
 }
@@ -239,15 +241,19 @@ priv fn model_json(app: App, m: blood_infer.registry.Model) -> str {
 struct Sink {
     reply: blood_infer.openai.Reply
     stream: bool
+    has_tools: bool = false
     splitter: blood_infer.openai.Splitter
     /// Whether the event stream has begun, so that the status can't change any more.
     open: bool = false
     content: str = ""
     reasoning: str = ""
+    /// Buffered content tail when tool calling is active (holds potential `<tool_call>` tags).
+    pending: str = ""
+    in_tool: bool = false
     sent_at: u64
 }
 
-priv fn Sink.is_empty(s: Sink) -> bool { s.content.is_empty() && s.reasoning.is_empty() }
+priv fn Sink.is_empty(s: Sink) -> bool { s.content.is_empty() && s.reasoning.is_empty() && s.pending.is_empty() }
 
 priv fn Sink.begin(mut s: Sink, conn: blood_infer.win32_net.TcpStream) needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
     if !s.stream || s.open { return }
@@ -264,9 +270,48 @@ priv fn Sink.say(s: Sink, conn: blood_infer.win32_net.TcpStream, json: str) need
 priv fn Sink.put(mut s: Sink, conn: blood_infer.win32_net.TcpStream, pieces: Vec<blood_infer.openai.Piece>) needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
     for p in pieces {
         s.begin(conn)?
-        if p.reasoning { s.reasoning.push(p.text) } else { s.content.push(p.text) }
-        if s.stream {
+        if p.reasoning {
+            s.reasoning.push(p.text)
+            if s.stream {
+                s.say(conn, s.reply.text_chunk(p))?
+                s.sent_at = std.perf.now_ns()
+            }
+            continue
+        }
+        s.content.push(p.text)
+        if !s.stream { continue }
+        if !s.has_tools {
             s.say(conn, s.reply.text_chunk(p))?
+            s.sent_at = std.perf.now_ns()
+            continue
+        }
+        s.pending.push(p.text)
+        if s.in_tool { continue }
+        if s.pending.contains("<tool_call>") {
+            let at = s.pending.find("<tool_call>") catch { _ => 0 }
+            if at > 0 {
+                let lead: str = s.pending[0..at].clone()
+                s.say(conn, s.reply.text_chunk(blood_infer.openai.Piece { reasoning: false, text: lead }))?
+                s.sent_at = std.perf.now_ns()
+                let rest: str = s.pending[at..].clone()
+                s.pending = rest
+            }
+            s.in_tool = true
+            continue
+        }
+        // Hold back only enough trailing bytes to avoid splitting `<tool_call>` (or leading `{`/` ``` ` if nothing streamed yet).
+        let keep = blood_infer.openai.partial_tool_tag(s.pending)
+        if keep < s.pending.len() {
+            let trimmed = s.pending.trim()
+            if s.content.len() == s.pending.len() && (trimmed.starts_with("{") || trimmed.starts_with("```")) {
+                // Might be a bare JSON tool call: wait until conclude().
+                continue
+            }
+            let send_len = s.pending.len() - keep
+            let ready: str = s.pending[0..send_len].clone()
+            let rest: str = s.pending[send_len..].clone()
+            s.pending = rest
+            s.say(conn, s.reply.text_chunk(blood_infer.openai.Piece { reasoning: false, text: ready }))?
             s.sent_at = std.perf.now_ns()
         }
     }
@@ -287,7 +332,7 @@ enum End {
 
 /// Finds the model, waits for the engine to be free, and answers. Returns the status.
 priv fn ask(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask) -> u64
-    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio }
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
 {
     let which = if a.model.is_empty() || a.model == "default" { app.default_model } else { blood_infer.registry.find(app.models, a.model) }
@@ -319,7 +364,7 @@ priv fn broken(e: blood_infer.win32_proc.Error) -> blood_infer.openai.Refusal {
 
 /// Serves one request with the engine to itself.
 priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, m: blood_infer.registry.Model, mut slot: Option<blood_infer.runner.Worker>) -> u64
-    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio }
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
 {
     // It may have waited long.
@@ -344,9 +389,11 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
         .Dory2 => if !a.chat || args.contains("--no-think") { .Plain } else { .Think }
         .Gguf => .Plain
     }
+    let has_tools = a.chat && !a.tools.is_empty() && a.tool_choice != "none"
     let s = Sink {
         reply: blood_infer.openai.Reply { id: "${if a.chat { "chatcmpl" } else { "cmpl" }}-$created-$n", created, model: m.id.clone(), chat: a.chat }
         stream: a.stream
+        has_tools
         splitter: blood_infer.openai.Splitter.new(style, a.stop, !a.chat && style == .Plain)
         sent_at: std.perf.now_ns()
     }
@@ -355,8 +402,9 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
     if app.warm && a.chat && usage.contains("--chat") {
         let chat_args = args.clone()
         chat_args.push("--chat")
-        if plan_turn(slot, blood_infer.runner.key_of(engine, chat_args), a.messages) is .Some(turn) {
-            let end = generate_warm(app, board, live, conn, a, m, engine, chat_args, turn, mut slot, mut s)?
+        let supports_file = usage.contains("/file")
+        if plan_turn_with_tools(slot, blood_infer.runner.key_of(engine, chat_args), a, supports_file) is .Some(turn) {
+            let end = generate_warm(app, board, live, conn, a, m, engine, chat_args, turn, mut slot, mut s, created, n)?
             if end is .Some(status) { return status }
             if !app.quiet { std.sys.Stdio.eprintln("the warm engine couldn't answer; starting a new one for this request") }
         }
@@ -365,18 +413,45 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
     drop_worker(board, mut slot)
     check_memory(app, m)?
     if !a.chat && usage.contains("--raw") { args.push("--raw") }
-    args.push("--prompt")
-    args.push(blood_infer.openai.render(a.messages, "\n\n"))
-    let w = blood_infer.runner.Worker.start(engine, args, false) catch { e => fail broken(e) }
+    let rendered = blood_infer.openai.render_prompt(a.messages, a.tools, a.tool_choice, a.json_mode, "\n\n")
+    let prompt_file = ""
+    if usage.contains("--prompt-file") && (rendered.len() > 4000 || rendered.contains("\n")) {
+        prompt_file = write_prompt_file(app.temp_dir, created, n, rendered)
+    }
+    if !prompt_file.is_empty() {
+        args.push("--prompt-file")
+        args.push(prompt_file.clone())
+    } else {
+        args.push("--prompt")
+        args.push(rendered)
+    }
+    let w = blood_infer.runner.Worker.start(engine, args, false) catch {
+        e => {
+            remove_quiet(prompt_file)
+            fail broken(e)
+        }
+    }
     mark(board, m.id, w.pid(), false, true)
     let end = try follow(live, conn, mut w, mut s, false)
     let notes = std.text.from_utf8_lossy(w.notes)
     // An engine that is still running is of no use to anyone now.
     let code = if end is .Ok(e) { if e == .Done { w.exit_code() } else { 0 } } else { 0 }
     w.end()
+    remove_quiet(prompt_file)
     mark(board, "", 0, false, false)
     let how = end?
     conclude(app, conn, a, mut s, how, notes, code)?
+}
+
+priv fn write_prompt_file(dir: str, created: u64, n: u64, text: str) -> str needs { std.sys.Fs } {
+    let base = if dir.is_empty() { "." } else { dir }
+    let path = std.path.join(base, "blood_infer_prompt_${created}_$n.txt")
+    std.sys.write_text(path, text) catch { _ => return "" }
+    path
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() { let _ = try std.sys.Fs.remove(path) }
 }
 
 priv fn stopping() -> blood_infer.openai.Refusal { blood_infer.openai.Refusal { status: 503, why: "the server is stopping", code: "stopping" } }
@@ -474,11 +549,35 @@ priv fn conclude(app: App, conn: blood_infer.win32_net.TcpStream, a: blood_infer
     let stats = blood_infer.openai.read_stats(notes)
     let most = a.params.max_tokens ?? app.defaults.max_tokens ?? std.u64.MAX
     let reason = if how == .Done && (stats.context_full || (stats.tokens ?? 0) >= most) { "length" } else { "stop" }
+    let calls: Vec<blood_infer.openai.ToolCall> = []
+    let final_content = s.content.clone()
+    if s.has_tools {
+        let (clean_all, parsed_all) = blood_infer.openai.extract_tool_calls(s.content, a.tools, s.reply.id)
+        final_content = clean_all
+        calls = parsed_all
+        if !calls.is_empty() { reason = "tool_calls" }
+    }
     if !s.stream {
-        send_json(conn, 200, s.reply.complete(s.content, s.reasoning, reason, stats))?
+        send_json(conn, 200, s.reply.complete_tools(final_content, s.reasoning, calls, reason, stats))?
         return 200
     }
     s.begin(conn)?
+    if s.has_tools {
+        if calls.is_empty() {
+            if !s.pending.is_empty() {
+                s.say(conn, s.reply.text_chunk(blood_infer.openai.Piece { reasoning: false, text: s.pending.clone() }))?
+            }
+        } else {
+            // Flush any trailing non-tool text that was held inside `pending`.
+            let (clean_pending, _) = blood_infer.openai.extract_tool_calls(s.pending, a.tools, s.reply.id)
+            if !clean_pending.is_empty() {
+                s.say(conn, s.reply.text_chunk(blood_infer.openai.Piece { reasoning: false, text: clean_pending }))?
+            }
+            for idx in 0..calls.len() {
+                s.say(conn, s.reply.tool_call_chunk(idx, calls[idx]))?
+            }
+        }
+    }
     s.say(conn, s.reply.last_chunk(reason, stats))?
     if a.include_usage { s.say(conn, s.reply.usage_chunk(stats))? }
     conn.send(blood_infer.http.event("[DONE]"))?
@@ -493,7 +592,56 @@ struct Turn {
     fresh: bool
     /// Whether the engine has the conversation so far in its cache, and only needs the new message.
     goes_on: bool
+    /// Whether `line` holds full multi-line prompt text to pass via `/file PATH`.
+    via_file: bool = false
     line: str
+}
+
+/// How a chat engine can be told `a`, supporting `/file PATH` for multi-line / >32K prompts when available.
+priv fn plan_turn_with_tools(slot: Option<blood_infer.runner.Worker>, key: str, a: blood_infer.openai.Ask, supports_file: bool) -> Option<Turn> needs { blood_infer.win32_proc.Kernel32 } {
+    let has_tools = !a.tools.is_empty() && a.tool_choice != "none"
+    if !has_tools && !a.json_mode && !supports_file {
+        return plan_turn(slot, key, a.messages)
+    }
+    let fresh = true
+    let goes_on = false
+    if slot is .Some(w) {
+        if w.key == key && !w.has_ended() {
+            fresh = false
+            goes_on = continues_any(w.history, a.messages)
+        }
+    }
+    if supports_file {
+        let text = if goes_on {
+            let last = a.messages[a.messages.len() - 1]
+            if last.role == .Tool {
+                let tag = if !last.tool_call_id.is_empty() { " (${last.tool_call_id})" } else { "" }
+                "Tool result$tag:\n${blood_infer.openai.format_message_body(last)}"
+            } else {
+                blood_infer.openai.format_message_body(last)
+            }
+        } else {
+            blood_infer.openai.render_prompt(a.messages, a.tools, a.tool_choice, a.json_mode, "\n\n")
+        }
+        let trimmed = text.trim().clone()
+        if trimmed.is_empty() { return .None }
+        let need_file = trimmed.contains("\n") || trimmed.contains("\r") || trimmed.starts_with("/") || trimmed.len() > 4000
+        return .Some(Turn { fresh, goes_on, via_file: need_file, line: trimmed })
+    }
+    if has_tools || a.json_mode { return .None }
+    if tell_line(a.messages, goes_on) is .Some(line) { .Some(Turn { fresh, goes_on, via_file: false, line }) } else { .None }
+}
+
+/// Whether `asked` extends `known` by one new user or tool message.
+priv fn continues_any(known: Vec<blood_infer.openai.Message>, asked: Vec<blood_infer.openai.Message>) -> bool {
+    if known.is_empty() || asked.len() != known.len() + 1 { return false }
+    let last_role = asked[known.len()].role
+    if last_role != .User && last_role != .Tool { return false }
+    for i in 0..known.len() {
+        if known[i].role != asked[i].role { return false }
+        if !is_same(blood_infer.openai.format_message_body(known[i]), blood_infer.openai.format_message_body(asked[i])) { return false }
+    }
+    true
 }
 
 /// How a chat engine can be told `asked`, or `.None` if only a new engine's command line can carry it.
@@ -537,23 +685,45 @@ priv fn continues(known: Vec<blood_infer.openai.Message>, asked: Vec<blood_infer
 
 /// Answers with the warm engine, starting it if need be. Returns the status, or `.None` if it failed
 /// before it said anything, so that a fresh engine can still answer.
-priv fn generate_warm(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, m: blood_infer.registry.Model, engine: blood_infer.registry.Engine, args: Vec<str>, turn: Turn, mut slot: Option<blood_infer.runner.Worker>, mut s: Sink) -> Option<u64>
-    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 }
+priv fn generate_warm(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, m: blood_infer.registry.Model, engine: blood_infer.registry.Engine, args: Vec<str>, turn: Turn, mut slot: Option<blood_infer.runner.Worker>, mut s: Sink, created: u64, n: u64) -> Option<u64>
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Fs }
     fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
 {
+    let turn_file = ""
+    let send_line = turn.line.clone()
+    if turn.via_file {
+        turn_file = write_prompt_file(app.temp_dir, created, n, turn.line)
+        if turn_file.is_empty() { return .None }
+        send_line = "/file $turn_file"
+    }
     if turn.fresh {
         drop_worker(board, mut slot)
-        check_memory(app, m)?
-        let w = blood_infer.runner.Worker.start(engine, args, true) catch { e => fail broken(e) }
+        check_memory(app, m) catch {
+            e => {
+                remove_quiet(turn_file)
+                fail e
+            }
+        }
+        let w = blood_infer.runner.Worker.start(engine, args, true) catch {
+            e => {
+                remove_quiet(turn_file)
+                fail broken(e)
+            }
+        }
         let _ = put_back(mut slot, move w)
     }
     let none: Option<blood_infer.runner.Worker> = .None
     let taken = std.mem.replace(mut slot, move none)
     match move taken {
-        .None => .None
+        .None => {
+            remove_quiet(turn_file)
+            .None
+        }
         .Some(w) => {
             mark(board, m.id, w.pid(), true, true)
-            let end = try warm_turn(live, conn, turn, mut w, mut s)
+            let wire_turn = Turn { fresh: turn.fresh, goes_on: turn.goes_on, via_file: false, line: send_line }
+            let end = try warm_turn(live, conn, wire_turn, mut w, mut s)
+            remove_quiet(turn_file)
             let notes = std.text.from_utf8_lossy(w.notes)
             let good = end is .Ok(.Done) && !w.has_ended() && blood_infer.openai.read_stats(notes).tokens.is_some()
             if good {
