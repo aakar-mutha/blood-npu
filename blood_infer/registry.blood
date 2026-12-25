@@ -9,12 +9,14 @@ pub enum Kind {
     Dory2
     /// Any other GGUF file, for `gguf_runner.exe`.
     Gguf
+    /// A Hugging Face Qwen3.5 safetensors directory, for `qwen35.exe`.
+    Qwen35
 }
 
-pub fn Kind.name(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf" } }
+pub fn Kind.name(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf", .Qwen35 => "qwen35" } }
 
 /// The program that runs it, without the `.exe`.
-pub fn Kind.program(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf_runner" } }
+pub fn Kind.program(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf_runner", .Qwen35 => "qwen35" } }
 
 /// A program and the arguments it always gets first.
 pub struct Engine {
@@ -47,6 +49,7 @@ pub fn Model.abilities(m: Model) -> str {
         .Puli => { parts.push("KV f16/q8") }
         .Dory2 => { parts.push("loops=1..${m.max_loops}") }
         .Gguf => { parts.push(if m.engine.is_some() { "KV f16/q8" } else { "listed only: no gguf_runner.exe" }) }
+        .Qwen35 => { parts.push("DeltaNet + MTP, KV f16/q8") }
     }
     std.text.join(parts, ", ")
 }
@@ -77,18 +80,23 @@ pub fn discover(dir: str, homes: Vec<str>) -> Vec<Model> needs { std.sys.Fs } fa
     found
 }
 
+priv fn dir_model(dir: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
+    if puli_model(dir, homes) is .Some(m) { return .Some(m) }
+    qwen35_model(dir, homes)
+}
+
 /// The model at `path`, a directory or a file that needn't be in the models directory.
 pub fn at_path(path: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
     let s = std.sys.Fs.stat(path) catch { _ => return .None }
     match s.kind {
-        .Dir => puli_model(path, homes)
+        .Dir => dir_model(path, homes)
         .File => if path.lower().ends_with(".gguf") { gguf_model(path, homes) } else { .None }
         _ => .None
     }
 }
 
 priv fn scan(mut found: Vec<Model>, dir: str, homes: Vec<str>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if puli_model(dir, homes) is .Some(m) {
+    if dir_model(dir, homes) is .Some(m) {
         found.push(m.clone())
         return
     }
@@ -141,6 +149,35 @@ priv fn puli_model(dir: str, homes: Vec<str>) -> Option<Model> needs { std.sys.F
         tensors: 0
         context: std.num.min(context, 131072)
         engine: locate(homes, "puli")
+    })
+}
+
+priv fn qwen35_model(dir: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
+    let weights = std.path.join(dir, "model.safetensors")
+    if !exists(weights) { return .None }
+    let config = std.sys.Fs.read_regular_bounded(std.path.join(dir, "config.json"), 1 << 20) catch { _ => return .None }
+    let doc = std.json.Doc.parse_bytes(config) catch { _ => return .None }
+    let root = doc.root()
+    let model_type = if root.get("model_type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let text = root.get("text_config") ?? root
+    let text_type = if text.get("model_type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    if model_type != "qwen3_5" && text_type != "qwen3_5_text" { return .None }
+    let context: u64 = 0
+    if text.get("max_position_embeddings") is .Some(n) { context = n.as_u64() ?? 0 }
+    let st = std.sys.Fs.stat(weights) catch { _ => return .None }
+    let name = std.path.file_name(std.path.normalize(dir)) ?? "qwen35"
+    .Some(Model {
+        id: name.lower()
+        aliases: ["qwen35"]
+        path: dir.clone()
+        kind: .Qwen35
+        family: "Qwen3.5 Gated DeltaNet"
+        architecture: if text_type.is_empty() { model_type } else { text_type }
+        quant: "Q8_0 (on-the-fly)"
+        size: st.len
+        tensors: 0
+        context: std.num.min(context, 262144)
+        engine: locate(homes, "qwen35")
     })
 }
 

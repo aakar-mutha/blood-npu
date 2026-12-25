@@ -58,6 +58,8 @@ test "OpenAI tools, tool_calls, and tool results parse and extract cleanly" {
     assert clean == "Let me read that." && calls.len() == 1 && calls[0].name == "read_file" && calls[0].arguments.contains("a.txt")
     let (clean_a, calls_a) = extract_tool_calls("Inspecting now. [read_file] <atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">README.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>", a.tools, "p")
     assert clean_a == "Inspecting now." && calls_a.len() == 1 && calls_a[0].name == "read_file" && calls_a[0].arguments == "{\"path\":\"README.md\"}"
+    let (clean_q, calls_q) = extract_tool_calls("<tool_call>\n<function=read_file>\n<parameter=path>\nREADME.md\n</parameter>\n</function>\n</tool_call>", a.tools, "q")
+    assert clean_q == "" && calls_q.len() == 1 && calls_q[0].name == "read_file" && calls_q[0].arguments == "{\"path\":\"README.md\"}"
     let r = Reply { id: "chatcmpl-9", created: 1, model: "loyal-puli-1.5-30b", chat: true }
     let chunk = std.json.Doc.parse(r.tool_call_chunk(0, calls[0]))?
     assert text_at(chunk.root(), ["choices", "0", "delta", "tool_calls", "0", "function", "name"]) == "read_file"

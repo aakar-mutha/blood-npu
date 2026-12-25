@@ -1,0 +1,847 @@
+/// Qwen3.5's text model: three layers of gated DeltaNet to one of full attention, each before a gated MLP, and the
+/// checkpoint's own head for multi-token prediction (MTP), a further layer that guesses the token after the next.
+///
+/// [[Model.load]] rewrites the checkpoint's `BF16` matrices as `Q8_0` into memory that the caller gives it, so that the
+/// file can be closed. Matrices that multiply the same vectors lie one after another and count as one.
+/// [[State]] holds one conversation: every memory, cache and buffer that a forward pass writes, so that a token
+/// allocates nothing.
+namespace qwen35.model
+
+// --- The backend -------------------------------------------------------------------------------
+
+/// A device refused or lost a product. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The matrix products, which are nearly all of the work. The model calls nothing else for them.
+pub service LinearBackend default LinearBackend.CpuPool {
+    /// Multiplies `w` by the `n` vectors in `x`. The outputs are `[n, rows]`.
+    fn mul(mut out: [f32], w: qwen35.quant.Weight, x: [f32], n: u64, mut s: qwen35.quant.Scratch) fails { BackendError };
+}
+
+/// NEON on every core.
+pub layer LinearBackend.CpuPool: LinearBackend needs { std.tasks.Tasks } {
+    fn mul(mut out: [f32], w: qwen35.quant.Weight, x: [f32], n: u64, mut s: qwen35.quant.Scratch) { qwen35.quant.mul(mut out, w, x, n, mut s) }
+}
+
+/// Sums in `f64`: thousands of times slower, and simple enough to trust.
+pub layer LinearBackend.Reference: LinearBackend {
+    fn mul(mut out: [f32], w: qwen35.quant.Weight, x: [f32], n: u64, mut s: qwen35.quant.Scratch) {
+        for r in 0..w.rows {
+            let row = w.row_f64(r)
+            for t in 0..n {
+                let sum: f64 = 0.0
+                for i in 0..w.cols { sum += row[i] * x[t * w.cols + i].to_f64() }
+                out[t * w.rows + r] = sum.to_f32()
+            }
+        }
+    }
+}
+
+// --- Configuration -----------------------------------------------------------------------------
+
+@derive(Show)
+pub enum Error {
+    /// `config.json` lacks `key`, or this engine can't run a model that has this value for it.
+    BadConfig { key: str }
+    BadToken { token: u32 }
+    /// The tokens would run past the context the state was made for. The state is unchanged.
+    ContextFull { pos: u64, more: u64 }
+}
+
+pub struct Config {
+    pub dim: u64
+    pub hidden: u64
+    pub vocab: u64
+    /// Whether each layer is one of full attention.
+    pub full: Vec<bool>
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    /// How many values of a head turn with the position.
+    pub turning: u64
+    pub theta: f64
+    pub delta: qwen35.delta.Shape
+    pub eps: f32
+    pub context: u64
+    pub mtp: bool
+}
+
+/// Reads `config.json`.
+pub fn Config.parse(json: [u8]) -> Config fails { Error } {
+    parse_config(json) catch {
+        std.json.Bad { at, .. } => fail Error.BadConfig { key: "valid JSON at byte $at" }
+        e => fail e
+    }
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 fails { Error, std.json.Bad } { c.opt_u64(key)? ?? fail Error.BadConfig { key: key.clone() } }
+
+priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let c = if top.get_field("text_config")? is .Some(t) { t } else { top }
+    let full: Vec<bool> = []
+    let kinds = c.field("layer_types")?
+    while kinds.next_elem()? is .Some(k) {
+        full.push(match k.as_str()? {
+            "full_attention" => true
+            "linear_attention" => false
+            _ => fail Error.BadConfig { key: "layer_types" }
+        })
+    }
+    let rope = c.field("rope_parameters")?
+    let head_dim = number(c, "head_dim")?
+    let shape = qwen35.delta.Shape { heads: number(c, "linear_num_key_heads")?, key: number(c, "linear_key_head_dim")?, value: number(c, "linear_value_head_dim")? }
+    let o = Config {
+        dim: number(c, "hidden_size")?
+        hidden: number(c, "intermediate_size")?
+        vocab: number(c, "vocab_size")?
+        full: move full
+        heads: number(c, "num_attention_heads")?
+        kv_heads: number(c, "num_key_value_heads")?
+        head_dim
+        turning: (head_dim.to_f64() * rope.f64_or("partial_rotary_factor", 1.0)?).to_u64()
+        theta: rope.f64_or("rope_theta", 0.0)?
+        delta: shape
+        eps: c.f64_or("rms_norm_eps", 0.000001)?.to_f32()
+        context: number(c, "max_position_embeddings")?
+        mtp: c.u64_or("mtp_num_hidden_layers", 0)? == 1
+    }
+    let layers = o.full.len()
+    for (key, ok) in [
+        ("num_hidden_layers", number(c, "num_hidden_layers")? == layers && layers > 0),
+        ("hidden_size", o.dim > 0 && o.dim % 32 == 0 && o.dim <= 8192),
+        ("intermediate_size", o.hidden > 0 && o.hidden % 32 == 0 && o.hidden <= qwen35.quant.MOST_COLS),
+        ("vocab_size", o.vocab > 0 && o.vocab < 1 << 24),
+        ("head_dim", head_dim > 0 && head_dim % 32 == 0 && head_dim <= qwen35.kv.MAX_HEAD),
+        ("num_attention_heads", o.heads > 0 && o.heads <= 64 && o.kv_heads > 0 && o.heads % o.kv_heads == 0 && o.heads / o.kv_heads <= qwen35.kv.MAX_SHARE),
+        ("rope_parameters", o.theta > 1.0 && o.turning > 0 && o.turning % 2 == 0 && o.turning <= head_dim && rope.str_or("rope_type", "default")? == "default"),
+        ("linear_num_value_heads", number(c, "linear_num_value_heads")? == shape.heads && shape.heads > 0 && shape.heads <= 64),
+        ("linear_key_head_dim", shape.key > 0 && shape.key % 16 == 0 && shape.key <= 1024),
+        ("linear_value_head_dim", shape.value > 0 && shape.value % 32 == 0 && shape.value <= 1024),
+        ("linear_conv_kernel_dim", number(c, "linear_conv_kernel_dim")? == qwen35.delta.TAPS),
+        ("max_position_embeddings", o.context > 0),
+        ("hidden_act", c.str_or("hidden_act", "silu")? == "silu"),
+        ("attention_bias", !c.bool_or("attention_bias", false)?),
+        ("attn_output_gate", c.bool_or("attn_output_gate", true)?),
+        ("tie_word_embeddings", c.bool_or("tie_word_embeddings", false)?),
+        ("mtp_num_hidden_layers", c.u64_or("mtp_num_hidden_layers", 0)? <= 1),
+    ] { if !ok { fail Error.BadConfig { key: key.clone() } } }
+    o
+}
+
+pub fn Config.layers(c: Config) -> u64 { c.full.len() }
+/// Layers of full attention, the MTP layer not among them.
+pub fn Config.full_layers(c: Config) -> u64 {
+    let n: u64 = 0
+    for f in c.full { if f { n += 1 } }
+    n
+}
+
+/// Widths of what the input matrices of the two kinds of layer give.
+priv fn Config.full_width(c: Config) -> u64 { 2 * (c.heads + c.kv_heads) * c.head_dim }
+priv fn Config.linear_width(c: Config) -> u64 { c.delta.width() + c.delta.heads * c.delta.value }
+
+// --- Weights -----------------------------------------------------------------------------------
+
+struct Mlp {
+    norm: Vec<f32>
+    /// `gate_proj`, then `up_proj`.
+    wide: qwen35.quant.Slot
+    down: qwen35.quant.Slot
+}
+
+struct Attention {
+    norm: Vec<f32>
+    /// `q_proj`, which gives each head's query and then its gate, `k_proj` and `v_proj`.
+    wide: qwen35.quant.Slot
+    out: qwen35.quant.Slot
+    q_norm: Vec<f32>
+    k_norm: Vec<f32>
+}
+
+struct Linear {
+    norm: Vec<f32>
+    /// `in_proj_qkv`, then `in_proj_z`.
+    wide: qwen35.quant.Slot
+    out: qwen35.quant.Slot
+    cell: qwen35.delta.Cell
+}
+
+enum Mixer { Full(Attention), Linear(Linear) }
+
+struct Layer {
+    mixer: Mixer
+    mlp: Mlp
+}
+
+/// The head that guesses one token further.
+struct Mtp {
+    embed_norm: Vec<f32>
+    hidden_norm: Vec<f32>
+    fc: qwen35.quant.Slot
+    attention: Attention
+    mlp: Mlp
+    norm: Vec<f32>
+}
+
+pub struct Model {
+    pub config: Config
+    pub form: qwen35.quant.Form
+    layers: Vec<Layer>
+    norm: Vec<f32>
+    /// The embedding, which is the output matrix too.
+    embedding: qwen35.quant.Slot
+    /// What the matrices lie in, and what the embedding lies in.
+    room: [u8]
+    head_room: [u8]
+    mtp: Option<Mtp>
+    /// How fast each pair of a head turns, in radians per position.
+    speeds: Vec<f64>
+}
+
+/// Matrices start at multiples of this.
+const ALIGN: u64 = 128
+priv fn aligned(x: u64) -> u64 { (x + ALIGN - 1) / ALIGN * ALIGN }
+
+priv fn room(form: qwen35.quant.Form, rows: u64, cols: u64) -> u64 { aligned(rows * form.row_bytes(cols)) }
+
+/// Bytes of memory that [[Model.load]] needs for the layers, and for the head.
+pub fn sizes_of(c: Config, form: qwen35.quant.Form, mtp: bool) -> (u64, u64) {
+    let mlp = room(form, 2 * c.hidden, c.dim) + room(form, c.dim, c.hidden)
+    let full = room(form, c.full_width(), c.dim) + room(form, c.dim, c.heads * c.head_dim) + mlp
+    let linear = room(form, c.linear_width(), c.dim) + room(form, c.dim, c.delta.heads * c.delta.value) + mlp
+    let n = c.full_layers()
+    (n * full + (c.layers() - n) * linear + if mtp { room(form, c.dim, 2 * c.dim) + full } else { 0 }, room(form, c.vocab, c.dim))
+}
+
+/// Puts matrices into place one after another.
+struct Placer {
+    form: qwen35.quant.Form
+    at: u64
+}
+
+/// Rows that a task converts.
+const ROWS_PER_TASK: u64 = 64
+
+/// Converts the named matrices of `cols` columns, one below the other.
+priv fn Placer.put(mut p: Placer, room: [u8], f: qwen35.safetensors.File, data: [u8], cols: u64, parts: [(str, u64)]) -> qwen35.quant.Slot
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } fails { qwen35.safetensors.Error }
+{
+    let (form, start, each) = (p.form, p.at, p.form.row_bytes(cols))
+    let base = qwen35.memory.address(room) + start
+    let all: u64 = 0
+    for (name, rows) in parts {
+        let src = f.expect(data, name, .BF16, [rows, cols])?
+        let to = base + all * each
+        let firsts: Vec<u64> = Vec.from_fn((rows + ROWS_PER_TASK - 1) / ROWS_PER_TASK) { i => i * ROWS_PER_TASK }
+        std.tasks.par_for(firsts) { first =>
+            let end = std.num.min(first + ROWS_PER_TASK, rows)
+            if form == .BF16 {
+                let some = src[first * each..end * each]
+                qwen35.memory.Copies.copy_bytes_out(to + first * each, some, some.len())
+            } else {
+                // The widest row that the configuration allows.
+                let row: [u8; 8704] = [0; 8704]
+                for r in first..end {
+                    qwen35.quant.quantize_row(mut row[0..each], src[r * 2 * cols..(r + 1) * 2 * cols])
+                    qwen35.memory.Copies.copy_bytes_out(to + r * each, row[0..each], each)
+                }
+            }
+        }
+        qwen35.memory.forget(src)
+        all += rows
+    }
+    p.at = aligned(start + all * each)
+    qwen35.quant.Slot { form, rows: all, cols, at: start }
+}
+
+/// A norm's weights. Qwen3.5 stores how far they are from 1, except in the DeltaNet cells.
+priv fn norm_of(f: qwen35.safetensors.File, data: [u8], name: str, n: u64) -> Vec<f32> fails { qwen35.safetensors.Error } {
+    [x + 1.0 for x in f.floats(data, name, .BF16, [n])?]
+}
+
+priv fn Placer.mlp(mut p: Placer, room: [u8], f: qwen35.safetensors.File, data: [u8], c: Config, at: str) -> Mlp
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } fails { qwen35.safetensors.Error }
+{
+    Mlp {
+        norm: norm_of(f, data, "$at.post_attention_layernorm.weight", c.dim)?
+        wide: p.put(room, f, data, c.dim, [("$at.mlp.gate_proj.weight", c.hidden), ("$at.mlp.up_proj.weight", c.hidden)])?
+        down: p.put(room, f, data, c.hidden, [("$at.mlp.down_proj.weight", c.dim)])?
+    }
+}
+
+priv fn Placer.attention(mut p: Placer, room: [u8], f: qwen35.safetensors.File, data: [u8], c: Config, at: str) -> Attention
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } fails { qwen35.safetensors.Error }
+{
+    let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
+    Attention {
+        norm: norm_of(f, data, "$at.input_layernorm.weight", c.dim)?
+        wide: p.put(room, f, data, c.dim, [("$at.self_attn.q_proj.weight", 2 * q), ("$at.self_attn.k_proj.weight", kv), ("$at.self_attn.v_proj.weight", kv)])?
+        out: p.put(room, f, data, q, [("$at.self_attn.o_proj.weight", c.dim)])?
+        q_norm: norm_of(f, data, "$at.self_attn.q_norm.weight", c.head_dim)?
+        k_norm: norm_of(f, data, "$at.self_attn.k_norm.weight", c.head_dim)?
+    }
+}
+
+priv fn Placer.linear(mut p: Placer, room: [u8], f: qwen35.safetensors.File, data: [u8], c: Config, at: str) -> Linear
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } fails { qwen35.safetensors.Error }
+{
+    let (s, z) = (c.delta, c.delta.heads * c.delta.value)
+    let width = s.width()
+    let taps = f.floats(data, "$at.linear_attn.conv1d.weight", .BF16, [width, 1, qwen35.delta.TAPS])?
+    Linear {
+        norm: norm_of(f, data, "$at.input_layernorm.weight", c.dim)?
+        wide: p.put(room, f, data, c.dim, [("$at.linear_attn.in_proj_qkv.weight", width), ("$at.linear_attn.in_proj_z.weight", z)])?
+        out: p.put(room, f, data, z, [("$at.linear_attn.out_proj.weight", c.dim)])?
+        cell: qwen35.delta.Cell {
+            taps: Vec.from_fn(taps.len()) { i => taps[i % width * qwen35.delta.TAPS + i / width] }
+            rate: [std.f64.exp(x.to_f64()).to_f32() for x in f.floats(data, "$at.linear_attn.A_log", .BF16, [s.heads])?]
+            shift: f.floats(data, "$at.linear_attn.dt_bias", .BF16, [s.heads])?
+            a: f.floats(data, "$at.linear_attn.in_proj_a.weight", .BF16, [s.heads, c.dim])?
+            b: f.floats(data, "$at.linear_attn.in_proj_b.weight", .BF16, [s.heads, c.dim])?
+            norm: f.floats(data, "$at.linear_attn.norm.weight", .BF16, [s.value])?
+            eps: c.eps
+        }
+    }
+}
+
+/// Finds and checks every tensor of the text model in `data`, and writes the matrices as `form` to `room` and
+/// `head_room`, memory of the sizes that [[sizes_of]] says, which nobody else reads yet and which isn't Blood's own (see
+/// [[qwen35.memory.bytes_at]]). The MTP head is left out unless `mtp`.
+pub fn Model.load(move config: Config, f: qwen35.safetensors.File, data: [u8], form: qwen35.quant.Form, mtp: bool, room: [u8], head_room: [u8]) -> Model from { room, head_room }
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } fails { qwen35.safetensors.Error }
+{
+    let c = config.clone()
+    let p = Placer { form, at: 0 }
+    let layers: Vec<Layer> = Vec.with_capacity(c.layers())
+    let root = "model.language_model"
+    for l in 0..c.layers() {
+        let at = "$root.layers.$l"
+        let mixer = if c.full[l] { Mixer.Full(p.attention(room, f, data, c, at)?) } else { Mixer.Linear(p.linear(room, f, data, c, at)?) }
+        layers.push(Layer { mixer: move mixer, mlp: p.mlp(room, f, data, c, at)? })
+    }
+    let further: Option<Mtp> = if mtp {
+        .Some(Mtp {
+            embed_norm: norm_of(f, data, "mtp.pre_fc_norm_embedding.weight", c.dim)?
+            hidden_norm: norm_of(f, data, "mtp.pre_fc_norm_hidden.weight", c.dim)?
+            fc: p.put(room, f, data, 2 * c.dim, [("mtp.fc.weight", c.dim)])?
+            attention: p.attention(room, f, data, c, "mtp.layers.0")?
+            mlp: p.mlp(room, f, data, c, "mtp.layers.0")?
+            norm: norm_of(f, data, "mtp.norm.weight", c.dim)?
+        })
+    } else { .None }
+    let norm = norm_of(f, data, "$root.norm.weight", c.dim)?
+    p.at = 0
+    let embedding = p.put(head_room, f, data, c.dim, [("$root.embed_tokens.weight", c.vocab)])?
+    let speeds: Vec<f64> = Vec.from_fn(c.turning / 2) { i => std.f64.exp(-std.f64.ln(c.theta) * (2 * i).to_f64() / c.turning.to_f64()) }
+    Model { form, layers: move layers, norm: move norm, embedding, room, head_room, mtp: move further, speeds: move speeds, config: move config }
+}
+
+pub fn Model.head(m: Model) -> qwen35.quant.Weight from { m } { m.embedding.of(m.head_room) }
+
+/// Every matrix but the head.
+pub fn Model.matrices(m: Model) -> Vec<qwen35.quant.Slot> {
+    let out: Vec<qwen35.quant.Slot> = []
+    for l in m.layers {
+        let (wide, back) = match l.mixer {
+            .Full(a) => (a.wide, a.out)
+            .Linear(a) => (a.wide, a.out)
+        }
+        for x in [wide, back, l.mlp.wide, l.mlp.down] { out.push(x) }
+    }
+    if m.mtp is .Some(w) { for x in [w.fc, w.attention.wide, w.attention.out, w.mlp.wide, w.mlp.down] { out.push(x) } }
+    out
+}
+
+pub fn Model.can_draft(m: Model) -> bool { m.mtp.is_some() }
+
+// --- State -------------------------------------------------------------------------------------
+
+pub struct State {
+    /// Tokens already taken in.
+    pub pos: u64
+    pub context: u64
+    pub format: qwen35.kv.Format
+    /// The logits of the last token, or of the last two if [[forward]] was asked for them.
+    pub logits: Vec<f32>
+    batch: u64
+    /// By layer; the other kind of layer has an entry of no use. The MTP layer's cache comes last.
+    caches: Vec<qwen35.kv.Cache>
+    memories: Vec<qwen35.delta.Memory>
+    /// For each layer, its place among those of its kind.
+    place: Vec<u64>
+    desk: qwen35.delta.Desk
+    /// Cosines, then sines, of each token's angles.
+    turns: Vec<f32>
+    x: Vec<f32>
+    h: Vec<f32>
+    /// Outputs of a layer's input matrix.
+    wide: Vec<f32>
+    /// Each token's queries, then its keys, normalized and turned.
+    turned: Vec<f32>
+    mixed: Vec<f32>
+    delta: Vec<f32>
+    parts: qwen35.kv.Parts
+    scratch: qwen35.quant.Scratch
+    /// Whether the state feeds the MTP layer.
+    drafts: bool
+    /// The last tokens' hidden states that the MTP layer hasn't seen, and the tokens after them. The last one's next
+    /// token isn't known until [[draft]] is told.
+    held: Vec<f32>
+    held_count: u64
+    next: Vec<u32>
+    /// Pairs that the MTP layer has seen.
+    seen: u64
+    guess: Vec<f32>
+}
+
+/// Hidden states kept for a draft before the MTP layer must take them: more than decoding ever leaves.
+const HOLD: u64 = 4
+/// Rows of the head that a draft looks at. The commonest tokens come first in the vocabulary, and a guess needn't be
+/// right.
+const DRAFT_ROWS: u64 = 65536
+/// Tokens for which work on vectors isn't worth handing out.
+const FEW: u64 = 4
+
+/// Bytes a [[State]] takes: the caches when full, the linear layers' memories, and buffers.
+@derive(Copy)
+pub struct Sizes {
+    pub cache: u64
+    pub memory: u64
+    pub buffers: u64
+}
+
+pub fn Sizes.total(s: Sizes) -> u64 { s.cache + s.memory + s.buffers }
+
+/// The most outputs and the most inputs of any matrix but the head.
+pub fn extent(c: Config, mtp: bool) -> (u64, u64) {
+    let rows = std.num.max(std.num.max(c.full_width(), c.linear_width()), std.num.max(2 * c.hidden, c.dim))
+    let cols = std.num.max(std.num.max(c.heads * c.head_dim, c.delta.heads * c.delta.value), std.num.max(c.hidden, if mtp { 2 * c.dim } else { c.dim }))
+    (rows, cols)
+}
+
+/// What [[State.new]] would take.
+pub fn sizes(c: Config, context: u64, batch: u64, format: qwen35.kv.Format, mtp: bool) -> Sizes {
+    let full = c.full_layers()
+    let (rows, cols) = extent(c, mtp)
+    let cells = std.num.max(batch * rows, 2 * c.vocab)
+    let floats = 2 * c.vocab + batch * (3 * c.dim + rows + cols + c.turning + (c.heads + c.kv_heads) * c.head_dim) + if mtp { (batch + HOLD) * c.dim + std.num.min(DRAFT_ROWS, c.vocab) } else { 0 }
+    Sizes {
+        cache: (full + if mtp { 1 } else { 0 }) * qwen35.kv.cache_size(format, c.kv_heads, context, c.head_dim)
+        memory: (c.layers() - full) * qwen35.delta.memory_size(c.delta, mtp)
+        buffers: 4 * floats + qwen35.delta.desk_size(c.delta, batch) + qwen35.kv.parts_size(batch, context, c.heads, c.head_dim) + qwen35.quant.scratch_size(batch, cols, cells)
+    }
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+/// Room for `context` tokens, taken in up to `batch` at a time. With `drafts`, which needs a model that
+/// [[Model.can_draft]], the state follows along for [[draft]].
+pub fn State.new(m: Model, context: u64, batch: u64, format: qwen35.kv.Format, drafts: bool) -> State requires context > 0 && batch >= 2 && (!drafts || m.can_draft()) {
+    let c = m.config
+    let (rows, cols) = extent(c, drafts)
+    let (full, linear): (u64, u64) = (0, 0)
+    let place: Vec<u64> = []
+    for f in c.full {
+        place.push(if f { full } else { linear })
+        if f { full += 1 } else { linear += 1 }
+    }
+    State {
+        pos: 0
+        context
+        format
+        logits: zeros(2 * c.vocab)
+        batch
+        caches: Vec.from_fn(full + if drafts { 1 } else { 0 }) { _ => qwen35.kv.Cache.new(format, c.kv_heads, context, c.head_dim) }
+        memories: Vec.from_fn(linear) { _ => qwen35.delta.Memory.new(c.delta, drafts) }
+        place: move place
+        desk: qwen35.delta.Desk.new(c.delta, batch)
+        turns: zeros(batch * c.turning)
+        x: zeros(batch * c.dim)
+        h: zeros(batch * c.dim)
+        wide: zeros(batch * rows)
+        turned: zeros(batch * (c.heads + c.kv_heads) * c.head_dim)
+        mixed: zeros(batch * cols)
+        delta: zeros(batch * c.dim)
+        parts: qwen35.kv.Parts.new(batch, context, c.heads, c.head_dim)
+        scratch: qwen35.quant.Scratch.new(batch, cols, std.num.max(batch * rows, 2 * c.vocab))
+        drafts
+        held: if drafts { zeros((batch + HOLD) * c.dim) } else { [] }
+        held_count: 0
+        next: Vec.with_capacity(batch + HOLD)
+        seen: 0
+        guess: if drafts { zeros(std.num.min(DRAFT_ROWS, c.vocab)) } else { [] }
+    }
+}
+
+/// Forgets the conversation, and keeps the buffers.
+pub fn State.clear(mut s: State) {
+    s.pos = 0
+    s.held_count = 0
+    s.seen = 0
+    s.next.clear()
+    for m in mut s.memories { m.clear() }
+}
+
+/// Tokens there is still room for.
+pub fn State.room(s: State) -> u64 { s.context - s.pos }
+
+/// Bytes of key/value cache written so far.
+pub fn State.cache_size(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.caches { n += c.size() }
+    n
+}
+
+// --- Forward -----------------------------------------------------------------------------------
+
+/// Takes in `tokens` after whatever came before, and leaves the last one's logits in `s.logits`; with `both`, for which
+/// there must be two tokens, the first one's and then the second one's, and [[State.undo]] may take back the second.
+pub fn forward(mut s: State, m: Model, tokens: [u32], both: bool) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError }
+    requires !both || tokens.len() == 2 && s.drafts
+{
+    let c = m.config
+    let dim = c.dim
+    if tokens.len() > s.room() { fail Error.ContextFull { pos: s.pos, more: tokens.len() } }
+    for t in tokens { if t.to_u64() >= c.vocab { fail Error.BadToken { token: t } } }
+    let done: u64 = 0
+    let n: u64 = 0
+    while done < tokens.len() {
+        n = std.num.min(tokens.len() - done, s.batch)
+        for t in 0..n { m.head().row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[done + t].to_u64()) }
+        s.set_turns(m, s.pos, n)
+        for l in 0..m.layers.len() {
+            let at = s.place[l]
+            let layer = m.layers[l]
+            match layer.mixer {
+                .Full(a) => attention(mut s, m, a, at, s.pos, n, true)?
+                .Linear(a) => linear(mut s, m, a, at, n, both)?
+            }
+            mlp(mut s, m, layer.mlp, n)?
+        }
+        if s.drafts { s.hold(m, tokens[done..done + n])? }
+        done += n
+        s.pos += n
+    }
+    if n == 0 { return }
+    let some: u64 = if both { 2 } else { 1 }
+    let _ = std.slice.copy_from(mut s.h[0..some * dim], s.x[(n - some) * dim..n * dim])
+    // Drafting has just normalized them, and keeps them last.
+    if s.drafts { let _ = std.slice.copy_from(mut s.h[0..some * dim], s.held[(s.held_count - some) * dim..s.held_count * dim]) } else {
+        for t in 0..some { rms_scale(mut s.h[t * dim..(t + 1) * dim], m.norm, c.eps) }
+    }
+    LinearBackend.mul(mut s.logits[0..some * c.vocab], m.head(), s.h[0..some * dim], some, mut s.scratch)?
+}
+
+/// Takes back the last token. The last pass must have been one for `both`.
+pub fn State.undo(mut s: State) requires s.drafts && s.pos >= 2 && s.held_count >= 2 {
+    s.pos -= 1
+    for m in mut s.memories { m.undo() }
+    // The caches needn't change: the next token takes the slot.
+    s.held_count -= 1
+    s.next.truncate(s.held_count - 1)
+}
+
+/// Works out how far each pair of a head turns at `n` positions.
+priv fn State.set_turns(mut s: State, m: Model, pos: u64, n: u64) {
+    let half = m.speeds.len()
+    for t in 0..n {
+        for i in 0..half {
+            let (sin, cos) = std.f64.sin_cos((pos + t).to_f64() * m.speeds[i])
+            s.turns[2 * t * half + i] = cos.to_f32()
+            s.turns[(2 * t + 1) * half + i] = sin.to_f32()
+        }
+    }
+}
+
+/// `h = norm(x)` for each of the `n` tokens.
+priv fn State.normalize(mut s: State, dim: u64, norm: [f32], eps: f32, n: u64) needs { std.tasks.Tasks } {
+    let x = s.x.view_of()
+    std.tasks.par_for_chunks_mut(mut s.h[0..n * dim], if n < 16 { n * dim } else { (n + 7) / 8 * dim }) { c, mut part =>
+        let from = c * ((n + 7) / 8) * dim
+        let _ = std.slice.copy_from(mut part, x[from..from + part.len()])
+        for t in 0..part.len() / dim { rms_scale(mut part[t * dim..(t + 1) * dim], norm, eps) }
+    }
+}
+
+priv fn linear(mut s: State, m: Model, w: Linear, at: u64, n: u64, keep: bool) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let (dim, width, mixed) = (c.dim, w.wide.rows, w.out.cols)
+    s.normalize(dim, w.norm, c.eps, n)
+    LinearBackend.mul(mut s.wide[0..n * width], w.wide.of(m.room), s.h[0..n * dim], n, mut s.scratch)?
+    qwen35.delta.run(mut s.mixed[0..n * mixed], mut s.memories[at], mut s.desk, w.cell, c.delta, s.h[0..n * dim], s.wide[0..n * width], n, keep)
+    LinearBackend.mul(mut s.delta[0..n * dim], w.out.of(m.room), s.mixed[0..n * mixed], n, mut s.scratch)?
+    add(mut s.x[0..n * dim], s.delta[0..n * dim])
+}
+
+/// Full attention at positions `pos..pos + n`, with cache `at`. Without `answer`, the tokens only leave their keys and
+/// values.
+priv fn attention(mut s: State, m: Model, w: Attention, at: u64, pos: u64, n: u64, answer: bool) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let (dim, d, width) = (c.dim, c.head_dim, w.wide.rows)
+    let (q, kv) = (c.heads * d, c.kv_heads * d)
+    s.normalize(dim, w.norm, c.eps, n)
+    LinearBackend.mul(mut s.wide[0..n * width], w.wide.of(m.room), s.h[0..n * dim], n, mut s.scratch)?
+    let (wide, turns) = (s.wide.view_of(), s.turns.view_of())
+    std.tasks.par_for_chunks_mut(mut s.turned[0..n * (q + kv)], if n < FEW { n * (q + kv) } else { q + kv }) { first, mut part =>
+        for i in 0..part.len() / (q + kv) {
+            let t = first + i
+            let turn = turns[t * c.turning..(t + 1) * c.turning]
+            for h in 0..c.heads + c.kv_heads {
+                let to = i * (q + kv) + h * d
+                let from = t * width + if h < c.heads { 2 * h * d } else { 2 * q + (h - c.heads) * d }
+                let _ = std.slice.copy_from(mut part[to..to + d], wide[from..from + d])
+                rms_scale(mut part[to..to + d], if h < c.heads { w.q_norm.view_of() } else { w.k_norm.view_of() }, c.eps)
+                rotate(mut part[to..to + d], turn)
+            }
+        }
+    }
+    for t in 0..n {
+        for h in 0..c.kv_heads {
+            let (k, v) = (t * (q + kv) + q + h * d, t * width + 2 * q + kv + h * d)
+            s.caches[at].put(h, pos + t, s.turned[k..k + d], s.wide[v..v + d])
+        }
+    }
+    if !answer { return }
+    qwen35.kv.attend(mut s.mixed[0..n * q], mut s.parts, s.turned[0..n * (q + kv)], q + kv, c.heads, s.caches[at], pos)
+    let gates = s.wide.view_of()
+    std.tasks.par_for_chunks_mut(mut s.mixed[0..n * q], if n < FEW { n * q } else { q }) { first, mut part =>
+        for i in 0..part.len() / d {
+            let g = (first + i / c.heads) * width + (2 * (i % c.heads) + 1) * d
+            open(mut part[i * d..(i + 1) * d], gates[g..g + d])
+        }
+    }
+    LinearBackend.mul(mut s.delta[0..n * dim], w.out.of(m.room), s.mixed[0..n * q], n, mut s.scratch)?
+    add(mut s.x[0..n * dim], s.delta[0..n * dim])
+}
+
+priv fn mlp(mut s: State, m: Model, w: Mlp, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let (dim, hidden) = (m.config.dim, m.config.hidden)
+    s.normalize(dim, w.norm, m.config.eps, n)
+    LinearBackend.mul(mut s.wide[0..2 * n * hidden], w.wide.of(m.room), s.h[0..n * dim], n, mut s.scratch)?
+    let wide = s.wide.view_of()
+    std.tasks.par_for_chunks_mut(mut s.mixed[0..n * hidden], if n < FEW { n * hidden } else { hidden }) { c, mut part =>
+        for i in 0..part.len() / hidden {
+            let at = 2 * (c + i) * hidden
+            gated(mut part[i * hidden..(i + 1) * hidden], wide[at..at + hidden], wide[at + hidden..at + 2 * hidden])
+        }
+    }
+    LinearBackend.mul(mut s.delta[0..n * dim], w.down.of(m.room), s.mixed[0..n * hidden], n, mut s.scratch)?
+    add(mut s.x[0..n * dim], s.delta[0..n * dim])
+}
+
+// --- Drafting ----------------------------------------------------------------------------------
+//
+// The MTP layer reads, at each position, what the model made of the token there together with the token that follows,
+// and answers with what the model will make of that next token.
+
+/// Keeps the hidden states of the pass that has just run over `tokens`, and gives the MTP layer those it has to take in.
+priv fn State.hold(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let (dim, n) = (m.config.dim, tokens.len())
+    // The first token follows the last state held, if it wasn't already told to a draft.
+    for i in (if s.held_count == 0 { 1u64 } else { 0 })..n { s.next.push(tokens[i]) }
+    let at = s.held_count
+    let _ = std.slice.copy_from(mut s.held[at * dim..(at + n) * dim], s.x[0..n * dim])
+    for t in at..at + n { rms_scale(mut s.held[t * dim..(t + 1) * dim], m.norm, m.config.eps) }
+    s.held_count += n
+    if s.held_count <= HOLD { return }
+    // The pass needs its own `x` no more: the head reads the held states.
+    let pairs = s.held_count - 1
+    let from: u64 = 0
+    while from < pairs {
+        let some = std.num.min(s.batch, pairs - from)
+        s.pair_up(m, from, some)?
+        if m.mtp is .Some(w) { attention(mut s, m, w.attention, s.caches.len() - 1, s.seen, some, false)? }
+        s.seen += some
+        from += some
+    }
+    for i in 0..dim { s.held[i] = s.held[pairs * dim + i] }
+    s.held_count = 1
+    s.next.clear()
+}
+
+/// Puts the MTP layer's input for `n` held pairs from the `from`th on into `x`.
+priv fn State.pair_up(mut s: State, m: Model, from: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let .Some(w) = m.mtp else { return }
+    let dim = m.config.dim
+    for t in 0..n {
+        let to = 2 * t * dim
+        m.head().row_floats(mut s.mixed[to..to + dim], s.next[from + t].to_u64())
+        rms_scale(mut s.mixed[to..to + dim], w.embed_norm, m.config.eps)
+        let _ = std.slice.copy_from(mut s.mixed[to + dim..to + 2 * dim], s.held[(from + t) * dim..(from + t + 1) * dim])
+        rms_scale(mut s.mixed[to + dim..to + 2 * dim], w.hidden_norm, m.config.eps)
+    }
+    LinearBackend.mul(mut s.x[0..n * dim], w.fc.of(m.room), s.mixed[0..2 * n * dim], n, mut s.scratch)?
+    s.set_turns(m, s.seen, n)
+}
+
+/// Guesses the token after `token`, which is about to be taken in. The state then expects a pass that starts with it.
+pub fn draft(mut s: State, m: Model, token: u32) -> u32 needs { LinearBackend, std.tasks.Tasks } fails { BackendError } requires s.drafts && s.held_count > 0 && m.can_draft() {
+    let .Some(w) = m.mtp else { return token }
+    let dim = m.config.dim
+    s.next.push(token)
+    let n = s.held_count
+    s.pair_up(m, 0, n)?
+    attention(mut s, m, w.attention, s.caches.len() - 1, s.seen, n, true)?
+    s.seen += n
+    s.held_count = 0
+    s.next.clear()
+    // Only the last pair's answer counts.
+    for i in 0..dim { s.x[i] = s.x[(n - 1) * dim + i] }
+    mlp(mut s, m, w.mlp, 1)?
+    let _ = std.slice.copy_from(mut s.h[0..dim], s.x[0..dim])
+    rms_scale(mut s.h[0..dim], w.norm, m.config.eps)
+    let rows = s.guess.len()
+    LinearBackend.mul(mut s.guess, m.head().top(rows), s.h[0..dim], 1, mut s.scratch)?
+    qwen35.sampler.best(s.guess)
+}
+
+// --- Vectors -----------------------------------------------------------------------------------
+
+/// `x *= w / sqrt(mean(x^2) + eps)`
+@overflow(wrap)
+priv fn rms_scale(mut x: [f32], w: [f32], eps: f32) requires x.len() == w.len() && x.len() > 0 && x.len() % 8 == 0 {
+    let inv = 1.0 / std.f32.sqrt(qwen35.delta.product(x, x) / x.len().to_f32() + eps)
+    for j in 0..x.len() { x[j] *= inv * w[j] }
+}
+
+@overflow(wrap)
+priv fn add(mut x: [f32], y: [f32]) requires x.len() == y.len() { for i in 0..x.len() { x[i] += y[i] } }
+
+/// Turns each pair of a head by its angle. `turn` holds the cosines, then the sines. Pairs are elements `i` and
+/// `i + n / 2` of the `n` that turn. The rest stays.
+@overflow(wrap)
+priv fn rotate(mut x: [f32], turn: [f32]) requires turn.len() <= x.len() && turn.len() % 2 == 0 {
+    let half = turn.len() / 2
+    for i in 0..half {
+        let (u, v, cos, sin) = (x[i], x[half + i], turn[i], turn[half + i])
+        x[i] = u * cos - v * sin
+        x[half + i] = u * sin + v * cos
+    }
+}
+
+/// `x *= sigmoid(gate)`
+@overflow(wrap)
+priv fn open(mut x: [f32], gate: [f32]) requires x.len() == gate.len() { for i in 0..x.len() { x[i] = x[i] / (1.0 + qwen35.kv.exp(-gate[i])) } }
+
+/// `silu(gate) up`
+@overflow(wrap)
+priv fn gated(mut out: [f32], gate: [f32], up: [f32]) requires out.len() == gate.len() && out.len() == up.len() {
+    for i in 0..out.len() { out[i] = gate[i] * up[i] / (1.0 + qwen35.kv.exp(-gate[i])) }
+}
+
+// --- The definition, for the checks ------------------------------------------------------------
+
+/// What [[Model.reference]] finds.
+pub struct Truth {
+    /// The last token's logits.
+    pub logits: Vec<f64>
+    /// The MTP head's logits for the token after `next`, over the whole vocabulary, if the model has that head.
+    pub guess: Vec<f64>
+}
+
+/// The logits after `tokens`, computed the plain way: the whole sequence at once through every layer, in `f64`, with no
+/// caches, batches or tables. Only the attention's keys and values are rounded, to the 16 bits the cache holds.
+pub fn Model.reference(m: Model, tokens: [u32], next: u32) -> Truth {
+    let c = m.config
+    let x: Vec<Vec<f64>> = [m.head().row_f64(t.to_u64()) for t in tokens]
+    for l in m.layers {
+        match l.mixer {
+            .Full(a) => m.whole_attention(mut x, a)
+            .Linear(a) => {
+                let h: Vec<Vec<f64>> = [normed(v, a.norm, c.eps) for v in x]
+                let wide: Vec<Vec<f64>> = [apply(a.wide.of(m.room), v) for v in h]
+                let mixed = qwen35.delta.reference(a.cell, c.delta, h, wide)
+                for t in 0..x.len() { add_f64(mut x[t], apply(a.out.of(m.room), mixed[t])) }
+            }
+        }
+        m.whole_mlp(mut x, l.mlp)
+    }
+    let hidden: Vec<Vec<f64>> = [normed(v, m.norm, c.eps) for v in x]
+    let logits = apply(m.head(), hidden[hidden.len() - 1])
+    let .Some(w) = m.mtp else { return Truth { logits: move logits, guess: [] } }
+    let y: Vec<Vec<f64>> = []
+    for t in 0..tokens.len() {
+        let pair = normed(m.head().row_f64((if t + 1 < tokens.len() { tokens[t + 1] } else { next }).to_u64()), w.embed_norm, c.eps)
+        pair.append_copy(normed(hidden[t], w.hidden_norm, c.eps))
+        y.push(apply(w.fc.of(m.room), pair))
+    }
+    m.whole_attention(mut y, w.attention)
+    m.whole_mlp(mut y, w.mlp)
+    Truth { logits: move logits, guess: apply(m.head(), normed(y[y.len() - 1], w.norm, c.eps)) }
+}
+
+priv fn Model.whole_attention(m: Model, mut x: Vec<Vec<f64>>, w: Attention) {
+    let c = m.config
+    let (d, share) = (c.head_dim, c.heads / c.kv_heads)
+    let (q, k): (Vec<Vec<f64>>, Vec<Vec<f64>>) = ([], [])
+    let wide: Vec<Vec<f64>> = [apply(w.wide.of(m.room), normed(v, w.norm, c.eps)) for v in x]
+    let keys = 2 * c.heads * d
+    let values = keys + c.kv_heads * d
+    for t in 0..x.len() {
+        let (qs, ks): (Vec<f64>, Vec<f64>) = ([], [])
+        for h in 0..c.heads { qs.append_copy(m.placed(wide[t], 2 * h * d, w.q_norm, t)) }
+        for h in 0..c.kv_heads { ks.append_copy(m.placed(wide[t], keys + h * d, w.k_norm, t)) }
+        q.push(move qs)
+        k.push([half(e) for e in ks])
+    }
+    for t in 0..x.len() {
+        let row: Vec<f64> = []
+        for h in 0..c.heads {
+            let from = h / share * d
+            let sum: f64 = 0.0
+            let mix: Vec<f64> = Vec.filled(d, 0.0)
+            for p in 0..t + 1 {
+                let dot: f64 = 0.0
+                for i in 0..d { dot += q[t][h * d + i] * k[p][from + i] }
+                let e = std.f64.exp(dot / std.f64.sqrt(d.to_f64()))
+                sum += e
+                for i in 0..d { mix[i] += e * half(wide[p][values + from + i]) }
+            }
+            for i in 0..d { row.push(mix[i] / sum / (1.0 + std.f64.exp(-wide[t][(2 * h + 1) * d + i]))) }
+        }
+        add_f64(mut x[t], apply(w.out.of(m.room), row))
+    }
+}
+
+priv fn half(x: f64) -> f64 { x.to_f32().to_f16().to_f32().to_f64() }
+
+/// The head of queries or keys that starts at `at`, normalized and turned to position `t`.
+priv fn Model.placed(m: Model, x: Vec<f64>, at: u64, norm: Vec<f32>, t: u64) -> Vec<f64> {
+    let e = normed(Vec.from_fn(norm.len()) { i => x[at + i] }, norm, m.config.eps)
+    let y = e.clone()
+    let half = m.speeds.len()
+    for i in 0..half {
+        let angle = t.to_f64() * m.speeds[i]
+        y[i] = e[i] * std.f64.cos(angle) - e[half + i] * std.f64.sin(angle)
+        y[half + i] = e[i] * std.f64.sin(angle) + e[half + i] * std.f64.cos(angle)
+    }
+    y
+}
+
+priv fn Model.whole_mlp(m: Model, mut x: Vec<Vec<f64>>, w: Mlp) {
+    let c = m.config
+    for v in mut x {
+        let wide = apply(w.wide.of(m.room), normed(v, w.norm, c.eps))
+        add_f64(mut v, apply(w.down.of(m.room), Vec.from_fn(c.hidden) { i => wide[i] / (1.0 + std.f64.exp(-wide[i])) * wide[c.hidden + i] }))
+    }
+}
+
+priv fn add_f64(mut x: Vec<f64>, y: Vec<f64>) { for i in 0..x.len() { x[i] += y[i] } }
+
+priv fn apply(w: qwen35.quant.Weight, x: Vec<f64>) -> Vec<f64> {
+    Vec.from_fn(w.rows) { r =>
+        let row = w.row_f64(r)
+        let s: f64 = 0.0
+        for i in 0..x.len() { s += row[i] * x[i] }
+        s
+    }
+}
+
+priv fn normed(x: Vec<f64>, w: Vec<f32>, eps: f32) -> Vec<f64> {
+    let sum: f64 = 0.0
+    for v in x { sum += v * v }
+    let inv = 1.0 / std.f64.sqrt(sum / x.len().to_f64() + eps.to_f64())
+    Vec.from_fn(x.len()) { i => x[i] * inv * w[i].to_f64() }
+}

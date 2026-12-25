@@ -1,0 +1,149 @@
+/// `--self-test`: the unit tests' claims again, in this build and on this machine, because `blood test` runs as
+/// x86-64 and never executes the NEON code or the NPU's. Then the kernels' speeds.
+namespace qwen35.selftest
+
+struct Report { failed: u64 = 0 }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn sci(x: f64) -> str { "${std.text.fmt_f64_fixed(x * 1.0e6, 3)}e-6" }
+priv fn percent(x: f64) -> str { "${std.text.fmt_f64_fixed(x * 100.0, 3)}%" }
+
+priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { r.failed += 1 }
+    say("  ${if ok { "PASS" } else { "FAIL" }}  $what")?
+}
+
+/// Prints every check, and returns the exit code. The NPU's are left out without the directory of its library.
+pub fn run(library: Option<str>) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, qwen35.memory.Win32, qwen35.memory.Copies, qwen35.npu.Win32, qwen35.npu.Abi, qwen35.npu.Calls }
+    fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError, qwen35.safetensors.Error, qwen35.memory.NoPages, qwen35.npu.Error }
+{
+    let r = Report {}
+    say("qwen35 self-test, ${std.tasks.Tasks.width()} threads")?
+    r.check("memory: Win32 structures line up", qwen35.memory.self_check())?
+    r.check("tokenizer: merges, finds added tokens and guards control tokens", qwen35.tokenizer.self_check())?
+    r.check("sampler: draws follow temperature, top-k and top-p", qwen35.sampler.self_check())?
+
+    say("\nKernels, against their definitions in f64")?
+    for f in [qwen35.quant.Form.Q8_0, .BF16] {
+        let e = qwen35.quant.errors(f)
+        r.check("${f.name()}: dot products within ${sci(e.kernel)}; whole products within ${percent(e.products)} rms${if f == .Q8_0 { ", from 8-bit activations; weights within ${std.text.fmt_f64_fixed(e.steps, 3)} steps" } else { "" }}; ${e.apart} bits' difference between batched and single", e.ok(f))?
+    }
+    r.check("exp is within 3e-7", qwen35.kv.check_exp())?
+    for f in [qwen35.kv.Format.F16, .Q8] {
+        let (e, apart) = qwen35.kv.attention_error(f)
+        r.check("attention, ${f.name()} cache: within ${sci(e)}; $apart values differ when tokens come one or two at a time", e < f.tolerance() && apart == 0)?
+    }
+    let (e, apart) = qwen35.delta.errors()
+    r.check("gated DeltaNet: within ${sci(e)}; $apart values differ when tokens come singly or a wrong one is taken back", e < 2.0e-5 && apart == 0)?
+
+    say("\nA whole model with random weights: logits against a plain f64 implementation")?
+    for f in [qwen35.quant.Form.Q8_0, .BF16] {
+        for seed in [7u64, 8] {
+            let e = qwen35.tiny.errors(f, seed)?
+            r.check("${f.name()}, seed $seed: ${sci(e.structure)} with exact products, ${percent(e.kernels)} with the kernels; MTP head ${sci(e.guess)}; q8 cache ${percent(e.q8_cache)}; ${e.batching} logits differ by batch size, ${e.undoing} after tokens were taken back", e.ok())?
+        }
+    }
+    provide { qwen35.model.LinearBackend.CpuPool } {
+        let d = qwen35.tiny.drafting()?
+        r.check("drafts: ${d.unlike} tokens differ from those without, greedy or sampled, with ${d.right} of ${d.guesses} guesses right", d.unlike == 0 && d.right > 30 && d.right < d.guesses)?
+        for f in [qwen35.kv.Format.F16, .Q8] {
+            let n = qwen35.tiny.allocations(f)?
+            r.check("${f.name()} cache: $n heap allocations in the forward passes, drafts among them", n == 0)?
+        }
+    }
+
+    say("\nHexagon NPU's matrix unit (HMX), --backend tri")?
+    if library is .Some(dir) {
+        say("  from $dir")?
+        check_npu(mut r)?
+    } else { say("  SKIP  no ${qwen35.npu.SKEL} in the usual places; --dsp-dir names another")? }
+
+    say("\nCPU speed over 128 MiB of Q8_0, more than the caches hold")?
+    speeds()?
+    say(if r.failed == 0 { "\nAll checks passed." } else { "\n${r.failed} checks FAILED." })?
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+priv fn speeds() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cols: u64 = 1024
+    let rows: u64 = 123_361
+    let data = Vec.zeroed_u8(rows * 1088)
+    let seed: u64 = 1
+    std.tasks.par_for_chunks_mut(mut data, 1088) { i, mut row => for j in 0..row.len() { row[j] = ((i * 31 + j * 7) % 60).to_u8() } }
+    let w = qwen35.quant.Weight { form: .Q8_0, rows, cols, data: data.view_of() }
+    for n in [1u64, 2, 32] {
+        let s = qwen35.quant.Scratch.new(n, cols, n * rows)
+        let x = qwen35.quant.random_floats(mut seed, n * cols, 1.0)
+        let out: Vec<f32> = Vec.filled(n * rows, 0.0)
+        let best: u64 = std.u64.MAX
+        for _ in 0..8u64 {
+            let start = std.perf.now_ns()
+            qwen35.quant.mul(mut out, w, x, n, mut s)
+            best = std.num.min(best, std.perf.now_ns() - start)
+        }
+        let g = 1.0 / best.to_f64()
+        say("  $n vectors at once: ${std.text.fmt_f64_fixed(data.len().to_f64() * g, 1)} GB/s of weights, ${std.text.fmt_f64_fixed((n * rows * cols).to_f64() * g, 1)} G multiply-adds/s")?
+    }
+}
+
+priv fn check_npu(mut r: Report)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, qwen35.memory.Win32, qwen35.memory.Copies, qwen35.npu.Win32, qwen35.npu.Abi, qwen35.npu.Calls }
+    fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError, qwen35.safetensors.Error, qwen35.memory.NoPages, qwen35.npu.Error }
+{
+    for cols in [256u64, 2048] {
+        let rows: u64 = 523
+        let seed = 33 + cols
+        let q = qwen35.quant.quantize_all(qwen35.quant.random_brain(mut seed, rows * cols, 1.0), rows)
+        let t = qwen35.tri.Tri.open(q.len(), rows, cols)?
+        defer qwen35.tri.Tri.close(move t)
+        qwen35.memory.Copies.copy_bytes_out(t.room_at, q, q.len())
+        let cell = qwen35.memory.alloc_pages(4096)?
+        defer qwen35.memory.free_pages(cell)
+        let slot = qwen35.quant.Slot { form: .Q8_0, rows, cols, at: 0 }
+        t.work.warm([slot])?
+        let w = slot.of(qwen35.memory.bytes_at(cell, t.room_at, q.len()))
+        let s = qwen35.quant.Scratch.new(qwen35.tri.BATCH, cols, qwen35.tri.BATCH * rows)
+        let (error, few, bad, allocs) = (0.0f64, 0.0f64, 0u64, 0u64)
+        for n in [1u64, 15, 16, 17, 33, 128] {
+            let x = qwen35.quant.random_floats(mut seed, n * cols, 2.0)
+            let out: Vec<f32> = Vec.filled(n * rows, std.f32.NAN)
+            let before = std.perf.heap_allocs()
+            t.work.mul(mut out, w, x, n, mut s)
+            allocs += std.perf.heap_allocs() - before
+            for v in out { if !(std.f32.abs(v) < 1.0e30) { bad += 1 } }
+            let e = qwen35.quant.rms_error(out, w, x, n)
+            if n < qwen35.tri.FROM { few = std.f64.max(few, e) } else { error = std.f64.max(error, e) }
+        }
+        let (products, failed) = t.work.count()
+        r.check("$rows x $cols: 16 to 128 vectors within ${percent(error)} rms of f64, fewer, on the CPU, within ${percent(few)}; $bad not finite, $failed failures, $allocs heap allocations", error < 0.01 && few < 0.01 && bad == 0 && failed == 0 && products == 4 && allocs == 0)?
+    }
+    let c = qwen35.model.Config.parse(qwen35.tiny.config_json())?
+    let (layers, head) = qwen35.model.sizes_of(c, .Q8_0, true)
+    let (rows, cols) = qwen35.model.extent(c, true)
+    let t = qwen35.tri.Tri.open(layers, rows, cols)?
+    defer qwen35.tri.Tri.close(move t)
+    let pages = qwen35.memory.alloc_pages(4096 + head)?
+    defer qwen35.memory.free_pages(pages)
+    let d = qwen35.tiny.file(7)
+    let m = qwen35.model.Model.load(move c, qwen35.safetensors.parse(d)?, d, .Q8_0, true, qwen35.memory.bytes_at(pages, t.room_at, layers), qwen35.memory.bytes_at(pages, pages + 4096, head))?
+    t.work.warm(m.matrices())?
+    let tokens: Vec<u32> = Vec.from_fn(qwen35.tri.BATCH + 40) { i => ((i * 37 + i * i * 5) % qwen35.tiny.VOCAB).to_u32() }
+    let want = m.reference(tokens, 3)
+    let (logits, allocs) = on_npu(t.work, m, tokens)?
+    let error = qwen35.tiny.spread(want.logits, logits)
+    let (products, failed) = t.work.count()
+    r.check("a small model: a prompt of ${tokens.len()} tokens within ${percent(error)} of f64; $failed of $products products failed, $allocs heap allocations", error < 0.08 && failed == 0 && products > 40 && allocs == 0)?
+}
+
+priv fn on_npu(w: view qwen35.tri.Work, m: qwen35.model.Model, tokens: [u32]) -> (Vec<f32>, u64)
+    needs { qwen35.npu.Calls, qwen35.memory.Copies, qwen35.memory.Win32, std.Unsafe, std.tasks.Tasks } fails { qwen35.model.Error, qwen35.model.BackendError }
+{
+    provide { qwen35.tri.LinearBackend.Tri(w) } {
+        let s = qwen35.model.State.new(m, 512, qwen35.tri.BATCH, .F16, true)
+        let before = std.perf.heap_allocs()
+        qwen35.model.forward(mut s, m, tokens, false)?
+        let allocs = std.perf.heap_allocs() - before
+        (s.logits[0..qwen35.tiny.VOCAB].to_vec(), allocs)
+    }
+}

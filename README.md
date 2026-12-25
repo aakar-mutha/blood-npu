@@ -36,7 +36,18 @@ Every byte of host memory, thread scheduling, Winsock2 networking, SPIR-V shader
 | **4-loop decode (plain → `--speculate`, cool)** | 9.26 → **11.58 tok/s** | 7.99 → **11.60–11.95 tok/s** | **90–94% draft acceptance**, bit-exact greedy |
 | **1-loop decode (cool)** | **21.15 tok/s** | 18.3 tok/s | Peak RAM **4.46–5.20 GB** |
 
-### 3. Universal Pure-Blood GGUF Runner (`gguf_runner/`)
+### 3. `inclusionAI/Uni-Merge-Qwen3.5-0.8B` (Gated DeltaNet + Full Attn + MTP, 256K KV, `qwen35/`)
+- **Architecture:** 18 × Gated DeltaNet linear-attention layers (`O(1)` 20.6 MB recurrent state) + 6 × full-attention layers (`8 Q / 2 KV × 256`, partial RoPE `0.25`, output gate) + 1 built-in MTP speculative head, quantized on-the-fly from BF16 → `Q8_0` in `0.6–0.8 s` (`0.88–0.92 GB` resident RAM, **0 heap allocs** in forward).
+- **Exactness:** `' Paris'` logit `14.9374` (`--bf16`) vs HuggingFace PyTorch `f32` `14.9374` (exact match to 4 decimal places!), `14.9497` (`Q8_0`); 337-token top logit `19.3563` on HMX vs `19.3723` HF; greedy & sampled `--mtp` output is **byte-identical** to normal decoding.
+
+| Benchmark (Live `Uni-Merge-Qwen3.5-0.8B`) | CPU (`Q8_0`) | HMX `tri` | Notes |
+|---|---:|---:|---|
+| **1,067-token prefill (`--prefix-bench`)** | 753 tok/s (`1.42 s`) | **931 tok/s (`1.15 s`)** | Turn-2 cached **`0.056 s` (56 ms!)**, recall PASS |
+| **Decode — Code (`--mtp`, 93% acceptance)** | 79 → **110 tok/s** | **110 tok/s** | Byte-identical output, 0 extra model files |
+| **Decode — Prose (`--mtp`, 55% acceptance)** | 80 → **91 tok/s** | **91 tok/s** | 32K needle recall verified (`PASS`) |
+| **256K KV cache (`--ctx 262144`)** | 3.22 GB `f16` / **1.64 GB `q8`** | **0.92 GB** resident at 1K tok | Demand-paged on Windows |
+
+### 4. Universal Pure-Blood GGUF Runner (`gguf_runner/`)
 Supports standard Hugging Face GGUF architectures (**Llama-3, Qwen3 with QK-norm, Qwen2.5 with QKV bias, Mistral, Gemma 1–3**) and K-quants (**`Q4_K_M`, `Q6_K`, `Q5_K`, `Q8_0`, `Q4_0`**) with GGUF-embedded BPE/SentencePiece tokenization, 128K `f16`/`q8` KV cache, Adreno Vulkan SPIR-V GPU, and Hexagon HMX prefill (`OP_HMX_Q4_K` + `OP_HMX_Q8_0`):
 
 | Real HF GGUF Model (~650-token prompt) | CPU Prefill / Decode | HMX `tri` (`0,100`) Prefill / Decode | Speedup |
@@ -81,6 +92,7 @@ Puli `gate_proj + up_proj` (`39,936 × 6,656`, `72.8 MB` cold L2, median of 35 i
 | [`web_ui/`](web_ui/) | Single-file 65 KB zero-dependency offline Chat & Live Hardware Telemetry UI served directly by `blood_infer` on `GET /` |
 | [`puli/`](puli/) | 100% pure-Blood 52-layer `Loyal-Puli-1.5-30B` runner (128K `f16`/`q8` KV cache, `--chat`/`--prefix-bench`, CPU + Adreno GPU + Hexagon HMX `--backend tri`) |
 | [`dory2/`](dory2/) | 100% pure-Blood `Dory2.0-4B` looped GDP runner (`--loops 1..4`, self-speculative `--speculate`, `--chat`/`--prefix-bench`, CPU + GPU + Hexagon HMX `--backend tri`) |
+| [`qwen35/`](qwen35/) | 100% pure-Blood `Qwen3.5` runner (Gated DeltaNet + Partial-RoPE + output-gated attention, 256K `f16`/`q8` KV, on-the-fly `Q8_0`, Hexagon HMX `--backend tri`, built-in `--mtp` speculative decoding) |
 | [`gguf_runner/`](gguf_runner/) | Universal pure-Blood GGUF runner (`Q4_K_M`, `Q6_K`, `Q5_K`, `Q8_0`, `Q4_0`, Llama-3 / Qwen3 / Qwen2.5 / Mistral / Gemma 1–3, GGUF tokenizer, CPU + GPU + Hexagon HMX `--backend tri`) |
 | [`dsp_hmx/`](dsp_hmx/) | Clean-room Hexagon v73 **HMX Tensor Core** skel (`46.4 TOPS INT8`, `11.7 TFLOP/s FP16`, native Puli/`Q8_0`/`Q4_K` HMX prefill kernels) & pure-Blood `hmx_probe` |
 | [`dsp/`](dsp/) | Clean-room Hexagon v73 4×-HVX + DDR→VTCM DMA skel (`libblood_htp_v73.so`) & `ABI.md` |
@@ -100,18 +112,19 @@ $env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;C:\Program Files\LLVM\bin;$env
 $env:BLOOD_CPU = "oryon-1"
 
 # Build all engines (use --lto thin for peak CPU kernel inlining)
-foreach ($pkg in @("puli", "dory2", "gguf_runner", "blood_infer")) {
+foreach ($pkg in @("puli", "dory2", "qwen35", "gguf_runner", "blood_infer")) {
     Push-Location $pkg
     blood build --target windows-arm64 --release --lto thin -o "$pkg.exe"
     Pop-Location
 }
 
 # Launch unified OpenAI HTTP/SSE server + Web UI at http://127.0.0.1:8080/
-.\blood_infer\blood_infer.exe serve --port 8080 --warm
+.\blood_infer\blood_infer.exe serve --port 8080 --warm --backend tri --ctx 131072 --kv-quant q8 --loops 4 --speculate
 
 # Or run models directly with Hexagon HMX prefill:
 .\puli\puli.exe --model ..\models\Loyal-Puli-1.5-30B --backend tri --ctx 131072 --kv-quant q8 --chat
 .\dory2\dory2.exe --model ..\models\Dory2.0-4B\Dory2.0-4B-Q8_0.gguf --backend tri --loops 4 --speculate --chat
+.\qwen35\qwen35.exe --model ..\models\Uni-Merge-Qwen3.5-0.8B --backend tri --mtp --chat
 .\gguf_runner\gguf_runner.exe --model path\to\model.gguf --backend tri --chat
 ```
 

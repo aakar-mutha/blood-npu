@@ -1,0 +1,459 @@
+/// Matrix products over `Q8_0` and `BF16` rows, and the quantizer that makes the one from the other.
+///
+/// A `Q8_0` block is an `f16` scale and 32 `i8`: 34 bytes. Activations are quantized on the fly to `i8`, 32 to a
+/// scale, and meet the weights in `SDOT`. A batch goes over a few rows of weights at a time, which the nearest cache
+/// holds, with four vectors after four: a prompt costs far fewer trips to memory than its tokens would one by one, and
+/// gives the very same bits.
+namespace qwen35.quant
+
+/// Values of a block, and its bytes.
+pub const BLOCK: u64 = 32
+const SIZE: u64 = 34
+
+@derive(Copy, Eq, Show)
+pub enum Form { Q8_0, BF16 }
+
+pub fn Form.name(f: Form) -> str { match f { .Q8_0 => "Q8_0", .BF16 => "BF16" } }
+/// Bytes of a row of `cols` values.
+pub fn Form.row_bytes(f: Form, cols: u64) -> u64 { match f { .Q8_0 => cols / BLOCK * SIZE, .BF16 => 2 * cols } }
+
+/// Where a matrix starts in some memory.
+@derive(Copy)
+pub struct Slot {
+    pub form: Form
+    pub rows: u64
+    pub cols: u64
+    pub at: u64
+}
+
+pub fn Slot.of(s: Slot, room: [u8]) -> Weight from { room } { Weight { form: s.form, rows: s.rows, cols: s.cols, data: room[s.at..s.at + s.rows * s.form.row_bytes(s.cols)] } }
+
+/// A matrix, row after row.
+@derive(Copy)
+pub struct Weight {
+    pub form: Form
+    pub rows: u64
+    pub cols: u64
+    pub data: [u8]
+}
+
+pub fn Weight.row(w: Weight, r: u64) -> [u8] {
+    let n = w.form.row_bytes(w.cols)
+    w.data[r * n..(r + 1) * n]
+}
+
+/// The first `rows` rows.
+pub fn Weight.top(w: Weight, rows: u64) -> Weight from { w } { Weight { form: w.form, rows, cols: w.cols, data: w.data[0..rows * w.form.row_bytes(w.cols)] } }
+
+@inline(always) @overflow(wrap)
+priv fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits(std.bytes.load_u16_le(b, at)).to_f32() }
+
+/// Value `i` of a row of `BF16`.
+@inline(always)
+priv fn brain_at(row: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u16_le(row, 2 * i).to_u32() << 16) }
+
+/// Writes row `r` as floats.
+@overflow(wrap)
+pub fn Weight.row_floats(w: Weight, mut out: [f32], r: u64) requires out.len() == w.cols {
+    let b = w.row(r)
+    if w.form == .BF16 {
+        for i in 0..out.len() { out[i] = brain_at(b, i) }
+        return
+    }
+    for i in 0..out.len() / BLOCK {
+        let k = b[i * SIZE..(i + 1) * SIZE]
+        let scale = half_at(k, 0)
+        for e in 0..BLOCK { out[i * BLOCK + e] = k[2 + e].to_i8().to_f32() * scale }
+    }
+}
+
+// --- Quantizing weights ------------------------------------------------------------------------
+
+/// The widest row that [[quantize_row]] takes.
+pub const MOST_COLS: u64 = 8192
+
+/// Rewrites a row of `BF16` as `Q8_0`. The scale takes the block's largest value to 127, and is rounded to `f16`
+/// before the values are divided by it, so that its rounding costs nothing.
+@overflow(wrap)
+pub fn quantize_row(mut out: [u8], row: [u8]) requires row.len() % 64 == 0 && out.len() == row.len() / 64 * SIZE {
+    let x: [f32; 32] = [0.0; 32]
+    for b in 0..row.len() / 64 {
+        let src = row[b * 64..(b + 1) * 64]
+        for i in 0..32u64 { x[i] = brain_at(src, i) }
+        let to = b * SIZE
+        let half = (peak_abs(x) / 127.0).to_f16()
+        let scale = half.to_f32()
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 }
+        let bits = half.to_bits()
+        out[to] = bits.to_u8()
+        out[to + 1] = (bits >> 8).to_u8()
+        for i in 0..32u64 { out[to + 2 + i] = (std.f32.min(std.f32.max(x[i] * inv, -127.0), 127.0) + 12_582_912.0).to_bits().to_u8() }
+    }
+}
+
+// --- Activations -------------------------------------------------------------------------------
+
+/// Vectors that go through the kernels together.
+const LANES: u64 = 4
+
+/// Up to [[LANES]] quantized vectors. The scale of vector `v`'s block `i` is `scale[4 i + v]`, and its codes are among
+/// the 128 at `q[128 i..]`: four of a full set take turns, four codes each, and fewer lie one after another.
+struct ActBuf {
+    q: Vec<u8>
+    scale: Vec<f32>
+}
+
+/// Room for `cols` values.
+priv fn ActBuf.new(cols: u64) -> ActBuf {
+    let blocks = (cols + 31) / 32
+    ActBuf { q: Vec.zeroed_u8(blocks * LANES * BLOCK), scale: Vec.filled(blocks * LANES, 0.0) }
+}
+
+/// Makes `x` vector `v`, of a full set or not.
+@overflow(wrap)
+priv fn ActBuf.fill(mut a: ActBuf, v: u64, full: bool, x: [f32]) requires x.len() % BLOCK == 0 && v < LANES && a.q.len() >= x.len() * LANES && a.scale.len() >= x.len() / 8 {
+    let codes: [u8; 32] = [0; 32]
+    for b in 0..x.len() / BLOCK {
+        let src = x[b * BLOCK..(b + 1) * BLOCK]
+        let peak = peak_abs(src)
+        // Too small to divide by: all zeros.
+        let (scale, inv) = if peak > 1.0e-30 { (peak / 127.0, 127.0 / peak) } else { (0.0f32, 0.0f32) }
+        a.scale[b * LANES + v] = scale
+        round_all(mut codes, src, inv)
+        if full {
+            for g in 0..8u64 { std.bytes.store_u32_le_slice(mut a.q, b * 128 + g * 16 + v * 4, std.bytes.load_u32_le(codes, g * 4)) }
+        } else { let _ = std.slice.copy_from(mut a.q[b * 128 + v * BLOCK..b * 128 + (v + 1) * BLOCK], codes) }
+    }
+}
+
+/// `x inv`, to the nearest integers. For `|x| <= 127`, adding 1.5 * 2^23 leaves it in the low mantissa bits.
+@inline @overflow(wrap)
+priv fn round_all(mut q: [u8], x: [f32], inv: f32) requires q.len() == 32 && x.len() == 32 {
+    for i in 0..32u64 { q[i] = (x[i] * inv + 12_582_912.0).to_bits().to_u8() }
+}
+
+@inline @overflow(wrap)
+priv fn peak_abs(x: [f32]) -> f32 requires x.len() == 32 {
+    let m = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, 0))
+    let i: u64 = 8
+    while i < 32 {
+        m = std.simd.f32x8.max(m, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i)))
+        i += 8
+    }
+    std.simd.f32x8.reduce_max(m)
+}
+
+// --- Row kernels -------------------------------------------------------------------------------
+//
+// A batch adds in the same order as a single vector, so both give the very same bits.
+
+/// The lanes added in pairs. `reduce_add` adds them strictly one after another, which costs several times the latency.
+@inline(always)
+pub fn sum4(v: simd<f32, 4>) -> f32 {
+    let a = v.to_array()
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+@inline(always)
+pub fn sum8(v: simd<f32, 8>) -> f32 {
+    let a = v.to_array()
+    ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))
+}
+
+// A block's products are added up as integers, then scaled, then added to the blocks before it, whatever the batch.
+
+/// Lane `i`'s four codes, four times over. With `SDOT` it makes one instruction.
+@inline(always)
+priv fn four_codes(w: simd<i32, 4>, i: u64) -> simd<i8, 16> {
+    let same: [u8; 16] = [0; 16]
+    std.simd.i32x4.store(std.simd.i32x4.splat(std.simd.i32x4.lane(w, i)), mut same, 0)
+    std.simd.i8x16.load(same, 0)
+}
+
+/// Adds the block at `row[k..]` against those of four vectors at `q[at..]`, whose scales are `by`. Each lane sums one
+/// vector's products, so nothing needs adding up across lanes. That, like converting, runs at a quarter of `SDOT`'s
+/// speed on Oryon.
+@inline(always) @overflow(wrap)
+priv fn meet(acc: simd<f32, 4>, row: [u8], k: u64, q: [u8], at: u64, by: simd<f32, 4>) -> simd<f32, 4> {
+    let (lo, hi) = (std.simd.i32x4.load(row, k + 2), std.simd.i32x4.load(row, k + 18))
+    let s = std.simd.i32x4.splat(0)
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at), four_codes(lo, 0))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 16), four_codes(lo, 1))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 32), four_codes(lo, 2))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 48), four_codes(lo, 3))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 64), four_codes(hi, 0))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 80), four_codes(hi, 1))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 96), four_codes(hi, 2))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(q, at + 112), four_codes(hi, 3))
+    std.simd.f32x4.fma(s.to_f32(), by * std.simd.f32x4.splat(half_at(row, k)), acc)
+}
+
+/// Four rows against a full set: `[row][vector]`. Measured, four rows at once run twice as fast as one or two.
+@overflow(wrap)
+priv fn four_by_four(mut out: [f32], r0: [u8], r1: [u8], r2: [u8], r3: [u8], a: ActBuf, blocks: u64)
+    requires out.len() == 16 && r0.len() >= blocks * SIZE && r1.len() >= blocks * SIZE && r2.len() >= blocks * SIZE && r3.len() >= blocks * SIZE && a.q.len() >= 128 * blocks && a.scale.len() >= 4 * blocks
+{
+    let (q, scale) = (a.q.view_of(), a.scale.view_of())
+    let zero = std.simd.f32x4.splat(0.0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    for i in 0..blocks {
+        let (at, k) = (i * 128, i * SIZE)
+        let by = std.simd.f32x4.load_slice(scale, i * 4)
+        s0 = meet(s0, r0, k, q, at, by)
+        s1 = meet(s1, r1, k, q, at, by)
+        s2 = meet(s2, r2, k, q, at, by)
+        s3 = meet(s3, r3, k, q, at, by)
+    }
+    std.simd.f32x4.store_slice(s0, mut out, 0)
+    std.simd.f32x4.store_slice(s1, mut out, 4)
+    std.simd.f32x4.store_slice(s2, mut out, 8)
+    std.simd.f32x4.store_slice(s3, mut out, 12)
+}
+
+/// A row against vector `v` of a set that isn't full.
+@overflow(wrap)
+priv fn dot(row: [u8], a: ActBuf, v: u64, blocks: u64) -> f32 requires row.len() >= blocks * SIZE && a.q.len() >= 128 * blocks && a.scale.len() >= 4 * blocks && v < 4 {
+    let (q, scale) = (a.q.view_of(), a.scale.view_of())
+    let s: f32 = 0.0
+    for i in 0..blocks {
+        let (at, k) = (i * 128 + v * 32, i * SIZE)
+        let half = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), std.simd.i8x16.load(row, k + 2), std.simd.i8x16.load(q, at))
+        s = std.f32.fma(std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(half, std.simd.i8x16.load(row, k + 18), std.simd.i8x16.load(q, at + 16))).to_f32(), scale[i * 4 + v] * half_at(row, k), s)
+    }
+    s
+}
+
+/// A row of `BF16` against the unquantized vector.
+@overflow(wrap)
+priv fn dot_brain(row: [u8], x: [f32]) -> f32 requires x.len() % 8 == 0 {
+    let lanes: [f32; 8] = [0.0; 8]
+    let i: u64 = 0
+    while i < x.len() {
+        for l in 0..8u64 { lanes[l] = std.f32.fma(brain_at(row, i + l), x[i + l], lanes[l]) }
+        i += 8
+    }
+    let s: f32 = 0.0
+    for l in lanes { s += l }
+    s
+}
+
+/// Rows that go past all vectors before the next ones do. The nearest cache holds them.
+const TILE: u64 = 16
+
+/// Rows `first..` against each of `n` activations, into `out` as `[n, rows]`.
+@overflow(wrap)
+priv fn Weight.dots(w: Weight, mut out: [f32], first: u64, acts: [ActBuf], x: [f32], n: u64) {
+    let c = w.cols
+    let rows = out.len() / n
+    if w.form == .BF16 {
+        for i in 0..rows {
+            let row = w.row(first + i)
+            for t in 0..n { out[t * rows + i] = dot_brain(row, x[t * c..(t + 1) * c]) }
+        }
+        return
+    }
+    let blocks = c / BLOCK
+    let some: [f32; 16] = [0.0; 16]
+    let from: u64 = 0
+    while from < rows {
+        let end = std.num.min(from + TILE, rows)
+        for g in 0..n / LANES {
+            let i = from
+            while i < end {
+                // The last row stands in for those that a short tile lacks.
+                four_by_four(mut some, w.row(first + i), w.row(first + std.num.min(i + 1, end - 1)), w.row(first + std.num.min(i + 2, end - 1)), w.row(first + std.num.min(i + 3, end - 1)), acts[g], blocks)
+                for t in 0..LANES { for r in 0..std.num.min(end - i, 4) { out[(g * LANES + t) * rows + i + r] = some[r * LANES + t] } }
+                i += 4
+            }
+        }
+        for i in from..end {
+            let row = w.row(first + i)
+            for t in n / LANES * LANES..n { out[t * rows + i] = dot(row, acts[t / LANES], t % LANES, blocks) }
+        }
+        from = end
+    }
+}
+
+// --- Threaded products -------------------------------------------------------------------------
+
+/// Working memory for [[mul]], allocated once.
+pub struct Scratch {
+    acts: Vec<ActBuf>
+    rows: Vec<f32>
+}
+
+/// Room for `n` activations of `cols` values, and `cells` outputs in all.
+pub fn Scratch.new(n: u64, cols: u64, cells: u64) -> Scratch { Scratch { acts: Vec.from_fn((n + LANES - 1) / LANES) { _ => ActBuf.new(cols) }, rows: Vec.filled(cells, 0.0) } }
+
+/// Bytes [[Scratch.new]] takes.
+pub fn scratch_size(n: u64, cols: u64, cells: u64) -> u64 { (n + LANES - 1) / LANES * LANES * ((cols + 31) / 32) * 36 + 4 * cells }
+
+/// Chunks per worker. More than one lets fast threads take work from slow ones.
+const PAR_SPLIT: u64 = 4
+/// Bytes of weights below which waking the pool costs more than it saves.
+const PAR_MIN: u64 = 1 << 17
+
+/// Multiplies `w` by the `n` vectors in `x`, on the task pool. The outputs are `[n, rows]`.
+@overflow(wrap)
+pub fn mul(mut out: [f32], w: Weight, x: [f32], n: u64, mut s: Scratch) needs { std.tasks.Tasks } requires n > 0 && x.len() == n * w.cols && out.len() == n * w.rows {
+    let (rows, cols) = (w.rows, w.cols)
+    if w.form == .Q8_0 {
+        std.tasks.par_for_chunks_mut(mut s.acts[0..(n + LANES - 1) / LANES], 1) { g, mut part =>
+            for t in g * LANES..std.num.min((g + 1) * LANES, n) { part[0].fill(t % LANES, (g + 1) * LANES <= n, x[t * cols..(t + 1) * cols]) }
+        }
+    }
+    let share = std.num.max(rows / (std.tasks.Tasks.width() * PAR_SPLIT), 1)
+    let chunk = if w.data.len() * n < PAR_MIN { rows } else if n < LANES { share } else { std.num.max(share / TILE, 1) * TILE }
+    let acts = s.acts.view_of()
+    if n == 1 {
+        std.tasks.par_for_chunks_mut(mut out, chunk) { c, mut part => w.dots(mut part, c * chunk, acts, x, 1) }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut s.rows[0..rows * n], chunk * n) { c, mut part => w.dots(mut part, c * chunk, acts, x, n) }
+    // Each task left its rows as `[n, rows]`, so every output now lies in long runs.
+    let src = s.rows.view_of()[0..rows * n]
+    std.tasks.par_for_chunks_mut(mut out, (if n * rows < 16384 { n } else { std.num.max(n / 32, 1) }) * rows) { c, mut part =>
+        let first = c * (if n * rows < 16384 { n } else { std.num.max(n / 32, 1) })
+        for t in 0..part.len() / rows {
+            let from: u64 = 0
+            while from < rows {
+                let some = std.num.min(chunk, rows - from)
+                let at = from * n + (first + t) * some
+                let _ = std.slice.copy_from(mut part[t * rows + from..t * rows + from + some], src[at..at + some])
+                from += some
+            }
+        }
+    }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// Row `r` in `f64`, element by element from the format's definition.
+pub fn Weight.row_f64(w: Weight, r: u64) -> Vec<f64> {
+    let b = w.row(r)
+    Vec.from_fn(w.cols) { i =>
+        if w.form == .BF16 { brain_at(b, i).to_f64() } else {
+            let k = b[i / BLOCK * SIZE..(i / BLOCK + 1) * SIZE]
+            half_at(k, 0).to_f64() * k[2 + i % BLOCK].to_i8().to_f64()
+        }
+    }
+}
+
+/// SplitMix64.
+@overflow(wrap)
+pub fn next_u64(mut s: u64) -> u64 {
+    s += 0x9e37_79b9_7f4a_7c15
+    let z = (s ^ (s >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Between -1 and 1.
+pub fn next_unit(mut s: u64) -> f32 { (next_u64(mut s) >> 40).to_f32() / 8388608.0 - 1.0 }
+
+/// `n` values between `-size` and `size`.
+pub fn random_floats(mut s: u64, n: u64, size: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(next_unit(mut s) * size) }
+    out
+}
+
+/// `n` random values up to `size`, as `BF16`.
+pub fn random_brain(mut s: u64, n: u64, size: f32) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(2 * n)
+    for _ in 0..n { out.push_u16_le(((next_unit(mut s) * size).to_bits() >> 16).to_u16()) }
+    out
+}
+
+/// `rows` rows of `BF16`, quantized.
+pub fn quantize_all(brain: [u8], rows: u64) -> Vec<u8> {
+    let each = brain.len() / rows
+    let size = each / 64 * SIZE
+    let out = Vec.zeroed_u8(rows * size)
+    for r in 0..rows { quantize_row(mut out[r * size..(r + 1) * size], brain[r * each..(r + 1) * each]) }
+    out
+}
+
+/// The root-mean-square error of `out`, `[n, rows]`, against `f64`, relative to the right values.
+pub fn rms_error(out: [f32], w: Weight, x: [f32], n: u64) -> f64 {
+    let off: f64 = 0.0
+    let size: f64 = 0.0
+    for r in 0..w.rows {
+        let row = w.row_f64(r)
+        for t in 0..n {
+            let want: f64 = 0.0
+            for i in 0..w.cols { want += row[i] * x[t * w.cols + i].to_f64() }
+            let got = out[t * w.rows + r].to_f64()
+            off += (got - want) * (got - want)
+            size += want * want
+        }
+    }
+    std.f64.sqrt(off / size)
+}
+
+/// What [[errors]] found.
+@derive(Copy)
+pub struct Errors {
+    /// The products' root-mean-square error against `f64`, relative to them. Activations have 8 bits.
+    pub products: f64
+    /// The largest error of a dot product when the reference sees the rounded activations too.
+    pub kernel: f64
+    /// The largest distance of a weight from its original, in steps of its block's scale.
+    pub steps: f64
+    /// Outputs that differ in any bit between a batch and one vector at a time.
+    pub apart: u64
+}
+
+pub fn Errors.ok(e: Errors, f: Form) -> bool { e.products < (if f == .Q8_0 { 0.01 } else { 1.0e-5 }) && e.kernel < 1.0e-6 && e.steps < 0.501 && e.apart == 0 }
+
+/// The kernels against the formats' definitions, over a random matrix.
+pub fn errors(form: Form) -> Errors needs { std.tasks.Tasks } {
+    let seed: u64 = 71
+    let (rows, cols) = (103u64, 2048u64)
+    let e = Errors { products: 0.0, kernel: 0.0, steps: 0.0, apart: 0 }
+    let brain = random_brain(mut seed, rows * cols, 1.0)
+    let small = quantize_all(brain, rows)
+    let plain = Weight { form: .BF16, rows, cols, data: brain.view_of() }
+    let w = if form == .BF16 { plain } else { Weight { form, rows, cols, data: small.view_of() } }
+    let sizes = [11u64, 51]
+    let x = random_floats(mut seed, sizes[1] * cols, 3.0)
+    let s = Scratch.new(sizes[1], cols, sizes[1] * rows)
+    let one: Vec<f32> = Vec.filled(rows, 0.0)
+    for n in sizes {
+        let some = x.view_of()[0..n * cols]
+        let out: Vec<f32> = Vec.filled(n * rows, 0.0)
+        mul(mut out, w, some, n, mut s)
+        e.products = std.f64.max(e.products, rms_error(out, w, some, n))
+        for t in 0..n {
+            mul(mut one, w, some[t * cols..(t + 1) * cols], 1, mut s)
+            for r in 0..rows { if one[r].to_bits() != out[t * rows + r].to_bits() { e.apart += 1 } }
+        }
+    }
+    let buf = ActBuf.new(cols)
+    let v = x.view_of()[0..cols]
+    buf.fill(2, false, v)
+    for r in 0..9u64 {
+        let (row, first) = (w.row_f64(r), plain.row_f64(r))
+        let (want, size) = (0.0f64, 0.0f64)
+        for i in 0..cols {
+            let p = row[i] * (if form == .BF16 { v[i].to_f64() } else { buf.q[i / 32 * 128 + 64 + i % 32].to_i8().to_f64() * buf.scale[i / 32 * 4 + 2].to_f64() })
+            want += p
+            size += p.abs()
+            if form == .Q8_0 { e.steps = std.f64.max(e.steps, (row[i] - first[i]).abs() / half_at(w.row(r), i / 32 * SIZE).to_f64()) }
+        }
+        let got = if form == .BF16 { dot_brain(w.row(r), v) } else { dot(w.row(r), buf, 2, cols / BLOCK) }
+        e.kernel = std.f64.max(e.kernel, (got.to_f64() - want).abs() / size)
+    }
+    e
+}
+
+test "products match their definition, batched or not" {
+    provide { std.tasks.PoolTasks } { for f in [Form.Q8_0, .BF16] { assert errors(f).ok(f) } }
+}
+
+test "blocks of zeros and tiny values quantize to zero" {
+    let brain = Vec.zeroed_u8(128)
+    std.bytes.store_u16_le_slice(mut brain, 64, 1)
+    let q = quantize_all(brain, 1)
+    for b in q { assert b == 0 }
+}

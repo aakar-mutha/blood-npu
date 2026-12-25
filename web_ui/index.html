@@ -479,7 +479,7 @@ const Core = (() => {
     { id: 'tri', name: 'TRI', sub: 'CPU+GPU+NPU', hint: 'Splits every large matrix between the CPU, the GPU and the Hexagon NPU.' },
   ];
   /** What each engine's --backend takes. dory2.exe has no hybrid and would refuse the request. */
-  const ENGINE_BACKENDS = { puli: ['', 'cpu', 'gpu', 'hybrid', 'tri'], dory2: ['', 'cpu', 'gpu', 'tri'] };
+  const ENGINE_BACKENDS = { puli: ['', 'cpu', 'gpu', 'hybrid', 'tri'], dory2: ['', 'cpu', 'gpu', 'tri'], gguf: ['', 'cpu', 'gpu', 'tri'], qwen35: ['', 'cpu', 'tri'] };
   const CONTEXTS = [4096, 16384, 32768, 131072];
   const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
   /** Memory the server wants free beside a model's weights (SPARE in server.blood). */
@@ -513,6 +513,12 @@ const Core = (() => {
       put('backend', backend);
       if (set.loops) b.loops = Math.min(set.loops, model.max_loops || 4);
       put('speculate', !!set.speculate);
+      put('no_think', !!set.noThink);
+    } else if (engine === 'qwen35' || engine === 'gguf') {
+      put('backend', backend);
+      put('ctx', whole(set.ctx, 1));
+      put('kv_quant', set.kv);
+      if (engine === 'qwen35') put('speculate', !!set.speculate);
       put('no_think', !!set.noThink);
     }
     return b;
@@ -592,6 +598,7 @@ const Core = (() => {
   const speed = x => x >= 100 ? Math.round(x).toLocaleString('en-US') : x.toFixed(x < 10 ? 2 : 1);
   function badge(m) {
     if (m.engine === 'puli') { const size = /(\d+)b\b/i.exec(m.id); return `Puli ${size ? `${size[1]}B ` : ''}Ternary`; }
+    if (m.engine === 'qwen35') return 'Qwen3.5 DeltaNet + MTP';
     return m.engine === 'dory2' ? 'Dory2 Looped GDP' : 'GGUF';
   }
   /** A server address as people type it, without the parts the page adds itself. */

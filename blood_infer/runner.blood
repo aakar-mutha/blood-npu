@@ -109,7 +109,7 @@ pub fn complaint(notes: str) -> str {
     for line in notes.lines() {
         let t = line.trim()
         if t.is_empty() { continue }
-        for name in ["puli: ", "dory2: ", "gguf_runner: ", "mock: "] { if t.starts_with(name) { return t.clone() } }
+        for name in ["puli: ", "dory2: ", "gguf_runner: ", "qwen35: ", "mock: "] { if t.starts_with(name) { return t.clone() } }
         last = t.clone()
     }
     last
@@ -180,7 +180,7 @@ pub fn arguments(m: blood_infer.registry.Model, usage: str, p: blood_infer.opena
         fail blood_infer.openai.Refusal { why: "'fp16' is for the GPU, and the backend is cpu", param: "fp16" }
     }
     b.add("--fp16", flag(p.fp16 ?? false), flag(p.fp16.is_none() && (d.fp16 ?? false) && backend != "cpu"))?
-    b.add("--speculate", flag(p.speculate), flag(d.speculate))?
+    b.add(if usage.contains("--mtp") { "--mtp" } else { "--speculate" }, flag(p.speculate), flag(d.speculate))?
     // How much to reason is a wish, which an engine without the option can't grant.
     b.add("--no-think", .None, flag(p.no_think || d.no_think))?
     b.add("--strength", .None, word(if p.effort.is_empty() { d.effort } else { p.effort }))?

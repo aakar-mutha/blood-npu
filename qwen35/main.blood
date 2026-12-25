@@ -1,0 +1,567 @@
+/// `qwen35.exe`: runs Qwen3.5 text models, whose layers are gated DeltaNet and full attention, from their Hugging Face
+/// files, on the CPU and the Hexagon NPU's matrix unit, with no runtime but Blood's own.
+///
+/// Build with `BLOOD_CPU=oryon-1`. Without it the compiler assumes no dot-product instruction, and the kernels are
+/// built around that one.
+namespace qwen35
+
+const USAGE: str = "usage: qwen35.exe --self-test [--dsp-dir DIR]
+       qwen35.exe --model DIR --prompt TEXT [--prompt-file FILE] [--max-tokens N] [--raw] [--no-think]
+                  [--backend cpu|tri] [--ctx N] [--kv-quant f16|q8] [--mtp] [--q8 | --bf16]
+                  [--temp T] [--top-p P] [--top-k K] [--seed N] [--dsp-dir DIR]
+       qwen35.exe --model DIR --chat [the options above, but no --prompt or --raw]
+       qwen35.exe --model DIR --score TEXT [--backend cpu|tri] [--q8 | --bf16]
+       qwen35.exe --model DIR --prefix-bench [--prefix-tokens N] [--backend cpu|tri] [--kv-quant f16|q8] [--mtp]
+       qwen35.exe --help
+
+DIR holds a Qwen3.5 model's config.json, tokenizer.json and model.safetensors. Its images' tensors are left alone.
+
+--prompt streams the reply to stdout; everything else goes to stderr. --raw continues the text as it is, without the
+chat format. The model thinks before it answers unless --no-think closes its thoughts for it.
+--chat answers one line of stdin at a time (or /file PATH for a message from a file) and keeps the conversation in
+memory. /reset forgets it, /quit leaves.
+--score prints the five likeliest tokens after TEXT, taken as it is, with their logits and probabilities.
+--prefix-bench asks two questions about a made-up document of N tokens (1024 unless given): the first turn reads it all,
+the second only its own question. It fails unless the second answer has a code that only the document told.
+--backend tri reads prompts on the Hexagon NPU's matrix unit. All layers lie in memory that the NPU and the CPU share.
+--ctx sets the most tokens a conversation may have, 8192 unless given and up to 262144.
+--mtp lets the model's own head for multi-token prediction guess ahead. It changes the speed and never the text.
+--bf16 keeps the weights as the file has them, for comparisons: twice the memory, and slow. The default is --q8.
+--temp 0, the default, always takes the likeliest token."
+
+@derive(Copy, Eq)
+enum Backend { Cpu, Tri }
+
+/// Memory left for Windows and everything else.
+const SPARE: u64 = 512 << 20
+const CONTEXT: u64 = 8192
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+priv fn megabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e6, 1)} MB" }
+priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
+
+/// `text` with spaces after it up to `width`.
+priv fn padded(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+// --- Command line ------------------------------------------------------------------------------
+
+@derive(Show)
+struct BadUsage { why: str }
+
+/// The weights, caches and buffers would take more than there is.
+@derive(Show)
+struct TooLittleMemory { need: u64, free: u64 }
+
+struct Options {
+    help: bool = false
+    self_test: bool = false
+    model: str = ""
+    prompt: Option<str> = .None
+    prompt_file: str = ""
+    score: Option<str> = .None
+    chat: bool = false
+    bench: bool = false
+    prefix: u64 = 1024
+    raw: bool = false
+    think: bool = true
+    mtp: bool = false
+    form: qwen35.quant.Form = .Q8_0
+    backend: Backend = .Cpu
+    dsp_dir: str = ""
+    /// 0 for the default.
+    context: u64 = 0
+    format: qwen35.kv.Format = .F16
+    max_tokens: u64 = 256
+    sampling: qwen35.sampler.Settings = qwen35.sampler.Settings { top_k: 0 }
+    seed: Option<u64> = .None
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options { help: args.is_empty() }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        let flag = true
+        match name {
+            "--help" | "-h" | "/?" => { o.help = true }
+            "--self-test" => { o.self_test = true }
+            "--chat" => { o.chat = true }
+            "--prefix-bench" => { o.bench = true }
+            "--raw" => { o.raw = true }
+            "--no-think" => { o.think = false }
+            "--mtp" => { o.mtp = true }
+            "--q8" => { o.form = .Q8_0 }
+            "--bf16" => { o.form = .BF16 }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--model" => { o.model = value.clone() }
+            "--prompt" => { o.prompt = .Some(value.clone()) }
+            "--prompt-file" => { o.prompt_file = value.clone() }
+            "--score" => { o.score = .Some(value.clone()) }
+            "--prefix-tokens" => { o.prefix = parse_count(value)? }
+            "--backend" => {
+                o.backend = match value {
+                    "cpu" => .Cpu
+                    "tri" => .Tri
+                    _ => fail BadUsage { why: "unknown backend '$value'" }
+                }
+            }
+            "--dsp-dir" => { o.dsp_dir = value.clone() }
+            "--ctx" => {
+                o.context = parse_count(value)?
+                if o.context == 0 { fail BadUsage { why: "--ctx starts at 1" } }
+            }
+            "--kv-quant" => {
+                let .Some(f) = qwen35.kv.Format.parse(value) else { fail BadUsage { why: "--kv-quant is f16 or q8, not '$value'" } }
+                o.format = f
+            }
+            "--max-tokens" => { o.max_tokens = parse_count(value)? }
+            "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
+            "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
+            "--top-k" => { o.sampling.top_k = parse_count(value)? }
+            "--seed" => { o.seed = .Some(parse_count(value)?) }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    if o.help || o.self_test { return o }
+    let jobs: u64 = 0
+    for asked in [o.prompt.is_some() || !o.prompt_file.is_empty(), o.score.is_some(), o.chat, o.bench] { if asked { jobs += 1 } }
+    if o.model.is_empty() || jobs != 1 { fail BadUsage { why: "give --self-test, or --model with one of --prompt, --chat, --score and --prefix-bench" } }
+    if o.raw && o.prompt.is_none() && o.prompt_file.is_empty() { fail BadUsage { why: "--raw goes with --prompt only" } }
+    if o.form == .BF16 && o.backend == .Tri { fail BadUsage { why: "the NPU takes --q8 weights only" } }
+    o
+}
+
+priv fn parse_count(text: str) -> u64 fails { BadUsage } {
+    let n = std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } }
+    if n > 1 << 40 { fail BadUsage { why: "'$text' is too large" } }
+    n
+}
+
+/// A number from 0 to `most`.
+priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
+    let x = std.num.parse_f64(text) catch { _ => fail BadUsage { why: "bad number '$text'" } }
+    if !(x >= 0.0 && x <= most) { fail BadUsage { why: "'$text' isn't between 0 and $most" } }
+    x
+}
+
+test "options are read, and wrong ones refused" {
+    let o = parse_args(["--model", "a", "--prompt", "hi", "--backend", "tri", "--ctx", "99", "--kv-quant", "q8", "--temp", "0.5", "--no-think", "--mtp"])?
+    assert o.backend == .Tri && o.context == 99 && o.format == .Q8 && o.sampling.temperature == 0.5 && !o.think && o.mtp && o.prompt == .Some("hi") && o.form == .Q8_0
+    let b = parse_args(["--model", "a", "--prefix-bench", "--prefix-tokens", "77", "--bf16"])?
+    assert b.bench && b.prefix == 77 && b.form == .BF16
+    assert parse_args([])?.help && parse_args(["--help"])?.help && !o.help
+    let model = "--model a"
+    for line in [model, "--model", "$model --prompt x --chat", "$model --prompt x --ctx 0", "$model --prompt x --top-p 2", "$model --prompt x --kv-quant q4", "--what x", "--chat --raw $model", "$model --prompt x --backend npu", "$model --prompt x --backend tri --bf16", "$model --score x --prefix-bench"] {
+        let refused = false
+        let _ = parse_args(line.split(" ")) catch { BadUsage { .. } => {
+            refused = true
+            Options {}
+        } }
+        assert refused
+    }
+}
+
+test "the usage text lists every option in the form that blood_infer looks for" {
+    for option in ["--model", "--prompt", "--max-tokens", "--ctx", "--temp", "--top-p", "--top-k", "--seed"] { assert USAGE.contains("$option ") }
+    for option in ["--raw", "--no-think", "--mtp"] { assert USAGE.contains("[$option]") }
+    // It reads the values after an option's first mention.
+    let at = USAGE.find("--backend ") ?? 0
+    assert USAGE[at..].starts_with("--backend cpu|tri]") && USAGE.contains("--kv-quant f16|q8]") && USAGE.contains("--chat")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    try {
+        let o = parse_args(args)?
+        if o.help {
+            say(USAGE)?
+            return 0
+        }
+        if !o.prompt_file.is_empty() {
+            let raw = std.sys.Fs.read_regular_bounded(o.prompt_file, 32 << 20)?
+            o.prompt = .Some(std.text.from_utf8_lossy(raw))
+        }
+        provide { std.tasks.PoolTasks, qwen35.memory.Win32, qwen35.memory.Copies, qwen35.npu.Win32, std.Unsafe, qwen35.model.LinearBackend.CpuPool } {
+            provide { qwen35.npu.Abi, qwen35.npu.Calls.Live } { if o.self_test { qwen35.selftest.run(find_library(o.dsp_dir)?)? } else { run(o)? } }
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("qwen35: $why\n$USAGE")
+            2
+        }
+        NoLibrary { places } => report("no ${qwen35.npu.SKEL} in $places; give its directory with --dsp-dir")
+        TooLittleMemory { need, free } => report("this needs ${gigabytes(need)} of free memory, ${gigabytes(SPARE)} of it to spare, and there is ${gigabytes(free)}")
+        qwen35.memory.NoPages { code } => report("Windows refused memory: error $code")
+        qwen35.safetensors.Error.Truncated => report("model.safetensors ends inside its header: it is damaged, or still downloading")
+        qwen35.safetensors.Error.BadHeader { at } => report("model.safetensors has a bad header near byte $at")
+        qwen35.safetensors.Error.BadDtype { name } => report("tensor $name has a type this engine doesn't know")
+        qwen35.safetensors.Error.BadRange { name } => report("tensor $name lies outside model.safetensors: the file is damaged, or still downloading")
+        qwen35.safetensors.Error.Missing { name } => report("model.safetensors has no tensor $name")
+        qwen35.safetensors.Error.Unexpected { name } => report("tensor $name doesn't have the type or shape that config.json calls for")
+        qwen35.tokenizer.Error.BadJson { at } => report("tokenizer.json isn't what this engine expects near byte $at")
+        qwen35.tokenizer.Error.BadVocab => report("tokenizer.json lacks single bytes, or has an id out of place")
+        qwen35.tokenizer.Error.BadToken { text } => report("the tokenizer can't place '$text'")
+        qwen35.model.Error.BadConfig { key } => report("config.json: this engine needs a $key that it can run")
+        qwen35.model.Error.BadToken { token } => report("token $token isn't in the vocabulary")
+        qwen35.model.Error.ContextFull { pos, more } => report("the context is full: no room for $more tokens after $pos; --ctx sets its size")
+        qwen35.npu.Error { op, code } => report("couldn't $op: status 0x${std.text.fmt_hex_u64(code.to_u64(), 8)}")
+        qwen35.model.BackendError { code } => report("a product failed with status $code")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+    }
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("qwen35: $what")
+    1
+}
+
+// --- Running -----------------------------------------------------------------------------------
+
+/// The NPU's library isn't in any of these places.
+@derive(Show)
+struct NoLibrary { places: str }
+
+/// Makes sure the NPU's driver will find our DSP library: in `asked`, or else where `ADSP_LIBRARY_PATH` says, or else in
+/// the first likely place that has it. Returns the directory, or nothing if there is none and none was asked for.
+priv fn find_library(asked: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, qwen35.npu.Win32, qwen35.memory.Win32 } fails { qwen35.npu.Error, NoLibrary }
+{
+    let set = if asked.is_empty() { std.sys.Env.var(qwen35.npu.PATH_VARIABLE) ?? "" } else { "" }
+    for p in set.split(";") { if !p.is_empty() && (std.sys.Fs.exists("$p\\${qwen35.npu.SKEL}") ?? false) { return .Some(p.clone()) } }
+    for p in library_places(asked) {
+        if !(std.sys.Fs.exists("$p\\${qwen35.npu.SKEL}") ?? false) { continue }
+        // The driver doesn't look relative to our directory.
+        let whole = qwen35.npu.full_path(p)
+        // Whoever set the variable may have meant another library, so what it names stays.
+        qwen35.npu.set_library_dir(if set.is_empty() { whole.clone() } else { "$set;$whole" })?
+        return .Some(whole)
+    }
+    if !set.is_empty() { return .Some(set) }
+    if asked.is_empty() { .None } else { fail NoLibrary { places: asked.clone() } }
+}
+
+priv fn library_places(asked: str) -> Vec<str> needs { qwen35.npu.Win32 } {
+    if !asked.is_empty() { return [asked.clone()] }
+    let near = qwen35.npu.program_dir()
+    ["$near\\..\\dsp_hmx\\build", "$near\\dsp_hmx\\build", near, "..\\dsp_hmx\\build", "dsp_hmx\\build"]
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.Unsafe, qwen35.memory.Win32, qwen35.memory.Copies, qwen35.model.LinearBackend, qwen35.npu.Win32, qwen35.npu.Abi, qwen35.npu.Calls }
+    fails { std.sys.IoError, qwen35.safetensors.Error, qwen35.tokenizer.Error, qwen35.model.Error, qwen35.model.BackendError, qwen35.memory.NoPages, qwen35.npu.Error, TooLittleMemory, NoLibrary }
+{
+    let start = std.perf.now_ns()
+    let c = qwen35.model.Config.parse(std.sys.Fs.read_regular_bounded("${o.model}\\config.json", 1 << 20)?)?
+    if o.mtp && !c.mtp { fail qwen35.model.Error.BadConfig { key: "mtp_num_hidden_layers of 1 for --mtp" } }
+    let k = qwen35.tokenizer.Tokenizer.parse(std.sys.Fs.read_regular_bounded("${o.model}\\tokenizer.json", 64 << 20)?)?
+    let context = if o.context == 0 { CONTEXT } else { o.context }
+    if o.bench { context = std.num.max(context, o.prefix + BENCH_ROOM) }
+    if context > c.context {
+        note("the model was trained for ${c.context} tokens, so --ctx is ${c.context}")
+        context = c.context
+    }
+    let (layers, head) = qwen35.model.sizes_of(c, o.form, o.mtp)
+    let need = layers + head + qwen35.model.sizes(c, context, qwen35.tri.BATCH, o.format, o.mtp).total() + SPARE
+    let free = qwen35.memory.available()
+    if free < need { fail TooLittleMemory { need, free } }
+
+    if o.backend == .Cpu {
+        // A page of cells for slices, the layers, the head.
+        let pages = qwen35.memory.alloc_pages(4096 + layers + head)?
+        defer qwen35.memory.free_pages(pages)
+        let (room, head_room) = (qwen35.memory.bytes_at(pages, pages + 4096, layers), qwen35.memory.bytes_at(pages, pages + 4096 + layers, head))
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${o.model}\\model.safetensors"))?
+        defer close_map(move map)
+        let m = qwen35.model.Model.load(move c, qwen35.safetensors.parse(map.view_of())?, map.view_of(), o.form, o.mtp, room, head_room)?
+        note("loaded ${gigabytes(layers + head)} of ${o.form.name()} weights in ${fixed(seconds(std.perf.now_ns() - start), 2)} s, ${std.tasks.Tasks.width()} threads")
+        return work(m, k, o, context)?
+    }
+    if find_library(o.dsp_dir)?.is_none() { fail NoLibrary { places: std.text.join(library_places(""), ", ") } }
+    let (rows, cols) = qwen35.model.extent(c, o.mtp)
+    let t = qwen35.tri.Tri.open(layers, rows, cols)?
+    defer qwen35.tri.Tri.close(move t)
+    let pages = qwen35.memory.alloc_pages(4096 + head)?
+    defer qwen35.memory.free_pages(pages)
+    let (room, head_room) = (qwen35.memory.bytes_at(pages, t.room_at, layers), qwen35.memory.bytes_at(pages, pages + 4096, head))
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${o.model}\\model.safetensors"))?
+    defer close_map(move map)
+    let m = qwen35.model.Model.load(move c, qwen35.safetensors.parse(map.view_of())?, map.view_of(), o.form, o.mtp, room, head_room)?
+    t.work.warm(m.matrices())?
+    note("loaded ${gigabytes(layers)} of ${o.form.name()} weights for the NPU's matrix unit and the CPU alike, and ${gigabytes(head)} for the CPU, in ${fixed(seconds(std.perf.now_ns() - start), 2)} s, ${std.tasks.Tasks.width()} threads")
+    let code = work_on(t.work, m, k, o, context)?
+    for line in t.work.report() { note(line) }
+    code
+}
+
+/// Unmapping can only fail for a bad address, and then nothing is left to release.
+priv fn close_map(move m: std.ReadMap) { std.ReadMap.close(move m) catch { std.os.Errno { .. } => () } }
+
+/// [[work]] on the NPU. A layer may borrow only what a parameter lends it.
+priv fn work_on(w: view qwen35.tri.Work, m: qwen35.model.Model, k: qwen35.tokenizer.Tokenizer, o: Options, context: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Unsafe, qwen35.memory.Win32, qwen35.memory.Copies, qwen35.npu.Calls }
+    fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError }
+{
+    provide { qwen35.tri.LinearBackend.Tri(w) } { work(m, k, o, context)? }
+}
+
+/// Whatever the options ask for, on the backend at hand.
+priv fn work(m: qwen35.model.Model, k: qwen35.tokenizer.Tokenizer, o: Options, context: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, qwen35.memory.Win32, qwen35.model.LinearBackend }
+    fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError }
+{
+    let s = qwen35.model.State.new(m, context, qwen35.tri.BATCH, o.format, o.mtp)
+    let z = qwen35.model.sizes(m.config, context, qwen35.tri.BATCH, o.format, o.mtp)
+    note("${o.format.name()} cache for $context tokens: ${megabytes(z.cache)} once full; the linear layers' memory: ${megabytes(z.memory)}; buffers: ${megabytes(z.buffers)}")
+    let seed = o.seed ?? std.perf.now_ns()
+    if o.sampling.temperature > 0.0 { note("seed: $seed") }
+    let g = qwen35.speech.Generator.new(o.sampling, seed, o.mtp)
+    let code: u8 = 0
+    if o.chat { chat(mut s, mut g, m, k, o)? } else if o.score is .Some(text) { score(mut s, m, k, text)? } else if o.bench {
+        if !prefix_bench(mut s, mut g, m, k, o)? { code = 1 }
+    } else {
+        let tokens: Vec<u32> = []
+        let text = o.prompt ?? ""
+        if o.raw { k.encode(mut tokens, text, true) } else { k.turn(mut tokens, text, true, o.think) }
+        if tokens.is_empty() || o.max_tokens == 0 { note("there is nothing to do") } else {
+            let r = answer(mut s, mut g, m, k, tokens, o.max_tokens)?
+            note("prefill: ${tokens.len()} tokens in ${fixed(seconds(r.prefill_ns), 3)} s, ${fixed(tokens.len().to_f64() / seconds(r.prefill_ns), 1)} tok/s")
+            note("decode: ${r.count} tokens in ${g.steps} steps and ${fixed(seconds(r.decode_ns), 3)} s, ${fixed(r.speed(), 2)} tok/s")
+            if g.guesses > 0 { note("drafts: ${g.accepted} of ${g.guesses} right, ${fixed(100.0 * g.accepted.to_f64() / g.guesses.to_f64(), 1)}%") }
+            note("${g.allocs} heap allocations in the forward passes")
+        }
+    }
+    let used = qwen35.memory.usage()
+    note("cache: ${megabytes(s.cache_size())} written for ${s.pos} tokens")
+    note("memory: ${gigabytes(used.working_set)} resident now, ${gigabytes(used.peak_working_set)} at most while loading or since, ${gigabytes(used.peak_commit)} committed")
+    code
+}
+
+/// One finished reply.
+struct Reply {
+    /// Tokens drawn, the stop token too if there was one.
+    count: u64 = 0
+    /// Whether the model stopped by itself.
+    ended: bool = false
+    /// The last token, if it is text that the state hasn't taken in.
+    owed: Option<u32> = .None
+    /// All of it but the stop token.
+    said: Vec<u8> = []
+    prefill_ns: u64 = 0
+    first_ns: u64 = 0
+    decode_ns: u64 = 0
+}
+
+/// Tokens per second after the first, which comes from the prompt's pass.
+priv fn Reply.speed(r: Reply) -> f64 { if r.count < 2 { 0.0 } else { (r.count - 1).to_f64() / seconds(r.decode_ns) } }
+
+/// Takes in `tokens` and streams what the model says to them.
+priv fn answer(mut s: qwen35.model.State, mut g: qwen35.speech.Generator, m: qwen35.model.Model, k: qwen35.tokenizer.Tokenizer, tokens: [u32], most: u64) -> Reply
+    needs { std.sys.Stdio, std.tasks.Tasks, qwen35.model.LinearBackend } fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError } requires tokens.len() > 0
+{
+    let r = Reply {}
+    let out = Text {}
+    let began = std.perf.now_ns()
+    g.start(mut s, m, tokens)?
+    let read = std.perf.now_ns()
+    r.prefill_ns = read - began
+    while r.count < most {
+        let .Some(id) = g.next(mut s, m)? else {
+            note("\nthe context is full")
+            break
+        }
+        r.count += 1
+        if r.count == 1 { r.first_ns = std.perf.now_ns() - began }
+        if k.is_stop(id) {
+            r.ended = true
+            break
+        }
+        if !k.is_control(id) {
+            r.said.push_bytes(k.bytes(id))
+            out.write(k.bytes(id))?
+        }
+    }
+    r.decode_ns = std.perf.now_ns() - read
+    let last = g.stop(mut s)
+    if !r.ended { r.owed = last }
+    out.close()?
+    r
+}
+
+/// Streams bytes as whole characters.
+struct Text { pending: Vec<u8> = [] }
+
+priv fn Text.write(mut t: Text, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    t.pending.push_bytes(bytes)
+    let whole = complete_prefix(t.pending)
+    std.sys.Stdio.write_out(t.pending[0..whole])?
+    t.pending = t.pending.slice(whole, t.pending.len())
+}
+
+/// Ends the reply with a line break.
+priv fn Text.close(t: Text) needs { std.sys.Stdio } fails { std.sys.IoError } { say(std.text.from_utf8_lossy(t.pending))? }
+
+/// How many leading bytes of `b` end on a character boundary: all of them, unless the last character is cut short.
+priv fn complete_prefix(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+test "a character split between tokens is held back" {
+    assert complete_prefix("ice") == 3
+    assert complete_prefix([0x61, 0xe2]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82, 0xac]) == 4
+    assert complete_prefix([0xf0, 0x9f, 0x98]) == 0
+    assert complete_prefix([]) == 0
+}
+
+/// Prints the five likeliest tokens after `text`.
+priv fn score(mut s: qwen35.model.State, m: qwen35.model.Model, k: qwen35.tokenizer.Tokenizer, text: str)
+    needs { std.sys.Stdio, std.tasks.Tasks, qwen35.model.LinearBackend } fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError }
+{
+    let tokens: Vec<u32> = []
+    k.encode(mut tokens, text, true)
+    if tokens.is_empty() { return note("there is no text to score") }
+    let ids = ""
+    for t in tokens { ids.push(" $t") }
+    note("${tokens.len()} tokens:$ids")
+    qwen35.model.forward(mut s, m, tokens, false)?
+    let logits = s.logits[0..m.config.vocab].to_vec()
+    let top = logits[qwen35.sampler.best(logits).to_u64()].to_f64()
+    let all: f64 = 0.0
+    for x in logits { all += std.f64.exp(x.to_f64() - top) }
+    for place in 1..6u64 {
+        let id = qwen35.sampler.best(logits)
+        let x = logits[id.to_u64()].to_f64()
+        say("$place  ${padded("$id", 7)} logit ${fixed(x, 4)}  probability ${fixed(std.f64.exp(x - top) / all, 4)}  '${std.text.from_utf8_lossy(k.bytes(id))}'")?
+        logits[id.to_u64()] = std.f32.NEG_INFINITY
+    }
+}
+
+/// Answers each line of stdin, continuing from what the lines before left in the state.
+priv fn chat(mut s: qwen35.model.State, mut g: qwen35.speech.Generator, m: qwen35.model.Model, k: qwen35.tokenizer.Tokenizer, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, qwen35.model.LinearBackend } fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError }
+{
+    let owed: Option<u32> = .None
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    note("one message per line, or /file PATH; /reset forgets the conversation, /quit leaves")
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let next = lines.next_line() catch {
+            std.Malformed { .. } => {
+                note("that line isn't UTF-8")
+                continue
+            }
+            std.io.TooLong { .. } => {
+                note("that line is too long")
+                break
+            }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let .Some(line) = next else { break }
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text == "/quit" { break }
+        if text == "/reset" {
+            s.clear()
+            owed = .None
+            note("[0 of ${s.context} tokens in memory]")
+            continue
+        }
+        if text.starts_with("/file ") {
+            let raw = std.sys.Fs.read_regular_bounded(text[6..].trim(), 32 << 20) catch {
+                e => {
+                    note("couldn't read the file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            text = std.text.from_utf8_lossy(raw).trim().clone()
+            if text.is_empty() { continue }
+        } else if text.starts_with("/") {
+            note("unknown command; there are /reset, /file PATH and /quit")
+            continue
+        }
+        let tokens: Vec<u32> = []
+        // A reply that was cut short still lacks its last token.
+        if owed is .Some(id) { tokens.push(id) }
+        k.turn(mut tokens, text, s.pos == 0, o.think)
+        if tokens.len() >= s.room() {
+            note("the context is full: ${tokens.len()} tokens don't fit in the ${s.room()} left; /reset forgets the conversation")
+            continue
+        }
+        let cached = s.pos
+        let r = answer(mut s, mut g, m, k, tokens, std.num.max(o.max_tokens, 1))?
+        owed = r.owed
+        note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${s.pos} of ${s.context}]")
+    }
+}
+
+/// What [[prefix_bench]] hides in its document and asks for.
+const SECRET: str = "SECRET-KEY-QWEN35-256K-7391"
+/// The longest replies [[prefix_bench]] waits for.
+const FIRST_REPLY: u64 = 48
+const SECOND_REPLY: u64 = 64
+/// Tokens that [[prefix_bench]] needs besides its document: the questions and the replies.
+const BENCH_ROOM: u64 = FIRST_REPLY + SECOND_REPLY + 256
+
+/// A made-up log of about `size` tokens with [[SECRET]] near its start. The same every time.
+priv fn document(k: qwen35.tokenizer.Tokenizer, size: u64) -> str {
+    let doc = "Here is the maintenance log of a water plant.\n\nEntry 1: the plant opened and the crew signed in.\nEntry 2: the label on the control room door was replaced and now reads $SECRET.\n"
+    let places = ["north pump", "filter hall", "south gate", "boiler room", "storage tank", "intake pipe", "roof deck"]
+    let events = ["was inspected and passed", "was cleaned", "needed a new valve", "ran without faults", "was painted", "was shut down for an hour"]
+    let tokens: Vec<u32> = []
+    k.encode(mut tokens, doc, false)
+    let i: u64 = 0
+    while tokens.len() < size {
+        let line = "Entry ${i + 3}: the ${places[i % 7]} ${events[i % 6]}, and the gauge read ${20 + i * 37 % 60}.\n"
+        k.encode(mut tokens, line, false)
+        doc.push(line)
+        i += 1
+    }
+    doc
+}
+
+/// Asks two questions of one state. The first turn computes the document; the second only its own question, and must
+/// find the code in what the first one left. Returns whether it did.
+priv fn prefix_bench(mut s: qwen35.model.State, mut g: qwen35.speech.Generator, m: qwen35.model.Model, k: qwen35.tokenizer.Tokenizer, o: Options) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, qwen35.model.LinearBackend } fails { std.sys.IoError, qwen35.model.Error, qwen35.model.BackendError }
+{
+    let first: Vec<u32> = []
+    k.turn(mut first, "${document(k, o.prefix)}\nWhat does entry 5 say? Answer in one short sentence.", true, false)
+    say("turn 1, cold: ${first.len()} tokens")?
+    let a = answer(mut s, mut g, m, k, first, FIRST_REPLY)?
+    say("  prefill ${fixed(seconds(a.prefill_ns), 3)} s (${fixed(first.len().to_f64() / seconds(a.prefill_ns), 1)} tok/s), first token in ${fixed(seconds(a.first_ns), 3)} s, then ${fixed(a.speed(), 2)} tok/s")?
+    let cached = s.pos
+    let second: Vec<u32> = []
+    if a.owed is .Some(id) { second.push(id) }
+    k.turn(mut second, "What does the label on the control room door read now? Reply with the label only.", false, false)
+    say("turn 2, cached: ${second.len()} new tokens after $cached in memory")?
+    let b = answer(mut s, mut g, m, k, second, SECOND_REPLY)?
+    say("  prefill ${fixed(seconds(b.prefill_ns), 3)} s (${fixed(second.len().to_f64() / seconds(b.prefill_ns), 1)} tok/s), first token in ${fixed(seconds(b.first_ns), 3)} s, then ${fixed(b.speed(), 2)} tok/s")?
+    let reply = std.text.from_utf8_lossy(b.said)
+    let found = reply.contains(SECRET)
+    say("first token ${fixed(a.first_ns.to_f64() / b.first_ns.to_f64(), 1)}x sooner in turn 2; ${s.pos} of ${s.context} tokens in memory; ${g.allocs} heap allocations in the forward passes")?
+    if std.text.from_utf8_lossy(a.said).contains(SECRET) { say("note: turn 1's reply already repeated the code, so turn 2 may have read it there")? }
+    say("recall of $SECRET: ${if found { "PASS" } else { "FAIL" }}")?
+    found
+}

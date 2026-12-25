@@ -1,0 +1,87 @@
+/// Turns logits into a stream of tokens, one pass per token or, with the MTP head's guesses, up to two.
+///
+/// With drafts, a pass takes in the token at hand and a guess at the one after it. The next token is drawn from the
+/// first one's logits exactly as without drafts, from the same random numbers. If it is the guess, its own logits are
+/// already there; if not, the state goes back over the guess. So drafts change the speed and never the text.
+namespace qwen35.speech
+
+pub struct Generator {
+    settings: qwen35.sampler.Settings
+    dist: qwen35.sampler.Dist
+    rng: std.rand.Rng
+    drafts: bool
+    /// The token drawn last, unless the state has taken it in.
+    pub owed: Option<u32> = .None
+    /// The last pass's guess, if it was right and its logits, the second of the two, are still to be used.
+    guess: Option<u32> = .None
+    /// Passes after the prompt's, guesses, and those that were right.
+    pub steps: u64 = 0
+    pub guesses: u64 = 0
+    pub accepted: u64 = 0
+    /// Heap allocations in the forward passes.
+    pub allocs: u64 = 0
+    /// For the checks: guesses to make instead of the MTP head's, by step. A random model's guesses are never right.
+    pub script: Vec<u32> = []
+}
+
+pub fn Generator.new(settings: qwen35.sampler.Settings, seed: u64, drafts: bool) -> Generator {
+    Generator { settings, dist: qwen35.sampler.Dist.new(), rng: std.rand.seeded(seed), drafts }
+}
+
+/// Takes in a prompt after whatever the state holds.
+pub fn Generator.start(mut g: Generator, mut s: qwen35.model.State, m: qwen35.model.Model, tokens: [u32]) needs { qwen35.model.LinearBackend, std.tasks.Tasks } fails { qwen35.model.Error, qwen35.model.BackendError }
+    requires tokens.len() > 0
+{
+    let before = std.perf.heap_allocs()
+    qwen35.model.forward(mut s, m, tokens, false)?
+    g.allocs += std.perf.heap_allocs() - before
+    g.owed = .None
+    g.guess = .None
+}
+
+/// The next token, or none if the context is full. The state doesn't take it in before the next call, so whoever stops
+/// after this one leaves it out; [[Generator.stop]] then says how the state stands.
+pub fn Generator.next(mut g: Generator, mut s: qwen35.model.State, m: qwen35.model.Model) -> Option<u32> needs { qwen35.model.LinearBackend, std.tasks.Tasks } fails { qwen35.model.Error, qwen35.model.BackendError } {
+    let vocab = m.config.vocab
+    let row: u64 = 0
+    if g.owed is .Some(id) {
+        if g.guess.is_some() {
+            // It was the guess, so the state has taken it in, and its logits wait.
+            g.guess = .None
+            row = 1
+        } else {
+            if s.room() == 0 { return .None }
+            let before = std.perf.heap_allocs()
+            if g.drafts && s.room() >= 2 {
+                let d = qwen35.model.draft(mut s, m, id)?
+                if g.steps < g.script.len() { d = g.script[g.steps] }
+                qwen35.model.forward(mut s, m, [id, d], true)?
+                g.guess = .Some(d)
+                g.guesses += 1
+            } else { qwen35.model.forward(mut s, m, [id], false)? }
+            g.allocs += std.perf.heap_allocs() - before
+            g.steps += 1
+        }
+    }
+    g.dist.fill(s.logits[row * vocab..(row + 1) * vocab], g.settings) { x => x }
+    let id = g.dist.pick(mut g.rng)
+    if g.guess is .Some(d) {
+        if id == d { g.accepted += 1 } else {
+            s.undo()
+            g.guess = .None
+        }
+    }
+    g.owed = .Some(id)
+    .Some(id)
+}
+
+/// Ends the reply, so that the state holds every token but the last, which is returned.
+pub fn Generator.stop(mut g: Generator, mut s: qwen35.model.State) -> Option<u32> {
+    if g.guess.is_some() {
+        s.undo()
+        g.guess = .None
+    }
+    let last = g.owed
+    g.owed = .None
+    last
+}

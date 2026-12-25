@@ -1,0 +1,555 @@
+/// Qwen3.5's byte-level BPE tokenizer, read from a Hugging Face `tokenizer.json`, and its chat format.
+namespace qwen35.tokenizer
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The file isn't the JSON this reader expects, near byte `at`.
+    BadJson { at: u64 }
+    /// The vocabulary doesn't hold every single byte, or an id is out of place.
+    BadVocab
+    /// The file names a merge or an added token the reader can't place.
+    BadToken { text: str }
+}
+
+/// Ids at or past this are refused; the real vocabulary has 248,070.
+const MAX_IDS: u64 = 1_048_576
+const NONE: u32 = 0xffff_ffff
+
+/// What ends a reply.
+const STOPS: [str; 2] = ["<|im_end|>", "<|endoftext|>"]
+
+/// A token that is matched whole wherever it is written.
+@derive(Copy)
+struct Whole {
+    id: u32
+    /// `special` in the file: such a token steers the model, so a user's text can't write one.
+    control: bool
+}
+
+pub struct Tokenizer {
+    /// Token `id` is `pool[starts[id]..starts[id + 1]]`, in raw bytes.
+    pool: Vec<u8>
+    starts: Vec<u64>
+    /// Raw bytes to id, for ordinary tokens only: open addressing over ids, [[NONE]] when free.
+    slots: Vec<u32>
+    /// The token for each single byte.
+    byte_ids: Vec<u32>
+    /// `left << 32 | right` to `rank << 32 | merged`.
+    merges: Map<u64, u64>
+    /// Longest first.
+    wholes: Vec<Whole>
+    stops: Vec<u32>
+}
+
+// --- Loading -----------------------------------------------------------------------------------
+
+/// GPT-2's printable stand-in for each byte: itself if printable in Latin-1, else 256 and up.
+priv fn byte_alias(b: u64) -> u32 {
+    if is_plain(b) { return b.to_u32() }
+    let n: u32 = 256
+    for i in 0..b { if !is_plain(i) { n += 1 } }
+    n
+}
+
+priv fn is_plain(b: u64) -> bool { (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255) }
+
+/// The byte each stand-in character means, or 256. Every one is below U+0144.
+priv fn alias_table() -> Vec<u32> {
+    let t: Vec<u32> = Vec.filled(0x144, 256)
+    for b in 0..256u64 { t[byte_alias(b).to_u64()] = b.to_u32() }
+    t
+}
+
+/// Turns a vocabulary entry's stand-in characters back into bytes, appended to `out`.
+priv fn unalias(mut out: Vec<u8>, text: str, aliases: Vec<u32>) fails { Error } {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let code: u32 = c.c
+        if code >= aliases.len() || aliases[code.to_u64()] == 256 { fail Error.BadToken { text: text.clone() } }
+        out.push(aliases[code.to_u64()].to_u8())
+        at += c.len
+    }
+}
+
+pub fn Tokenizer.parse(json: [u8]) -> Tokenizer fails { Error } {
+    parse_file(json) catch {
+        std.json.Bad { at, .. } => fail Error.BadJson { at }
+        e => fail e
+    }
+}
+
+priv fn parse_file(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let model = top.field("model")?
+    let aliases = alias_table()
+    // Entries come in any order, so collect them before laying the pool out by id.
+    let bytes: Vec<u8> = []
+    let spans: Vec<(u64, u64)> = []
+    let vocab = model.field("vocab")?
+    while vocab.next_field()? is .Some(f) {
+        let id = f.value.as_u64()?
+        if id >= MAX_IDS { fail Error.BadVocab }
+        let from = bytes.len()
+        unalias(mut bytes, json_text(f.key_raw)?, aliases)?
+        while spans.len() <= id { spans.push((0, 0)) }
+        spans[id] = (from, bytes.len())
+    }
+    let ordinary = spans.len()
+    let wholes: Vec<Whole> = []
+    let added = top.field("added_tokens")?
+    while added.next_elem()? is .Some(t) {
+        let id = t.field("id")?.as_u64()?
+        if id >= MAX_IDS || id < ordinary { fail Error.BadVocab }
+        let from = bytes.len()
+        bytes.push_str(t.field("content")?.as_str()?)
+        if bytes.len() == from { fail Error.BadVocab }
+        while spans.len() <= id { spans.push((0, 0)) }
+        spans[id] = (from, bytes.len())
+        wholes.push(Whole { id: id.to_u32(), control: t.bool_or("special", false)? })
+    }
+    wholes.sort_by { a, b =>
+        let (x, y) = (spans[a.id.to_u64()], spans[b.id.to_u64()])
+        if x.1 - x.0 > y.1 - y.0 { .Less } else if x.1 - x.0 < y.1 - y.0 { .Greater } else { .Equal }
+    }
+    let k = Tokenizer {
+        pool: Vec.with_capacity_u8(bytes.len())
+        starts: Vec.with_capacity(spans.len() + 1)
+        slots: Vec.filled(slot_count(ordinary), NONE)
+        byte_ids: []
+        merges: Map.with_capacity(600_000)
+        wholes: move wholes
+        stops: []
+    }
+    for s in spans {
+        k.starts.push(k.pool.len())
+        k.pool.push_bytes(bytes.view_of()[s.0..s.1])
+    }
+    k.starts.push(k.pool.len())
+    for id in 0..ordinary { k.insert(id.to_u32()) }
+    for b in 0..256u64 {
+        let one: [u8; 1] = [b.to_u8()]
+        let id = k.find(one)
+        if id == NONE { fail Error.BadVocab }
+        k.byte_ids.push(id)
+    }
+    for name in STOPS { if k.whole(name) is .Some(id) { k.stops.push(id) } }
+    let merges = model.field("merges")?
+    let rank: u64 = 0
+    let joined: Vec<u8> = []
+    while merges.next_elem()? is .Some(m) {
+        joined.clear()
+        let left: u64 = 0
+        // A pair is an array of two, or in older files one string with a space between, which no token has.
+        if m.kind()? == .Str {
+            let both = m.as_str()?
+            let space = both.find(" ") ?? both.len()
+            unalias(mut joined, both[..space].clone(), aliases)?
+            left = joined.len()
+            unalias(mut joined, both[std.num.min(space + 1, both.len())..].clone(), aliases)?
+        } else {
+            unalias(mut joined, m.index(0)?.as_str()?, aliases)?
+            left = joined.len()
+            unalias(mut joined, m.index(1)?.as_str()?, aliases)?
+        }
+        let a = k.find(joined.view_of()[0..left])
+        let b = k.find(joined.view_of()[left..])
+        let whole = k.find(joined)
+        if a == NONE || b == NONE || whole == NONE { fail Error.BadToken { text: std.text.from_utf8_lossy(joined) } }
+        k.merges.insert(pair_key(a, b), rank << 32 | whole.to_u64())
+        rank += 1
+    }
+    k
+}
+
+/// A JSON string's text, given what lies between its quotes.
+priv fn json_text(raw: [u8]) -> str fails { std.json.Bad } {
+    if raw.find_byte(0, raw.len(), '\\') == raw.len() { return std.text.from_utf8_lossy(raw) }
+    let quoted: Vec<u8> = ['"']
+    quoted.push_bytes(raw)
+    quoted.push('"')
+    std.json.Cursor.new(quoted).as_str()?
+}
+
+/// A power of two that leaves the table at most half full.
+priv fn slot_count(n: u64) -> u64 {
+    let c: u64 = 1024
+    while c < 2 * n { c *= 2 }
+    c
+}
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn hash(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in b { h = (h ^ x.to_u64()) * 0x0000_0100_0000_01b3 }
+    h ^ (h >> 29)
+}
+
+priv fn Tokenizer.insert(mut k: Tokenizer, id: u32) {
+    let mask = k.slots.len() - 1
+    let at = hash(k.bytes(id)) & mask
+    while k.slots[at] != NONE { at = (at + 1) & mask }
+    k.slots[at] = id
+}
+
+/// The ordinary token with exactly these bytes, or [[NONE]].
+priv fn Tokenizer.find(k: Tokenizer, b: [u8]) -> u32 {
+    let mask = k.slots.len() - 1
+    let at = hash(b) & mask
+    while k.slots[at] != NONE {
+        if k.bytes(k.slots[at]).eq(b) { return k.slots[at] }
+        at = (at + 1) & mask
+    }
+    NONE
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 { a.to_u64() << 32 | b.to_u64() }
+
+// --- Tokens ------------------------------------------------------------------------------------
+
+pub fn Tokenizer.len(k: Tokenizer) -> u64 { k.starts.len() - 1 }
+
+/// A token's raw bytes, which needn't be whole characters. Empty for an id past the end.
+pub fn Tokenizer.bytes(k: Tokenizer, id: u32) -> [u8] {
+    let i = id.to_u64()
+    if i + 1 >= k.starts.len() { return k.pool.view_of()[0..0] }
+    k.pool.view_of()[k.starts[i]..k.starts[i + 1]]
+}
+
+/// The id of an added token by its text, such as `<|im_end|>`.
+pub fn Tokenizer.whole(k: Tokenizer, text: str) -> Option<u32> {
+    for w in k.wholes { if k.bytes(w.id).eq(text) { return .Some(w.id) } }
+    .None
+}
+
+pub fn Tokenizer.is_control(k: Tokenizer, id: u32) -> bool {
+    for w in k.wholes { if w.id == id { return w.control } }
+    false
+}
+
+/// Whether the model means to stop here.
+pub fn Tokenizer.is_stop(k: Tokenizer, id: u32) -> bool {
+    for s in k.stops { if s == id { return true } }
+    false
+}
+
+/// Appends the tokens of `text`. Added tokens written out in it are matched whole, but control tokens only if
+/// `control`, so that a user can't pose as the system.
+pub fn Tokenizer.encode(k: Tokenizer, mut out: Vec<u32>, text: str, control: bool) {
+    let b: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        // Every added token of these models starts with `<`.
+        if b[i] == '<' {
+            if k.whole_at(b, i, control) is .Some(id) {
+                k.encode_text(mut out, text[from..i])
+                out.push(id)
+                i += k.bytes(id).len()
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    k.encode_text(mut out, text[from..])
+}
+
+/// The longest added token that stands at `i`.
+priv fn Tokenizer.whole_at(k: Tokenizer, b: [u8], i: u64, control: bool) -> Option<u32> {
+    for w in k.wholes { if (control || !w.control) && b[i..].starts_with(k.bytes(w.id)) { return .Some(w.id) } }
+    .None
+}
+
+/// Text with no added tokens in it.
+priv fn Tokenizer.encode_text(k: Tokenizer, mut out: Vec<u32>, raw: str) {
+    if raw.is_empty() { return }
+    let text = qwen35.nfc.normalize(raw)
+    let b: [u8] = text
+    let chars = classify(text)
+    let i: u64 = 0
+    while i + 1 < chars.len() {
+        let next = word_end(chars, i)
+        k.merge_word(mut out, b[chars[i].at..chars[next].at])
+        i = next
+    }
+}
+
+/// A stretch of the text that is one token so far, in a list linked by index.
+@derive(Copy)
+struct Piece {
+    from: u64
+    /// 0 once it has joined its left neighbour.
+    len: u64
+    prev: u64
+    next: u64
+    id: u32
+}
+
+/// Two neighbours that may join, best first: by `rank`, then from the left.
+@derive(Copy)
+struct Pair {
+    rank: u64
+    left: u64
+    /// Their length together, by which an outdated entry is known.
+    len: u64
+    id: u32
+}
+
+priv fn Pair.before(a: Pair, b: Pair) -> bool { a.rank < b.rank || (a.rank == b.rank && a.left < b.left) }
+
+/// Puts `p` into a binary heap.
+priv fn push_pair(mut heap: Vec<Pair>, p: Pair) {
+    let i = heap.len()
+    heap.push(p)
+    while i > 0 && p.before(heap[(i - 1) / 2]) {
+        heap[i] = heap[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    heap[i] = p
+}
+
+/// Takes the best one out.
+priv fn pop_pair(mut heap: Vec<Pair>) -> Pair requires heap.len() > 0 {
+    let best = heap[0]
+    let last = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    let n = heap.len()
+    if n == 0 { return best }
+    let i: u64 = 0
+    loop {
+        let c = 2 * i + 1
+        if c >= n { break }
+        if c + 1 < n && heap[c + 1].before(heap[c]) { c += 1 }
+        if !heap[c].before(last) { break }
+        heap[i] = heap[c]
+        i = c
+    }
+    heap[i] = last
+    best
+}
+
+/// What joining pieces `a` and `b` would give, if anything.
+priv fn Tokenizer.join(k: Tokenizer, p: Vec<Piece>, a: u64, b: u64) -> Option<Pair> {
+    let .Some(m) = k.merges.get_view(pair_key(p[a].id, p[b].id)) else { return .None }
+    let v = m.to_owned()
+    .Some(Pair { rank: v >> 32, left: a, len: p[a].len + p[b].len, id: (v & 0xffff_ffff).to_u32() })
+}
+
+/// Joins neighbours until none can, and returns the pieces left, still linked from the first on.
+priv fn Tokenizer.merge(k: Tokenizer, mut p: Vec<Piece>) {
+    let heap: Vec<Pair> = []
+    for i in 1..p.len() { if k.join(p, i - 1, i) is .Some(x) { push_pair(mut heap, x) } }
+    while heap.len() > 0 {
+        let best = pop_pair(mut heap)
+        let a = best.left
+        let b = p[a].next
+        if p[a].len == 0 || b >= p.len() || p[a].len + p[b].len != best.len { continue }
+        p[a].len = best.len
+        p[a].id = best.id
+        p[a].next = p[b].next
+        p[b].len = 0
+        if p[a].next < p.len() {
+            p[p[a].next].prev = a
+            if k.join(p, a, p[a].next) is .Some(x) { push_pair(mut heap, x) }
+        }
+        if a > 0 { if k.join(p, p[a].prev, a) is .Some(x) { push_pair(mut heap, x) } }
+    }
+}
+
+/// One word of byte-level BPE, merged up from its bytes, lowest rank first.
+priv fn Tokenizer.merge_word(k: Tokenizer, mut out: Vec<u32>, word: [u8]) {
+    let p: Vec<Piece> = Vec.with_capacity(word.len())
+    for i in 0..word.len() { p.push(Piece { from: i, len: 1, prev: std.num.max(i, 1) - 1, next: i + 1, id: k.byte_ids[word[i].to_u64()] }) }
+    k.merge(mut p)
+    for x in p { if x.len > 0 { out.push(x.id) } }
+}
+
+// --- Splitting into words ----------------------------------------------------------------------
+
+/// A character: where it starts, its code point, and its class from [[qwen35.unicode]].
+@derive(Copy)
+struct Char {
+    at: u64
+    code: u32
+    kind: u32
+}
+
+/// Marks the end of the text, so the matchers can look one past the last character.
+const END: u32 = 7
+
+/// The characters of `text`, then one [[END]].
+priv fn classify(text: str) -> Vec<Char> {
+    let v: Vec<Char> = Vec.with_capacity(text.len() + 1)
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let code: u32 = c.c
+        v.push(Char { at, code, kind: qwen35.unicode.class_of(code) })
+        at += c.len
+    }
+    v.push(Char { at, code: 0, kind: END })
+    v
+}
+
+priv fn is_newline(c: Char) -> bool { c.kind != END && (c.code == '\n' || c.code == '\r') }
+
+/// `[\p{L}\p{M}]`
+priv fn is_letter(c: Char) -> bool { c.kind == qwen35.unicode.UPPER || c.kind == qwen35.unicode.LOWER || c.kind == qwen35.unicode.LETTER || c.kind == qwen35.unicode.MARK }
+
+/// `[^\r\n\p{L}\p{N}]`
+priv fn is_prefix(c: Char) -> bool { !is_newline(c) && (c.kind == qwen35.unicode.OTHER || c.kind == qwen35.unicode.MARK || c.kind == qwen35.unicode.SPACE) }
+
+/// Where the word that starts at `i` ends. This is the file's `Split` pattern, whose alternatives are tried in order:
+///
+/// 1. `(?i:'s|'t|'re|'ve|'m|'ll|'d)`
+/// 2. `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`
+/// 3. `\p{N}`
+/// 4. ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*`
+/// 5. `\s*[\r\n]+`
+/// 6. `\s+(?!\S)`
+/// 7. `\s+`
+priv fn word_end(c: [Char], i: u64) -> u64 {
+    if contraction(c, i) is .Some(e) { return e }
+    // A mark may be the prefix as well as a letter, which comes to the same.
+    let e = if is_prefix(c[i]) && is_letter(c[i + 1]) { i + 1 } else { i }
+    if is_letter(c[e]) {
+        while is_letter(c[e]) { e += 1 }
+        return e
+    }
+    if c[i].kind == qwen35.unicode.NUMBER { return i + 1 }
+    let s = if c[i].code == ' ' { i + 1 } else { i }
+    if c[s].kind == qwen35.unicode.OTHER {
+        while c[s].kind == qwen35.unicode.OTHER { s += 1 }
+        while is_newline(c[s]) { s += 1 }
+        return s
+    }
+    // Only white space is left.
+    let after_newline = i
+    while c[e].kind == qwen35.unicode.SPACE {
+        e += 1
+        if is_newline(c[e - 1]) { after_newline = e }
+    }
+    if after_newline > i { return after_newline }
+    if c[e].kind != END && e - i > 1 { e - 1 } else { e }
+}
+
+/// The end of `'s`, `'t`, `'re`, `'ve`, `'m`, `'ll` or `'d` at `i`, in either case.
+priv fn contraction(c: [Char], i: u64) -> Option<u64> {
+    if c[i].code != '\'' { return .None }
+    let a = lower(c[i + 1].code)
+    if a == 's' || a == 't' || a == 'm' || a == 'd' { return .Some(i + 2) }
+    if c[i + 1].kind == END { return .None }
+    let b = lower(c[i + 2].code)
+    if (b == 'e' && (a == 'r' || a == 'v')) || (a == 'l' && b == 'l') { .Some(i + 3) } else { .None }
+}
+
+/// ASCII lower case, plus the long s, which folds to `s`.
+priv fn lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { return c + 32 }
+    if c == 0x17f { 's' } else { c }
+}
+
+// --- Chat --------------------------------------------------------------------------------------
+
+/// Appends one user message and the start of the answer to it, as `chat_template.jinja` renders them. The first turn
+/// has nothing before it; a later one first ends the reply before it, whose stop token the state never took in. Without
+/// `think`, the model finds its thoughts already closed.
+pub fn Tokenizer.turn(k: Tokenizer, mut out: Vec<u32>, user: str, first: bool, think: bool) {
+    k.encode(mut out, if first { "<|im_start|>user\n" } else { "<|im_end|>\n<|im_start|>user\n" }, true)
+    k.encode(mut out, user.trim(), false)
+    // One piece, because two line breaks together are a token of their own.
+    k.encode(mut out, if think { "<|im_end|>\n<|im_start|>assistant\n<think>\n" } else { "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" }, true)
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+/// The words `text` splits into, joined with `|`.
+priv fn words(text: str) -> str {
+    let c = classify(text)
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < c.len() {
+        let e = word_end(c, i)
+        if i > 0 { out.push("|") }
+        out.push(text[c[i].at..c[e].at])
+        i = e
+    }
+    out
+}
+
+test "words split as the pattern says" {
+    assert words("Why does ice float?") == "Why| does| ice| float|?"
+    assert words("Hello, world!!\n\nNew") == "Hello|,| world|!!\n\n|New"
+    assert words("it's WE'LL don'T x'y") == "it|'s| WE|'LL| don|'T| x|'y"
+    assert words("12345 6") == "1|2|3|4|5| |6"
+    assert words("a   b") == "a|  | b"
+    assert words("a  \n  b") == "a|  \n| | b"
+    assert words("end  ") == "end|  "
+    assert words("a/b //\n/x") == "a|/b| //\n|/x"
+    assert words("(foo) _bar") == "(foo|)| _|bar"
+}
+
+test "marks count as letters" {
+    assert words("1\u{301}2") == "1|\u{301}|2"
+    assert words("!\u{301}a") == "!\u{301}a"
+    assert words("\u{915}\u{93f} \u{915}") == "\u{915}\u{93f}| \u{915}"
+    assert words("") == ""
+}
+
+/// A tokenizer over the 256 bytes, three merges and four added tokens.
+priv fn tiny_json() -> str {
+    let s = "{\"added_tokens\":[{\"id\":260,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":261,\"content\":\"<|im_end|>b|>\",\"special\":true},{\"id\":262,\"content\":\"<think>\",\"special\":false},{\"id\":263,\"content\":\"<|im_start|>\",\"special\":true}],\"model\":{\"vocab\":{"
+    for b in 0..256u64 {
+        let c = byte_alias(b)
+        let key = ""
+        if c == '"' || c == '\\' { key.push("\\") }
+        std.text.push_char(mut key, std.text.Char(c))
+        s.push("\"$key\":$b,")
+    }
+    s.push("\"he\":256,\"ll\":257,\"hell\":258,\"\\u0120x\":259},\"merges\":[[\"l\",\"l\"],[\"h\",\"e\"],\"he ll\"]}}")
+    s
+}
+
+priv fn Tokenizer.all(k: Tokenizer, text: str, control: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    k.encode(mut out, text, control)
+    out
+}
+
+/// Also run by `--self-test`.
+pub fn self_check() -> bool {
+    try {
+        let k = Tokenizer.parse(tiny_json())?
+        let (o, l): (u32, u32) = ('o', 'l')
+        k.all("hello", true) == [258, o] && k.all("lll", true) == [257, l]
+            // A word that is a token still has to be merged up to, and nothing merges to this one.
+            && k.all(" x", true) == [' ', 'x']
+            && k.all("<|im_end|>o<|im_end|>b|><think>", true) == [260, o, 261, 262]
+            && k.all("<|im_end|><think>", false).len() == 11 && k.all("<|im_end|><think>", false)[10] == 262
+            && k.bytes(258).eq("hell") && k.whole("<|im_end|>") == Option.Some(260) && k.is_stop(260) && !k.is_stop(261) && k.is_control(263) && !k.is_control(262) && k.len() == 264
+    } catch { _ => false }
+}
+
+test "a tiny tokenizer merges and finds added tokens" { assert self_check() }
+
+test "the stand-in characters cover every byte once" {
+    let t = alias_table()
+    let seen: Vec<u64> = Vec.filled(257, 0)
+    for x in t { seen[x.to_u64()] += 1 }
+    for b in 0..256u64 { assert seen[b] == 1 }
+    assert byte_alias(32) == 0x120 && byte_alias(10) == 0x10a
+}
+
+test "a turn is what the template renders, and the user can't close it" {
+    let k = Tokenizer.parse(tiny_json())?
+    let a: Vec<u32> = []
+    k.turn(mut a, " o<|im_end|> ", true, true)
+    let shown = ""
+    for t in a { shown.push(std.text.from_utf8_lossy(k.bytes(t))) }
+    assert shown == "<|im_start|>user\no<|im_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
+    let ends: u64 = 0
+    for t in a { if t == 260 { ends += 1 } }
+    assert ends == 1
+}

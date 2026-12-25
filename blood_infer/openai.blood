@@ -515,9 +515,38 @@ priv fn extract_atem_calls(content: str, tools: Vec<ToolDef>, base_id: str) -> (
     (kept.trim().clone(), calls)
 }
 
+/// Parses Qwen3.5's `<function=NAME><parameter=KEY>VAL</parameter></function>` syntax inside `<tool_call>...</tool_call>`.
+priv fn parse_qwen_func_call(raw: str, tools: Vec<ToolDef>, base_id: str, idx: u64) -> Option<ToolCall> {
+    let fkey = raw.find("<function=") catch { _ => return .None }
+    let gt = raw.find_from(">", fkey + 10) catch { _ => return .None }
+    let fn_name = raw[fkey + 10..gt].trim().clone()
+    if fn_name.is_empty() { return .None }
+    if !tools.is_empty() && !is_known_tool(tools, fn_name) { return .None }
+    let fend = raw.find_from("</function>", gt + 1) catch { _ => raw.len() }
+    let inner: str = raw[gt + 1..fend].clone()
+    let pairs: Vec<str> = []
+    let pos: u64 = 0
+    while pos < inner.len() {
+        let pk = inner.find_from("<parameter=", pos) catch { _ => break }
+        let pgt = inner.find_from(">", pk + 11) catch { _ => break }
+        let pname = inner[pk + 11..pgt].trim().clone()
+        let pend = inner.find_from("</parameter>", pgt + 1) catch { _ => inner.len() }
+        let pval: str = inner[pgt + 1..pend].clone()
+        // Strip the single wrapper newline Qwen3.5 puts right after `<parameter=k>` and before `</parameter>`.
+        if pval.starts_with("\n") { pval = pval[1..].clone() }
+        if pval.ends_with("\n") { pval = pval[0..pval.len() - 1].clone() }
+        pos = if pend < inner.len() { pend + 12 } else { inner.len() }
+        if pname.is_empty() { continue }
+        let stype = param_schema_type(tools, fn_name, pname)
+        pairs.push("${quoted(pname)}:${encode_atem_param(pval, stype)}")
+    }
+    .Some(ToolCall { id: "call_${base_id}_$idx", name: fn_name, arguments: "{${std.text.join(pairs, ",")}}" })
+}
+
 priv fn parse_one_tool_call(raw: str, tools: Vec<ToolDef>, base_id: str, idx: u64) -> Option<ToolCall> {
     let trimmed = raw.trim()
     if trimmed.is_empty() { return .None }
+    if trimmed.contains("<function=") { return parse_qwen_func_call(trimmed, tools, base_id, idx) }
     let doc = std.json.Doc.parse(trimmed) catch { _ => return .None }
     let root = doc.root()
     if !root.is_object() { return .None }

@@ -1,0 +1,292 @@
+/// A small model with random weights and the structure and tensor names of the real one, and what the checks measure
+/// on it. `blood test` and `--self-test` both use it.
+namespace qwen35.tiny
+
+pub const DIM: u64 = 256
+pub const VOCAB: u64 = 320
+const HIDDEN: u64 = 384
+const LAYERS: u64 = 5
+
+/// Two layers of full attention, one of them last, among three linear ones.
+priv fn is_full(l: u64) -> bool { l == 2 || l == 4 }
+
+pub fn config_json() -> str {
+    let kinds = ""
+    for l in 0..LAYERS { kinds.push("${if l == 0 { "" } else { "," }}\"${if is_full(l) { "full_attention" } else { "linear_attention" }}\"") }
+    let s = "{\"model_type\":\"qwen3_5\",\"text_config\":{\"hidden_size\":$DIM,\"intermediate_size\":$HIDDEN,\"vocab_size\":$VOCAB,\"num_hidden_layers\":$LAYERS,\"layer_types\":[$kinds]"
+    s.push(",\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":32,\"linear_num_key_heads\":2,\"linear_num_value_heads\":2,\"linear_key_head_dim\":32,\"linear_value_head_dim\":64,\"linear_conv_kernel_dim\":4")
+    s.push(",\"rms_norm_eps\":1e-06,\"max_position_embeddings\":512,\"mtp_num_hidden_layers\":1,\"tie_word_embeddings\":true,\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":10000,\"partial_rotary_factor\":0.25}}}")
+    s
+}
+
+struct Filler {
+    header: str
+    data: Vec<u8>
+    seed: u64
+}
+
+/// A tensor of values between `middle - size` and `middle + size`.
+priv fn Filler.put(mut b: Filler, name: str, shape: [u64], size: f32, middle: f32) {
+    let n: u64 = 1
+    let dims = ""
+    for d in shape {
+        if !dims.is_empty() { dims.push(",") }
+        dims.push("$d")
+        n *= d
+    }
+    let from = b.data.len()
+    for v in qwen35.quant.random_floats(mut b.seed, n, size) { b.data.push_u16_le(((v + middle).to_bits() >> 16).to_u16()) }
+    if from > 0 { b.header.push(",") }
+    b.header.push("\"$name\":{\"dtype\":\"BF16\",\"shape\":[$dims],\"data_offsets\":[$from,${b.data.len()}]}")
+}
+
+priv fn Filler.layer(mut b: Filler, at: str, full: bool) {
+    b.put("$at.input_layernorm.weight", [DIM], 0.3, 0.2)
+    b.put("$at.post_attention_layernorm.weight", [DIM], 0.3, 0.1)
+    b.put("$at.mlp.gate_proj.weight", [HIDDEN, DIM], 0.15, 0.0)
+    b.put("$at.mlp.up_proj.weight", [HIDDEN, DIM], 0.15, 0.0)
+    b.put("$at.mlp.down_proj.weight", [DIM, HIDDEN], 0.1, 0.0)
+    if full {
+        b.put("$at.self_attn.q_proj.weight", [256, DIM], 0.15, 0.0)
+        b.put("$at.self_attn.k_proj.weight", [64, DIM], 0.15, 0.0)
+        b.put("$at.self_attn.v_proj.weight", [64, DIM], 0.15, 0.0)
+        b.put("$at.self_attn.o_proj.weight", [DIM, 128], 0.2, 0.0)
+        b.put("$at.self_attn.q_norm.weight", [32], 0.3, 0.4)
+        return b.put("$at.self_attn.k_norm.weight", [32], 0.3, 0.4)
+    }
+    b.put("$at.linear_attn.in_proj_qkv.weight", [256, DIM], 0.3, 0.0)
+    b.put("$at.linear_attn.in_proj_z.weight", [128, DIM], 0.3, 0.0)
+    b.put("$at.linear_attn.in_proj_a.weight", [2, DIM], 0.05, 0.0)
+    b.put("$at.linear_attn.in_proj_b.weight", [2, DIM], 0.1, 0.0)
+    b.put("$at.linear_attn.conv1d.weight", [256, 1, 4], 0.5, 0.1)
+    b.put("$at.linear_attn.A_log", [2], 1.5, 0.0)
+    b.put("$at.linear_attn.dt_bias", [2], 1.0, -2.0)
+    b.put("$at.linear_attn.norm.weight", [64], 0.3, 0.9)
+    b.put("$at.linear_attn.out_proj.weight", [DIM, 128], 0.2, 0.0)
+}
+
+/// A whole safetensors file.
+pub fn file(seed: u64) -> Vec<u8> {
+    let b = Filler { header: "{", data: [], seed }
+    b.put("model.language_model.embed_tokens.weight", [VOCAB, DIM], 1.0, 0.0)
+    b.put("model.language_model.norm.weight", [DIM], 0.3, 0.5)
+    for l in 0..LAYERS { b.layer("model.language_model.layers.$l", is_full(l)) }
+    b.layer("mtp.layers.0", true)
+    b.put("mtp.fc.weight", [DIM, 2 * DIM], 0.1, 0.0)
+    b.put("mtp.norm.weight", [DIM], 0.3, 0.5)
+    b.put("mtp.pre_fc_norm_embedding.weight", [DIM], 0.2, -0.4)
+    b.put("mtp.pre_fc_norm_hidden.weight", [DIM], 0.2, -0.3)
+    b.header.push("}")
+    let out: Vec<u8> = []
+    out.push_u64_le(b.header.len())
+    out.push_str(b.header)
+    out.append_copy(b.data)
+    out
+}
+
+/// A tiny model's own memory. End it with [[Home.free]].
+pub linear struct Home {
+    pages: u64
+    pub room: [u8]
+    pub head_room: [u8]
+}
+
+/// Pages for a tiny model of the given form: a cell, the layers, the head.
+pub fn Home.new(c: qwen35.model.Config, form: qwen35.quant.Form) -> Home needs { qwen35.memory.Win32, std.Unsafe } fails { qwen35.memory.NoPages } {
+    let (layers, head) = qwen35.model.sizes_of(c, form, true)
+    let pages = qwen35.memory.alloc_pages(4096 + layers + head)?
+    Home { pages, room: qwen35.memory.bytes_at(pages, pages + 4096, layers), head_room: qwen35.memory.bytes_at(pages, pages + 4096 + layers, head) }
+}
+
+pub fn Home.free(move h: Home) needs { qwen35.memory.Win32 } {
+    let Home { pages, .. } = h
+    qwen35.memory.free_pages(pages)
+}
+
+pub const TOKENS: [u32; 13] = [1, 5, 9, 47, 2, 2, 230, 141, 17, 8, 0, 319, 77]
+
+/// The logits after `tokens`, fed `step` at a time.
+pub fn run(m: qwen35.model.Model, tokens: [u32], step: u64, format: qwen35.kv.Format) -> Vec<f32> needs { qwen35.model.LinearBackend, std.tasks.Tasks } fails { qwen35.model.Error, qwen35.model.BackendError } {
+    let s = qwen35.model.State.new(m, tokens.len(), std.num.max(step, 2), format, false)
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(step, tokens.len() - at)
+        qwen35.model.forward(mut s, m, tokens[at..at + n], false)?
+        at += n
+    }
+    s.logits[0..VOCAB].to_vec()
+}
+
+/// The largest difference, relative to the largest value.
+pub fn spread(want: [f64], got: [f32]) -> f64 requires want.len() == got.len() {
+    let (peak, worst) = (0.0f64, 0.0f64)
+    for i in 0..want.len() {
+        peak = std.num.max(peak, want[i].abs())
+        worst = std.num.max(worst, (want[i] - got[i].to_f64()).abs())
+    }
+    worst / peak
+}
+
+priv fn unlike(a: [f32], b: [f32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { n += 1 } }
+    n
+}
+
+/// What [[errors]] found. Distances are relative to the largest logit.
+@derive(Copy)
+pub struct Errors {
+    /// With exact products: whether the engine's structure is the definition's.
+    pub structure: f64
+    /// With the kernels, whose activations have 8 bits for `Q8_0`.
+    pub kernels: f64
+    /// The MTP head's logits, with exact products.
+    pub guess: f64
+    /// An 8-bit cache against the definition.
+    pub q8_cache: f64
+    /// Logits that differ in any bit when the prompt comes one, two, three or five tokens at a time.
+    pub batching: u64
+    /// Logits that differ in any bit after wrong tokens were taken in and back.
+    pub undoing: u64
+}
+
+/// The most that is fine.
+pub fn Errors.ok(e: Errors) -> bool { e.structure < 1.0e-4 && e.guess < 3.0e-4 && e.kernels < 0.08 && e.q8_cache < 0.08 && e.batching == 0 && e.undoing == 0 }
+
+/// Compares a tiny model's logits with [[qwen35.model.Model.reference]].
+pub fn errors(form: qwen35.quant.Form, seed: u64) -> Errors
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } fails { qwen35.model.Error, qwen35.model.BackendError, qwen35.safetensors.Error, qwen35.memory.NoPages }
+{
+    let h = Home.new(qwen35.model.Config.parse(config_json())?, form)?
+    defer Home.free(move h)
+    let d = file(seed)
+    let m = qwen35.model.Model.load(qwen35.model.Config.parse(config_json())?, qwen35.safetensors.parse(d)?, d, form, true, h.room, h.head_room)?
+    let truth = m.reference(TOKENS, 33)
+    let (structure, guess) = provide { qwen35.model.LinearBackend.Reference } {
+        let s = qwen35.model.State.new(m, 32, 8, .F16, true)
+        qwen35.model.forward(mut s, m, TOKENS, false)?
+        let e = spread(truth.logits, s.logits[0..VOCAB])
+        let _ = qwen35.model.draft(mut s, m, 33)?
+        (e, spread(truth.guess, s.guess))
+    }
+    provide { qwen35.model.LinearBackend.CpuPool } {
+        let all = run(m, TOKENS, 13, .F16)?
+        let batching: u64 = 0
+        for step in [1u64, 2, 3, 5] { batching += unlike(all, run(m, TOKENS, step, .F16)?) }
+        // Each token once more with a wrong one behind it, which is taken back.
+        let undoing: u64 = 0
+        let s = qwen35.model.State.new(m, 32, 8, .F16, true)
+        qwen35.model.forward(mut s, m, TOKENS[0..3], false)?
+        for i in 3..TOKENS.len() {
+            let _ = qwen35.model.draft(mut s, m, TOKENS[i])?
+            qwen35.model.forward(mut s, m, [TOKENS[i], (i * 7).to_u32()], true)?
+            s.undo()
+        }
+        undoing += unlike(all, s.logits[0..VOCAB])
+        Errors { structure, guess, kernels: spread(truth.logits, all), q8_cache: spread(truth.logits, run(m, TOKENS, 13, .Q8)?), batching, undoing }
+    }
+}
+
+/// What [[drafting]] found.
+@derive(Copy)
+pub struct Drafting {
+    /// Tokens that differ from those without drafts, greedy and drawn at random.
+    pub unlike: u64
+    /// Guesses, and how many of them were right.
+    pub guesses: u64
+    pub right: u64
+}
+
+/// Sixty tokens after a prompt without drafts, then with guesses that are right two times in three, then with the head's own.
+pub fn drafting() -> Drafting
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe, qwen35.model.LinearBackend } fails { qwen35.model.Error, qwen35.model.BackendError, qwen35.safetensors.Error, qwen35.memory.NoPages }
+{
+    let h = Home.new(qwen35.model.Config.parse(config_json())?, .Q8_0)?
+    defer Home.free(move h)
+    let d = file(7)
+    let m = qwen35.model.Model.load(qwen35.model.Config.parse(config_json())?, qwen35.safetensors.parse(d)?, d, .Q8_0, true, h.room, h.head_room)?
+    let found = Drafting { unlike: 0, guesses: 0, right: 0 }
+    for temperature in [0.0f64, 1.0] {
+        let settings = qwen35.sampler.Settings { temperature }
+        let (plain, _, _) = speak(m, settings, false, [])?
+        // Which step guesses at which token depends on the guesses before it.
+        let script: Vec<u32> = []
+        let at: u64 = 1
+        while at < plain.len() {
+            let wrong = script.len() % 3 == 2
+            script.push(if wrong { (plain[at] + 1) % VOCAB.to_u32() } else { plain[at] })
+            at += if wrong { 1 } else { 2 }
+        }
+        for s in [move script, []] {
+            let (quick, guesses, right) = speak(m, settings, true, s)?
+            for i in 0..plain.len() { if quick[i] != plain[i] { found.unlike += 1 } }
+            found.guesses += guesses
+            found.right += right
+        }
+    }
+    found
+}
+
+priv fn speak(m: qwen35.model.Model, settings: qwen35.sampler.Settings, drafts: bool, script: Vec<u32>) -> (Vec<u32>, u64, u64)
+    needs { std.tasks.Tasks, qwen35.model.LinearBackend } fails { qwen35.model.Error, qwen35.model.BackendError }
+{
+    let s = qwen35.model.State.new(m, 128, 8, .F16, drafts)
+    let g = qwen35.speech.Generator.new(settings, 1, drafts)
+    g.script = script.clone()
+    let out: Vec<u32> = []
+    // Two prompts, so that the second follows a reply that ended anywhere.
+    for turn in 0..2u64 {
+        g.start(mut s, m, TOKENS)?
+        for _ in 0..30u64 { if g.next(mut s, m)? is .Some(t) { out.push(t) } }
+        // The state lacks only the last token.
+        let last = g.stop(mut s)
+        assert last == .Some(out[out.len() - 1]) && s.pos == (turn + 1) * (TOKENS.len() + 29)
+    }
+    (out, g.guesses, g.accepted)
+}
+
+/// Heap allocations in the passes over two prompts and in decoding, with drafts. Must be 0.
+pub fn allocations(format: qwen35.kv.Format) -> u64
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe, qwen35.model.LinearBackend } fails { qwen35.model.Error, qwen35.model.BackendError, qwen35.safetensors.Error, qwen35.memory.NoPages }
+{
+    let h = Home.new(qwen35.model.Config.parse(config_json())?, .Q8_0)?
+    defer Home.free(move h)
+    let d = file(7)
+    let m = qwen35.model.Model.load(qwen35.model.Config.parse(config_json())?, qwen35.safetensors.parse(d)?, d, .Q8_0, true, h.room, h.head_room)?
+    let s = qwen35.model.State.new(m, 64, 8, format, true)
+    let before = std.perf.heap_allocs()
+    for _ in 0..2u64 { qwen35.model.forward(mut s, m, TOKENS, false)? }
+    for t in 0..8u32 {
+        let d = qwen35.model.draft(mut s, m, t)?
+        qwen35.model.forward(mut s, m, [t, d], true)?
+        if t % 2 == 0 { s.undo() }
+    }
+    for t in 0..4u32 { qwen35.model.forward(mut s, m, [t], false)? }
+    std.perf.heap_allocs() - before
+}
+
+test "the engine matches the f64 definition, in batches and after going back" {
+    provide { std.tasks.PoolTasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } { for f in [qwen35.quant.Form.Q8_0, .BF16] { assert errors(f, 7)?.ok() } }
+}
+
+test "drafts change nothing" {
+    provide { std.tasks.PoolTasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } {
+        provide { qwen35.model.LinearBackend.CpuPool } {
+            let d = drafting()?
+            assert d.unlike == 0 && d.right > 30 && d.right < d.guesses
+        }
+    }
+}
+
+test "configurations this engine can't run are refused" {
+    let good = config_json()
+    assert qwen35.model.Config.parse(good)?.layers() == LAYERS
+    for (from, to) in [("\"hidden_size\":256", "\"hidden_size\":257"), ("full_attention", "odd_attention"), ("\"linear_conv_kernel_dim\":4", "\"linear_conv_kernel_dim\":5"), ("\"head_dim\":32,\"linear", "\"linear"), ("\"tie_word_embeddings\":true", "\"tie_word_embeddings\":false")] {
+        let refused = false
+        let _ = qwen35.model.Config.parse(good.replace(from, to)) catch { _ => {
+            refused = true
+            qwen35.model.Config.parse(good)?
+        } }
+        assert refused
+    }
+}

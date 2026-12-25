@@ -1,0 +1,449 @@
+/// Gated DeltaNet, the linear attention of three layers in four: a matrix per head that remembers values by key,
+/// fades by `alpha`, and corrects what it would have answered for a key by `beta` of the error.
+///
+/// For each head and token, with `S` the memory as `[value][key]`:
+///
+///     S = alpha S;  delta = beta (v - S k);  S = S + delta k^T;  out = S q
+///
+/// A row of `S` never meets another, so a layer's rows are cut into [[Lane]]s of 32 that tasks take whole, each with
+/// all the tokens of a batch. The product with the next token's key is taken on the way, so that a batch passes over
+/// `S` once per token. The sums run in the same order however the tokens come, and so give the same bits.
+namespace qwen35.delta
+
+/// Rows of the memory in a lane.
+pub const ROWS: u64 = 32
+/// The convolution's width.
+pub const TAPS: u64 = 4
+/// Tokens for which the lanes are few and long rather than single.
+const FEW: u64 = 4
+
+@derive(Copy)
+pub struct Shape {
+    pub heads: u64
+    /// Widths of a head's keys and values.
+    pub key: u64
+    pub value: u64
+}
+
+/// Queries, keys and values together.
+pub fn Shape.width(s: Shape) -> u64 { s.heads * (2 * s.key + s.value) }
+priv fn Shape.lanes(s: Shape) -> u64 { s.heads * s.value / ROWS }
+
+/// A layer's small weights.
+pub struct Cell {
+    /// The convolution, `[TAPS][width]`: how much of the token 3, 2, 1 and 0 back, for each channel.
+    pub taps: Vec<f32>
+    /// `exp(A_log)` and `dt_bias`, by head.
+    pub rate: Vec<f32>
+    pub shift: Vec<f32>
+    /// `in_proj_a` and `in_proj_b`, `[head][dim]`.
+    pub a: Vec<f32>
+    pub b: Vec<f32>
+    /// Over the values of a head, for every head the same.
+    pub norm: Vec<f32>
+    pub eps: f32
+}
+
+/// What a layer remembers of a conversation.
+pub struct Memory {
+    /// Each lane's `[ROWS][key]`.
+    lanes: Vec<Vec<f32>>
+    /// The same as it was before the last token, if the last batch was told to keep it.
+    kept: Vec<Vec<f32>>
+    /// The convolution's inputs at the last [[TAPS]] tokens, oldest first. It needs three; the fourth is for [[Memory.undo]].
+    lines: Vec<f32>
+}
+
+priv fn blank(s: Shape) -> Vec<Vec<f32>> { Vec.from_fn(s.lanes()) { _ => Vec.filled(ROWS * s.key, 0.0f32) } }
+
+/// An empty memory, with room to go back a token if `undo`.
+pub fn Memory.new(s: Shape, undo: bool) -> Memory requires s.value % ROWS == 0 && s.key % 16 == 0 {
+    Memory { lanes: blank(s), kept: if undo { blank(s) } else { [] }, lines: Vec.filled(TAPS * s.width(), 0.0) }
+}
+
+/// Bytes [[Memory.new]] takes.
+pub fn memory_size(s: Shape, undo: bool) -> u64 { 4 * (s.heads * s.key * s.value * (if undo { 2 } else { 1 }) + TAPS * s.width()) }
+
+pub fn Memory.clear(mut m: Memory) {
+    for l in mut m.lanes { std.slice.fill(mut l, 0.0) }
+    std.slice.fill(mut m.lines, 0.0)
+}
+
+/// Forgets the last token. The last batch must have been two tokens, told to keep the state between them.
+pub fn Memory.undo(mut m: Memory) requires m.kept.len() == m.lanes.len() {
+    for i in 0..m.lanes.len() { std.mem.swap(mut m.lanes[i], mut m.kept[i]) }
+    let width = m.lines.len() / TAPS
+    let i = m.lines.len()
+    while i > width {
+        i -= 1
+        m.lines[i] = m.lines[i - width]
+    }
+}
+
+/// A lane at work.
+struct Lane {
+    /// The layer's memory, lent by swapping.
+    s: Vec<f32>
+    kept: Vec<f32>
+    /// `[token][ROWS]`
+    out: Vec<f32>
+}
+
+/// Buffers that all layers share.
+pub struct Desk {
+    lanes: Vec<Lane>
+    /// For each token the convolved queries, keys and values, then every head's `alpha`, then every head's `beta`.
+    rows: Vec<f32>
+}
+
+/// Room for `batch` tokens.
+pub fn Desk.new(s: Shape, batch: u64) -> Desk {
+    Desk { lanes: Vec.from_fn(s.lanes()) { _ => Lane { s: [], kept: [], out: Vec.filled(batch * ROWS, 0.0) } }, rows: Vec.filled(batch * (s.width() + 2 * s.heads), 0.0) }
+}
+
+/// Bytes [[Desk.new]] takes.
+pub fn desk_size(s: Shape, batch: u64) -> u64 { 4 * batch * (s.heads * s.value + s.width() + 2 * s.heads) }
+
+/// The layer's answer for `n` tokens, `[token][head][value]`, ready for `out_proj`. `x` holds the normalized input, and
+/// `wide` its products with `in_proj_qkv` and then `in_proj_z`. With `keep`, two tokens leave the state between them
+/// for [[Memory.undo]].
+pub fn run(mut out: [f32], mut m: Memory, mut d: Desk, w: Cell, s: Shape, x: [f32], wide: [f32], n: u64, keep: bool) needs { std.tasks.Tasks }
+    requires n > 0 && out.len() == n * s.heads * s.value && wide.len() == n * (s.width() + s.heads * s.value) && (!keep || n == 2 && m.kept.len() == m.lanes.len())
+{
+    let width = s.width()
+    let (stride, wide_stride) = (width + 2 * s.heads, width + s.heads * s.value)
+    let dim = x.len() / n
+    let lines = m.lines.view_of()
+    std.tasks.par_for_chunks_mut(mut d.rows[0..n * stride], if n < FEW { n * stride } else { stride }) { c, mut part =>
+        for i in 0..part.len() / stride {
+            let t = c + i
+            prepare(mut part[i * stride..(i + 1) * stride], w, s, x[t * dim..(t + 1) * dim],
+                tap(lines, wide, wide_stride, width, t, 0), tap(lines, wide, wide_stride, width, t, 1), tap(lines, wide, wide_stride, width, t, 2), tap(lines, wide, wide_stride, width, t, 3))
+        }
+    }
+    m.shift(wide, wide_stride, width, n)
+    m.lend(mut d, keep)
+    let rows = d.rows.view_of()[0..n * stride]
+    std.tasks.par_for_chunks_mut(mut d.lanes, if n < FEW { std.num.max(s.lanes() / 8, 1) } else { 1 }) { c, mut part =>
+        for i in 0..part.len() { part[i].step_all(s, rows, stride, c * (if n < FEW { std.num.max(s.lanes() / 8, 1) } else { 1 }) + i, n, keep) }
+    }
+    m.lend(mut d, keep)
+    let lanes = d.lanes.view_of()
+    let (each, per) = (s.heads * s.value, s.value / ROWS)
+    std.tasks.par_for_chunks_mut(mut out, if n < FEW { n * each } else { each }) { c, mut part =>
+        for i in 0..part.len() / each {
+            let t = c + i
+            for h in 0..s.heads {
+                let to = i * each + h * s.value
+                for l in 0..per { let _ = std.slice.copy_from(mut part[to + l * ROWS..to + (l + 1) * ROWS], lanes[h * per + l].out[t * ROWS..(t + 1) * ROWS]) }
+                let z = t * wide_stride + width + h * s.value
+                gate(mut part[to..to + s.value], w.norm, w.eps, wide[z..z + s.value])
+            }
+        }
+    }
+}
+
+/// The convolution's input `3 - i` tokens before token `t` of the batch.
+priv fn tap(lines: [f32], wide: [f32], stride: u64, width: u64, t: u64, i: u64) -> [f32] from { lines, wide } {
+    if t + i >= 3 { wide[(t + i - 3) * stride..(t + i - 3) * stride + width] } else { lines[(t + i + 1) * width..(t + i + 2) * width] }
+}
+
+/// Moves the convolution's window over `n` tokens.
+priv fn Memory.shift(mut m: Memory, wide: [f32], stride: u64, width: u64, n: u64) {
+    for i in 0..TAPS {
+        if n + i >= TAPS {
+            let from = (n + i - TAPS) * stride
+            let _ = std.slice.copy_from(mut m.lines[i * width..(i + 1) * width], wide[from..from + width])
+        } else {
+            for j in 0..width { m.lines[i * width + j] = m.lines[(n + i) * width + j] }
+        }
+    }
+}
+
+/// Hands the layer's rows to the lanes, or takes them back.
+priv fn Memory.lend(mut m: Memory, mut d: Desk, keep: bool) {
+    for i in 0..m.lanes.len() {
+        std.mem.swap(mut m.lanes[i], mut d.lanes[i].s)
+        if keep { std.mem.swap(mut m.kept[i], mut d.lanes[i].kept) }
+    }
+}
+
+/// One token's queries, keys, values and gates.
+@overflow(wrap)
+priv fn prepare(mut out: [f32], w: Cell, s: Shape, x: [f32], x0: [f32], x1: [f32], x2: [f32], x3: [f32]) {
+    let width = s.width()
+    convolve(mut out[0..width], w.taps, x0, x1, x2, x3)
+    let scale = 1.0 / std.f32.sqrt(s.key.to_f32())
+    for h in 0..s.heads {
+        unit(mut out[h * s.key..(h + 1) * s.key], scale)
+        unit(mut out[(s.heads + h) * s.key..(s.heads + h + 1) * s.key], 1.0)
+        let a = product(w.a.view_of()[h * x.len()..(h + 1) * x.len()], x) + w.shift[h]
+        let b = product(w.b.view_of()[h * x.len()..(h + 1) * x.len()], x)
+        out[width + h] = std.f64.exp(-w.rate[h].to_f64() * softplus(a.to_f64())).to_f32()
+        out[width + s.heads + h] = (1.0 / (1.0 + std.f64.exp(-b.to_f64()))).to_f32()
+    }
+}
+
+priv fn softplus(x: f64) -> f64 { std.f64.max(x, 0.0) + std.f64.ln(1.0 + std.f64.exp(-x.abs())) }
+
+/// `silu` of the four inputs' sum, each channel weighted by its own taps.
+@overflow(wrap)
+priv fn convolve(mut out: [f32], taps: [f32], x0: [f32], x1: [f32], x2: [f32], x3: [f32]) requires taps.len() == 4 * out.len() && x0.len() == out.len() && x1.len() == out.len() && x2.len() == out.len() && x3.len() == out.len() {
+    let n = out.len()
+    let (t0, t1, t2, t3) = (taps[0..n], taps[n..2 * n], taps[2 * n..3 * n], taps[3 * n..4 * n])
+    for i in 0..n {
+        let x = t0[i] * x0[i] + t1[i] * x1[i] + t2[i] * x2[i] + t3[i] * x3[i]
+        out[i] = x / (1.0 + qwen35.kv.exp(-x))
+    }
+}
+
+/// Scales `x` to the length `size`.
+@overflow(wrap)
+priv fn unit(mut x: [f32], size: f32) {
+    let inv = size / std.f32.sqrt(product(x, x) + 1.0e-6)
+    for v in mut x { v *= inv }
+}
+
+/// `x . y`
+@overflow(wrap)
+pub fn product(x: [f32], y: [f32]) -> f32 requires x.len() == y.len() && x.len() % 8 == 0 {
+    let s = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < x.len() {
+        s = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i), s)
+        i += 8
+    }
+    qwen35.quant.sum8(s)
+}
+
+/// `x = norm(x) silu(z)`
+@overflow(wrap)
+priv fn gate(mut x: [f32], norm: [f32], eps: f32, z: [f32]) requires x.len() == norm.len() && x.len() == z.len() {
+    let inv = 1.0 / std.f32.sqrt(product(x, x) / x.len().to_f32() + eps)
+    for i in 0..x.len() { x[i] = x[i] * inv * norm[i] * (z[i] / (1.0 + qwen35.kv.exp(-z[i]))) }
+}
+
+/// Takes in `n` tokens. The lane is the `at`th of the layer.
+@overflow(wrap)
+priv fn Lane.step_all(mut l: Lane, s: Shape, rows: [f32], stride: u64, at: u64, n: u64, keep: bool) {
+    let per = s.value / ROWS
+    let head = at / per
+    let d = s.key
+    let (qs, ks, vs) = (head * d, (s.heads + head) * d, 2 * s.heads * d + head * s.value + at % per * ROWS)
+    let gates = s.width() + head
+    // What each row of the memory answers to the key at hand, before it fades.
+    let seen: [f32; 32] = [0.0; 32]
+    for j in 0..ROWS { seen[j] = product(l.s.view_of()[j * d..(j + 1) * d], rows[ks..ks + d]) }
+    for t in 0..n {
+        let r = rows[t * stride..(t + 1) * stride]
+        let (alpha, beta) = (r[gates], r[gates + s.heads])
+        let j: u64 = 0
+        while j < ROWS {
+            let add: [f32; 4] = [0.0; 4]
+            for i in 0..4u64 { add[i] = (r[vs + j + i] - alpha * seen[j + i]) * beta }
+            if t + 1 < n {
+                let next = rows[(t + 1) * stride + ks..(t + 1) * stride + ks + d]
+                step(mut l.s[j * d..(j + 4) * d], mut l.out[t * ROWS + j..t * ROWS + j + 4], mut seen[j..j + 4], alpha, add, r[ks..ks + d], r[qs..qs + d], next)
+            } else {
+                last(mut l.s[j * d..(j + 4) * d], mut l.out[t * ROWS + j..t * ROWS + j + 4], alpha, add, r[ks..ks + d], r[qs..qs + d])
+            }
+            j += 4
+        }
+        if keep && t == 0 { let _ = std.slice.copy_from(mut l.kept, l.s) }
+    }
+}
+
+/// Four rows of the memory: `s = alpha s + add k`, `out = s . q`, `seen = s . next`.
+@inline @overflow(wrap)
+priv fn step(mut s: [f32], mut out: [f32], mut seen: [f32], alpha: f32, add: [f32; 4], k: [f32], q: [f32], next: [f32])
+    requires s.len() == 4 * k.len() && q.len() == k.len() && next.len() == k.len() && out.len() == 4 && seen.len() == 4 && k.len() % 8 == 0
+{
+    let n = k.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let (o0, o1, o2, o3) = (zero, zero, zero, zero)
+    let (e0, e1, e2, e3) = (zero, zero, zero, zero)
+    let fade = std.simd.f32x8.splat(alpha)
+    let (a0, a1, a2, a3) = (std.simd.f32x8.splat(add[0]), std.simd.f32x8.splat(add[1]), std.simd.f32x8.splat(add[2]), std.simd.f32x8.splat(add[3]))
+    let i: u64 = 0
+    while i < n {
+        let (kv, qv, nv) = (std.simd.f32x8.load_slice(k, i), std.simd.f32x8.load_slice(q, i), std.simd.f32x8.load_slice(next, i))
+        let x0 = std.simd.f32x8.fma(kv, a0, std.simd.f32x8.load_slice(s, i) * fade)
+        let x1 = std.simd.f32x8.fma(kv, a1, std.simd.f32x8.load_slice(s, n + i) * fade)
+        let x2 = std.simd.f32x8.fma(kv, a2, std.simd.f32x8.load_slice(s, 2 * n + i) * fade)
+        let x3 = std.simd.f32x8.fma(kv, a3, std.simd.f32x8.load_slice(s, 3 * n + i) * fade)
+        std.simd.f32x8.store_slice(x0, mut s, i)
+        std.simd.f32x8.store_slice(x1, mut s, n + i)
+        std.simd.f32x8.store_slice(x2, mut s, 2 * n + i)
+        std.simd.f32x8.store_slice(x3, mut s, 3 * n + i)
+        o0 = std.simd.f32x8.fma(x0, qv, o0)
+        o1 = std.simd.f32x8.fma(x1, qv, o1)
+        o2 = std.simd.f32x8.fma(x2, qv, o2)
+        o3 = std.simd.f32x8.fma(x3, qv, o3)
+        e0 = std.simd.f32x8.fma(x0, nv, e0)
+        e1 = std.simd.f32x8.fma(x1, nv, e1)
+        e2 = std.simd.f32x8.fma(x2, nv, e2)
+        e3 = std.simd.f32x8.fma(x3, nv, e3)
+        i += 8
+    }
+    out[0] = qwen35.quant.sum8(o0)
+    out[1] = qwen35.quant.sum8(o1)
+    out[2] = qwen35.quant.sum8(o2)
+    out[3] = qwen35.quant.sum8(o3)
+    seen[0] = qwen35.quant.sum8(e0)
+    seen[1] = qwen35.quant.sum8(e1)
+    seen[2] = qwen35.quant.sum8(e2)
+    seen[3] = qwen35.quant.sum8(e3)
+}
+
+/// [[step]] for the batch's last token, which has no next.
+@inline @overflow(wrap)
+priv fn last(mut s: [f32], mut out: [f32], alpha: f32, add: [f32; 4], k: [f32], q: [f32]) requires s.len() == 4 * k.len() && q.len() == k.len() && out.len() == 4 && k.len() % 8 == 0 {
+    let n = k.len()
+    let zero = std.simd.f32x8.splat(0.0)
+    let (o0, o1, o2, o3) = (zero, zero, zero, zero)
+    let fade = std.simd.f32x8.splat(alpha)
+    let (a0, a1, a2, a3) = (std.simd.f32x8.splat(add[0]), std.simd.f32x8.splat(add[1]), std.simd.f32x8.splat(add[2]), std.simd.f32x8.splat(add[3]))
+    let i: u64 = 0
+    while i < n {
+        let (kv, qv) = (std.simd.f32x8.load_slice(k, i), std.simd.f32x8.load_slice(q, i))
+        let x0 = std.simd.f32x8.fma(kv, a0, std.simd.f32x8.load_slice(s, i) * fade)
+        let x1 = std.simd.f32x8.fma(kv, a1, std.simd.f32x8.load_slice(s, n + i) * fade)
+        let x2 = std.simd.f32x8.fma(kv, a2, std.simd.f32x8.load_slice(s, 2 * n + i) * fade)
+        let x3 = std.simd.f32x8.fma(kv, a3, std.simd.f32x8.load_slice(s, 3 * n + i) * fade)
+        std.simd.f32x8.store_slice(x0, mut s, i)
+        std.simd.f32x8.store_slice(x1, mut s, n + i)
+        std.simd.f32x8.store_slice(x2, mut s, 2 * n + i)
+        std.simd.f32x8.store_slice(x3, mut s, 3 * n + i)
+        o0 = std.simd.f32x8.fma(x0, qv, o0)
+        o1 = std.simd.f32x8.fma(x1, qv, o1)
+        o2 = std.simd.f32x8.fma(x2, qv, o2)
+        o3 = std.simd.f32x8.fma(x3, qv, o3)
+        i += 8
+    }
+    out[0] = qwen35.quant.sum8(o0)
+    out[1] = qwen35.quant.sum8(o1)
+    out[2] = qwen35.quant.sum8(o2)
+    out[3] = qwen35.quant.sum8(o3)
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// The definition in `f64`, with nothing left out: `wide` as [[run]] takes it, for tokens from the start of a text.
+pub fn reference(w: Cell, s: Shape, x: Vec<Vec<f64>>, wide: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let (width, dim) = (s.width(), x[0].len())
+    let memory: Vec<f64> = Vec.filled(s.heads * s.key * s.value, 0.0)
+    let out: Vec<Vec<f64>> = []
+    for t in 0..x.len() {
+        let c: Vec<f64> = Vec.from_fn(width) { i =>
+            let sum: f64 = 0.0
+            for j in 0..TAPS { if t + j >= TAPS - 1 { sum += w.taps[j * width + i].to_f64() * wide[t + j + 1 - TAPS][i] } }
+            sum / (1.0 + std.f64.exp(-sum))
+        }
+        let row: Vec<f64> = []
+        for h in 0..s.heads {
+            let (q, k) = (unit_f64(c, h * s.key, s.key), unit_f64(c, (s.heads + h) * s.key, s.key))
+            let (a, b) = (w.shift[h].to_f64(), 0.0f64)
+            for i in 0..dim {
+                a += w.a[h * dim + i].to_f64() * x[t][i]
+                b += w.b[h * dim + i].to_f64() * x[t][i]
+            }
+            let alpha = std.f64.exp(-w.rate[h].to_f64() * std.f64.ln(1.0 + std.f64.exp(a)))
+            let beta = 1.0 / (1.0 + std.f64.exp(-b))
+            let answer: Vec<f64> = []
+            for v in 0..s.value {
+                let base = (h * s.value + v) * s.key
+                let held: f64 = 0.0
+                for i in 0..s.key { held += alpha * memory[base + i] * k[i] }
+                let delta = (c[2 * s.heads * s.key + h * s.value + v] - held) * beta
+                let sum: f64 = 0.0
+                for i in 0..s.key {
+                    memory[base + i] = alpha * memory[base + i] + k[i] * delta
+                    sum += memory[base + i] * q[i] / std.f64.sqrt(s.key.to_f64())
+                }
+                answer.push(sum)
+            }
+            let square: f64 = 0.0
+            for v in answer { square += v * v }
+            let inv = 1.0 / std.f64.sqrt(square / s.value.to_f64() + w.eps.to_f64())
+            for v in 0..s.value {
+                let z = wide[t][width + h * s.value + v]
+                row.push(answer[v] * inv * w.norm[v].to_f64() * z / (1.0 + std.f64.exp(-z)))
+            }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn unit_f64(x: Vec<f64>, at: u64, n: u64) -> Vec<f64> {
+    let sum: f64 = 1.0e-6
+    for i in at..at + n { sum += x[i] * x[i] }
+    Vec.from_fn(n) { i => x[at + i] / std.f64.sqrt(sum) }
+}
+
+/// What [[errors]] found: the largest difference from [[reference]], relative to the largest value, and how many outputs
+/// differ in any bit when the tokens come singly or in pairs with a wrong token taken back.
+pub fn errors() -> (f64, u64) needs { std.tasks.Tasks } {
+    let s = Shape { heads: 3, key: 48, value: 64 }
+    let (dim, n) = (32u64, 21u64)
+    let seed: u64 = 3
+    let w = Cell {
+        taps: qwen35.quant.random_floats(mut seed, TAPS * s.width(), 1.0)
+        rate: [0.02, 0.5, 3.0]
+        shift: [-3.0, 0.1, 1.0]
+        a: qwen35.quant.random_floats(mut seed, s.heads * dim, 0.3)
+        b: qwen35.quant.random_floats(mut seed, s.heads * dim, 0.3)
+        norm: Vec.from_fn(s.value) { i => 0.5 + i.to_f32() / 64.0 }
+        eps: 1.0e-6
+    }
+    let (each, stride) = (s.heads * s.value, s.width() + s.heads * s.value)
+    let x = qwen35.quant.random_floats(mut seed, (n + 1) * dim, 2.0)
+    let wide = qwen35.quant.random_floats(mut seed, (n + 1) * stride, 3.0)
+    let (xs, wides) = (x.view_of(), wide.view_of())
+    let desk = Desk.new(s, n)
+    let all: Vec<f32> = Vec.filled(n * each, 0.0)
+    let m = Memory.new(s, false)
+    run(mut all, mut m, mut desk, w, s, xs[0..n * dim], wides[0..n * stride], n, false)
+    let want = reference(w, s, Vec.from_fn(n) { t => Vec.from_fn(dim) { i => xs[t * dim + i].to_f64() } }, Vec.from_fn(n) { t => Vec.from_fn(stride) { i => wides[t * stride + i].to_f64() } })
+    let (peak, off) = (0.0f64, 0.0f64)
+    for t in 0..n {
+        for i in 0..each {
+            peak = std.f64.max(peak, want[t][i].abs())
+            off = std.f64.max(off, (want[t][i] - all[t * each + i].to_f64()).abs())
+        }
+    }
+    let apart: u64 = 0
+    let two: Vec<f32> = Vec.filled(2 * each, 0.0)
+    let back = Memory.new(s, true)
+    for t in 0..n {
+        if t % 3 == 0 {
+            run(mut two[0..each], mut back, mut desk, w, s, xs[t * dim..(t + 1) * dim], wides[t * stride..(t + 1) * stride], 1, false)
+        } else {
+            // The token after this one is wrong half of the time, and taken back every time.
+            let (x2, w2) = (xs[t * dim..(t + 1) * dim].to_vec(), wides[t * stride..(t + 1) * stride].to_vec())
+            let other = if t % 2 == 0 { t + 1 } else { 0 }
+            x2.append_copy(xs[other * dim..(other + 1) * dim].to_vec())
+            w2.append_copy(wides[other * stride..(other + 1) * stride].to_vec())
+            run(mut two, mut back, mut desk, w, s, x2, w2, 2, true)
+            back.undo()
+        }
+        for i in 0..each { if two[i].to_bits() != all[t * each + i].to_bits() { apart += 1 } }
+    }
+    (off / peak, apart)
+}
+
+test "the memory matches its definition, in batches, singly and after going back" {
+    provide { std.tasks.PoolTasks } {
+        let (e, apart) = errors()
+        assert e < 2.0e-5 && apart == 0
+    }
+}
+
+test "sizes are predicted exactly" {
+    let s = Shape { heads: 2, key: 32, value: 64 }
+    let m = Memory.new(s, true)
+    let n = m.lines.len()
+    for l in m.lanes { n += l.len() }
+    for l in m.kept { n += l.len() }
+    assert 4 * n == memory_size(s, true)
+}

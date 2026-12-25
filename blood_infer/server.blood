@@ -213,7 +213,7 @@ priv fn read_page(file: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
 priv fn health(app: App, board: std.sync.Mutex<Status>, live: Live) -> str needs { blood_infer.win32_proc.Kernel32, std.sys.Clock } {
     let m = blood_infer.win32_proc.memory()
     let engines: Vec<str> = []
-    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf] {
+    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf, .Qwen35] {
         let ready = false
         for x in app.models { if x.kind == kind && x.engine.is_some() { ready = true } }
         if ready { engines.push("\"${kind.name()}\"") }
@@ -385,7 +385,7 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
     let style: blood_infer.openai.Style = match m.kind {
         .Puli => .Labels
         // Without the chat format it only continues the text.
-        .Dory2 => if !a.chat || args.contains("--no-think") { .Plain } else { .Think }
+        .Dory2 | .Qwen35 => if !a.chat || args.contains("--no-think") { .Plain } else { .Think }
         .Gguf => .Plain
     }
     let has_tools = a.chat && !a.tools.is_empty() && a.tool_choice != "none"
