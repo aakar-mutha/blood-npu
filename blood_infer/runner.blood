@@ -1,0 +1,244 @@
+/// Runs an engine as a child process and follows what it says.
+namespace blood_infer.runner
+
+/// A running engine. `linear`: the compiler requires exactly one [[Worker.end]].
+pub linear struct Worker {
+    child: blood_infer.win32_proc.Child
+    /// What it was started as. A warm worker serves only requests that need exactly this.
+    pub key: str
+    /// Whether it reads one message per line and stays for the next.
+    pub warm: bool
+    /// Its stderr since the current turn began.
+    pub notes: std.bytes.Bytes
+    /// The conversation in a warm worker's cache.
+    pub history: Vec<blood_infer.openai.Message>
+}
+
+@derive(Copy, Eq)
+pub enum Step {
+    /// Some output came.
+    Text
+    /// Nothing yet.
+    Idle
+    /// The reply is over: the engine ended, or a warm one waits for its next line.
+    Done
+}
+
+pub fn Worker.start(e: blood_infer.registry.Engine, args: Vec<str>, warm: bool) -> Worker needs { blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_proc.Error } {
+    let all = e.lead.clone()
+    all.append_cloned(args)
+    let child = blood_infer.win32_proc.Child.spawn(e.exe, all)?
+    if !warm { child.close_in() }
+    Worker { child: move child, key: key_of(e, args), warm, notes: std.bytes.Bytes.new(), history: [] }
+}
+
+/// What tells workers apart: the program and all of its arguments.
+pub fn key_of(e: blood_infer.registry.Engine, args: Vec<str>) -> str {
+    let all: Vec<str> = [e.exe.clone()]
+    all.append_cloned(e.lead)
+    all.append_cloned(args)
+    blood_infer.win32_proc.command_line(all)
+}
+
+pub fn Worker.pid(w: Worker) -> u32 { w.child.pid() }
+
+/// Appends what the engine has said since the last call. Never waits.
+pub fn Worker.step(mut w: Worker, mut out: std.bytes.Bytes) -> Step needs { blood_infer.win32_proc.Kernel32 } {
+    let read = w.child.read_out(mut out)
+    if read == .Some { return .Text }
+    let noted = w.child.read_err(mut w.notes)
+    if noted == .Some { return .Idle }
+    if read == .Closed { return if noted == .Closed { .Done } else { .Idle } }
+    if w.warm && is_ready(w.notes) {
+        // It wrote its reply before it asked for more, so nothing can follow this look.
+        return if w.child.read_out(mut out) == .Some { .Text } else { .Done }
+    }
+    .Idle
+}
+
+/// Whether a chat engine's notes end with its `> `, on a line of its own.
+priv fn is_ready(notes: [u8]) -> bool {
+    let n = notes.len()
+    n >= 2 && notes[n - 1] == ' ' && notes[n - 2] == '>' && (n == 2 || notes[n - 3] == '\n')
+}
+
+/// Gives a warm worker its next line and starts a new turn.
+pub fn Worker.tell(mut w: Worker, line: str) needs { blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_proc.Error } {
+    w.notes.clear()
+    w.child.write_in("$line\n")?
+}
+
+/// The exit code, once stdout has closed.
+pub fn Worker.exit_code(w: Worker) -> u32 needs { blood_infer.win32_proc.Kernel32 } { w.child.wait(15000) ?? 1 }
+
+pub fn Worker.has_ended(w: Worker) -> bool needs { blood_infer.win32_proc.Kernel32 } { w.child.wait(0).is_some() }
+
+pub fn Worker.end(move w: Worker) needs { blood_infer.win32_proc.Kernel32 } {
+    let Worker { child, .. } = w
+    child.end()
+}
+
+/// What an engine's usage text says it can do. Asking takes a few milliseconds and is always up to date,
+/// even if the engine was rebuilt while the server runs.
+pub fn usage_of(e: blood_infer.registry.Engine) -> str needs { blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_proc.Error } {
+    let w = Worker.start(e, [], false)?
+    let out = std.bytes.Bytes.new()
+    let waited: u64 = 0
+    while waited < 5000 {
+        match w.step(mut out) {
+            .Done => break
+            .Text => {}
+            .Idle => {
+                blood_infer.win32_proc.sleep_ms(1)
+                waited += 1
+            }
+        }
+    }
+    let text = std.text.from_utf8_lossy(w.notes)
+    text.push(std.text.from_utf8_lossy(out))
+    w.end()
+    text
+}
+
+/// Whether a program with this usage text answers prompts at all.
+pub fn takes_prompts(usage: str) -> bool { usage.contains("--prompt") }
+
+/// What is wrong, from the notes of an engine that failed: its own error line, else its last one.
+pub fn complaint(notes: str) -> str {
+    let last = "the engine stopped without saying why"
+    for line in notes.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        for name in ["puli: ", "dory2: ", "gguf_runner: ", "mock: "] { if t.starts_with(name) { return t.clone() } }
+        last = t.clone()
+    }
+    last
+}
+
+// --- Arguments ---------------------------------------------------------------------------------
+
+struct Builder {
+    args: Vec<str>
+    usage: str
+    model: str
+}
+
+/// Whether `usage` lists the values of `option`, as in `--backend cpu|gpu`, and `value` isn't one of them.
+priv fn rules_out(usage: str, option: str, value: str) -> bool {
+    let at = usage.find("$option ") catch { _ => return false }
+    let start = at + option.len() + 1
+    let end = start
+    while end < usage.len() && (std.text.is_ascii_alnum(usage.byte(end)) || usage.byte(end) == '|') { end += 1 }
+    let listed: str = usage[start..end].clone()
+    listed.contains("|") && !listed.split("|").contains(value)
+}
+
+/// Adds an option. What the request asks for must be possible; a default that isn't is left out.
+priv fn Builder.add(mut b: Builder, option: str, asked: Option<str>, fallback: Option<str>) fails { blood_infer.openai.Refusal } {
+    let known = b.usage.contains("$option ") || b.usage.contains("$option]") || b.usage.contains("$option\n")
+    if asked is .Some(v) {
+        if !known {
+            let name = option.replace("--", "").replace("-", "_")
+            fail blood_infer.openai.Refusal { why: "${b.model}'s engine has no $option option", param: name }
+        }
+        if rules_out(b.usage, option, v) {
+            fail blood_infer.openai.Refusal { why: "${b.model}'s engine has no $option $v", param: option.replace("--", "").replace("-", "_") }
+        }
+        b.args.push(option.clone())
+        if !v.is_empty() { b.args.push(v.clone()) }
+        return
+    }
+    if fallback is .Some(v) && known && !rules_out(b.usage, option, v) {
+        b.args.push(option.clone())
+        if !v.is_empty() { b.args.push(v.clone()) }
+    }
+}
+
+priv fn count(x: Option<u64>) -> Option<str> { if x is .Some(n) { .Some("$n") } else { .None } }
+priv fn real(x: Option<f64>) -> Option<str> { if x is .Some(v) { .Some(std.text.fmt_f64_fixed(v, 6)) } else { .None } }
+priv fn word(x: str) -> Option<str> { if x.is_empty() { .None } else { .Some(x.clone()) } }
+priv fn flag(x: bool) -> Option<str> { if x { .Some("") } else { .None } }
+
+/// The arguments for `m`, without the prompt.
+pub fn arguments(m: blood_infer.registry.Model, usage: str, p: blood_infer.openai.Params, d: blood_infer.openai.Params) -> Vec<str> fails { blood_infer.openai.Refusal } {
+    let b = Builder { args: ["--model", m.path.clone()], usage: usage.clone(), model: m.id.clone() }
+    if p.loops is .Some(l) && m.max_loops > 0 && l > m.max_loops {
+        fail blood_infer.openai.Refusal { why: "${m.id} runs at most ${m.max_loops} loops", param: "loops" }
+    }
+    b.add("--max-tokens", count(p.max_tokens), count(d.max_tokens))?
+    b.add("--temp", real(p.temperature), real(d.temperature))?
+    b.add("--top-p", real(p.top_p), real(d.top_p))?
+    b.add("--top-k", count(p.top_k), count(d.top_k))?
+    b.add("--seed", count(p.seed), count(d.seed))?
+    // Puli's name for it and Dory2's.
+    b.add(if usage.contains("--context N") { "--context" } else { "--ctx" }, count(p.ctx), count(d.ctx))?
+    b.add("--backend", word(p.backend), word(d.backend))?
+    b.add("--kv-quant", word(p.kv_quant), word(d.kv_quant))?
+    b.add("--loops", count(p.loops), count(d.loops))?
+    let backend = if p.backend.is_empty() { d.backend } else { p.backend }
+    if p.fp16 == .Some(true) && backend == "cpu" {
+        fail blood_infer.openai.Refusal { why: "'fp16' is for the GPU, and the backend is cpu", param: "fp16" }
+    }
+    b.add("--fp16", flag(p.fp16 ?? false), flag(p.fp16.is_none() && (d.fp16 ?? false) && backend != "cpu"))?
+    b.add("--speculate", flag(p.speculate), flag(d.speculate))?
+    // How much to reason is a wish, which an engine without the option can't grant.
+    b.add("--no-think", .None, flag(p.no_think || d.no_think))?
+    b.add("--strength", .None, word(if p.effort.is_empty() { d.effort } else { p.effort }))?
+    b.args
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+test "a chat engine is ready when it shows its prompt" {
+    assert is_ready("> ") && is_ready("[prefill]\n> ") && !is_ready("") && !is_ready("a> ") && !is_ready("> x")
+}
+
+test "a failed engine's own words are found" {
+    assert complaint("loading\npuli: no room\nusage: x\n") == "puli: no room"
+    assert complaint("loading\ngguf_runner: no room\nusage: x\n") == "gguf_runner: no room"
+    assert complaint("a\nb\n\n") == "b"
+    assert complaint("") == "the engine stopped without saying why"
+}
+
+test "arguments follow the request, then the defaults, then what the engine knows" {
+    let m = blood_infer.registry.Model { id: "m", path: "C:\\m x", kind: .Dory2, family: "", max_loops: 3 }
+    let usage = "[--loops 1..4] [--max-tokens N] [--no-think] [--temp T]\n--seed"
+    let d = blood_infer.openai.Params { max_tokens: .Some(9), loops: .Some(2), ctx: .Some(1), backend: "gpu" }
+    let a = arguments(m, usage, blood_infer.openai.Params { loops: .Some(1), temperature: .Some(0.5), no_think: true }, d)?
+    assert std.text.join(a, " ") == "--model C:\\m x --max-tokens 9 --temp 0.500000 --loops 1 --no-think"
+    let room = arguments(m, "[--context N]", blood_infer.openai.Params { ctx: .Some(8) }, blood_infer.openai.Params {})?
+    assert room.contains("--context") && room.contains("8")
+    let no = try arguments(m, usage, blood_infer.openai.Params { backend: "gpu" }, d)
+    assert if no is .Err(e) { e.param == "backend" } else { false }
+    let far = try arguments(m, usage, blood_infer.openai.Params { loops: .Some(4) }, d)
+    assert if far is .Err(e) { e.param == "loops" } else { false }
+}
+
+test "fp16 goes to engines that have it, and a request decides over the default" {
+    let m = blood_infer.registry.Model { id: "m", path: "x", kind: .Puli, family: "" }
+    let usage = "--backend cpu|gpu|hybrid|tri says where\n--fp16 lets the GPU"
+    let none = blood_infer.openai.Params {}
+    let yes = blood_infer.openai.Params { fp16: .Some(true) }
+    let no = blood_infer.openai.Params { fp16: .Some(false) }
+    assert arguments(m, usage, yes, none)?.contains("--fp16") && arguments(m, usage, none, yes)?.contains("--fp16")
+    assert !arguments(m, usage, none, none)?.contains("--fp16") && !arguments(m, usage, no, yes)?.contains("--fp16")
+    // An engine without it refuses a yes and has no trouble with a no or a default.
+    assert if (try arguments(m, "--backend cpu|gpu", yes, none)) is .Err(e) { e.status == 400 && e.param == "fp16" } else { false }
+    assert arguments(m, "", no, yes)?.len() == 2
+    // The CPU has no use for it.
+    assert if (try arguments(m, usage, blood_infer.openai.Params { fp16: .Some(true), backend: "cpu" }, none)) is .Err(e) { e.param == "fp16" } else { false }
+    assert !arguments(m, usage, blood_infer.openai.Params { backend: "cpu" }, yes)?.contains("--fp16")
+}
+
+test "a GGUF model's arguments are the runner's own" {
+    let m = blood_infer.registry.Model { id: "llama", path: "C:/m/llama.gguf", kind: .Gguf, family: "GGUF llama" }
+    let usage = blood_infer.mock.GGUF_USAGE
+    let p = blood_infer.openai.Params { max_tokens: .Some(9), temperature: .Some(0.5), top_p: .Some(0.9), top_k: .Some(40), seed: .Some(1), backend: "gpu", ctx: .Some(8192), kv_quant: "q8" }
+    let all = arguments(m, usage, p, blood_infer.openai.Params {})?
+    assert std.text.join(all, " ") == "--model C:/m/llama.gguf --max-tokens 9 --temp 0.500000 --top-p 0.900000 --top-k 40 --seed 1 --ctx 8192 --backend gpu --kv-quant q8"
+    assert std.text.join(arguments(m, usage, blood_infer.openai.Params { backend: "tri" }, blood_infer.openai.Params {})?, " ") == "--model C:/m/llama.gguf --backend tri"
+    // It has three of the four backends: a default it lacks is left out, a request for one is refused.
+    let hybrid = blood_infer.openai.Params { backend: "hybrid", fp16: .Some(true), loops: .Some(2), effort: "low" }
+    assert arguments(m, usage, blood_infer.openai.Params {}, hybrid)?.len() == 2
+    assert if (try arguments(m, usage, blood_infer.openai.Params { backend: "hybrid" }, hybrid)) is .Err(e) { e.param == "backend" && e.status == 400 } else { false }
+}

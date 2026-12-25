@@ -1,0 +1,325 @@
+/// `--self-test`: runs the real server on a free loopback port, with this program standing in for the
+/// engines, and checks it from the outside over real sockets.
+namespace blood_infer.selftest
+
+struct Report { failed: u64 = 0 }
+
+priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio } {
+    if !ok { r.failed += 1 }
+    let verdict = if ok { "PASS" } else { "FAIL" }
+    let _ = try std.sys.Stdio.write_out("  $verdict  $what\n")
+}
+
+const LOOPBACK: u32 = 0x0100_007f
+/// What the stand-in answers.
+const ANSWER: str = "Hello wörld 🌍 and \"quotes\" \\ done."
+const MS: u64 = 1_000_000
+
+/// What came back, and when.
+struct Answer {
+    status: u64 = 0
+    head: str = ""
+    body: str = ""
+    /// Nanoseconds between the first and last bytes, and how many pieces they came in.
+    spread: u64 = 0
+    pieces: u64 = 0
+}
+
+priv fn stand_in(exe: str, name: str, kind: blood_infer.registry.Kind) -> blood_infer.registry.Model {
+    let engine = blood_infer.registry.Engine { exe: exe.clone(), lead: ["--mock-engine", name.clone()] }
+    blood_infer.registry.Model { id: "mock-$name", path: "nowhere", kind, family: "Stand-in", max_loops: if kind == .Dory2 { 4 } else { 0 }, engine: .Some(engine) }
+}
+
+/// `page` is the chat page's file, or empty if there is none.
+pub fn run(exe: str, page: str) -> u8
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blood_infer.win32_proc.Kernel32, blood_infer.win32_net.Winsock }
+    fails { std.sys.IoError, blood_infer.win32_net.Error }
+{
+    let r = Report {}
+    std.sys.Stdio.write_out("blood_infer self-test\n")?
+    let models = [stand_in(exe, "dory2", .Dory2), stand_in(exe, "puli", .Puli), stand_in(exe, "gguf", .Gguf), blood_infer.registry.Model { id: "plain", path: "x", kind: .Gguf, family: "GGUF llama" }]
+    let app = blood_infer.server.App { models: models.to_vec(), default_model: .Some(0), defaults: blood_infer.openai.Params { max_tokens: .Some(500) }, warm: true, quiet: true, page: page.clone() }
+    let session = blood_infer.win32_net.Session.open()?
+    defer blood_infer.win32_net.Session.close(move session)
+    let l = blood_infer.win32_net.TcpListener.bind(LOOPBACK, 0)?
+    defer blood_infer.win32_net.TcpListener.close(move l)
+    let live = blood_infer.server.Live.new()
+    let slot = blood_infer.server.new_slot()
+    let board = blood_infer.server.new_board()
+    let door = l.acceptor()
+    let last_pid: u32 = 0
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..4u64 { threads.push_linear(fork { blood_infer.server.work(app, door, slot, board, live) }) }
+        let done = try {
+            pages(mut r, l.port())?
+            chat_page(mut r, l.port(), page)?
+            chats(mut r, l.port())?
+            refusals(mut r, l.port())?
+            endings(mut r, l.port())?
+            warmth(mut r, l.port())?
+            long_talks(mut r, l.port())?
+            options(mut r, l.port())?
+            last_pid = leave_running(l.port())?
+            true
+        } catch { blood_infer.win32_net.Error { op, code } => {
+            std.sys.Stdio.eprintln("  $op failed with $code")
+            false
+        } }
+        r.check("every connection to the server worked", done)
+        let began = std.perf.now_ns()
+        live.stop()
+        for t in move threads { t.join_ok() }
+        r.check("the server stops in ${(std.perf.now_ns() - began) / MS} ms with a reply under way", std.perf.now_ns() - began < 5000 * MS)
+    }
+    blood_infer.server.close(move slot, move board)
+    r.check("no engine outlives the server", last_pid != 0 && !blood_infer.win32_proc.is_running(last_pid))
+    if r.failed == 0 {
+        std.sys.Stdio.write_out("All checks passed.\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("${r.failed} checks FAILED.\n")?
+    1
+}
+
+// --- A small client ----------------------------------------------------------------------------
+
+priv fn get(port: u16, path: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    send(port, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n")?
+}
+
+priv fn post_text(path: str, body: str) -> str {
+    "POST $path HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn post(port: u16, path: str, body: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    send(port, post_text(path, body))?
+}
+
+/// A chat with one user message.
+priv fn chat(port: u16, model: str, text: str, extra: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    post(port, "/v1/chat/completions", chat_body(model, text, extra))?
+}
+
+priv fn chat_body(model: str, text: str, extra: str) -> str {
+    "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":${blood_infer.openai.quoted(text)}}]$extra}"
+}
+
+priv fn send(port: u16, request: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let t = blood_infer.win32_net.TcpStream.connect(LOOPBACK, port)?
+    let a = try exchange(t, request)
+    t.close()
+    a?
+}
+
+priv fn exchange(t: blood_infer.win32_net.TcpStream, request: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    t.set_timeouts(20000, 20000)?
+    t.send(request)?
+    let all = std.bytes.Bytes.new()
+    let (first, last) = (0u64, 0u64)
+    let pieces: u64 = 0
+    while t.recv(mut all, 65536)? > 0 {
+        last = std.perf.now_ns()
+        if first == 0 { first = last }
+        pieces += 1
+    }
+    let text = std.text.from_utf8_lossy(all)
+    let cut = text.find("\r\n\r\n") ?? text.len()
+    let head: str = text[0..cut].clone()
+    let body: str = if cut < text.len() { text[cut + 4..].clone() } else { "" }
+    let status = if head.len() > 12 { std.num.parse_u64(head[9..12]) ?? 0 } else { 0 }
+    Answer { status, head, body, spread: last - first, pieces }
+}
+
+/// A value in a JSON text, as text; `!` if it isn't JSON.
+priv fn at(json: str, path: Vec<str>) -> str {
+    let d = std.json.Doc.parse(json) catch { _ => return "!" }
+    blood_infer.openai.text_at(d.root(), path)
+}
+
+/// The data of each event in a stream.
+priv fn events(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in body.split("\n\n") { if e.starts_with("data: ") { out.push(e[6..].clone()) } }
+    out
+}
+
+/// One field of every delta in a stream, joined.
+priv fn joined(body: str, path: Vec<str>) -> str {
+    let out = ""
+    for e in events(body) { if e != "[DONE]" { out.push(at(e, path)) } }
+    out
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+priv fn pages(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let h = get(port, "/health")?
+    r.check("GET /health reports memory and engines", h.status == 200 && at(h.body, ["status"]) == "ok" && (std.num.parse_u64(at(h.body, ["memory", "free_bytes"])) ?? 0) > 0 && at(h.body, ["engines", "1"]) == "dory2" && at(h.body, ["engines", "2"]) == "gguf" && at(h.body, ["loaded_model"]) == "null")
+    let m = get(port, "/v1/models")?
+    r.check("GET /v1/models lists every model", m.status == 200 && at(m.body, ["object"]) == "list" && at(m.body, ["data", "0", "id"]) == "mock-dory2" && at(m.body, ["data", "1", "engine"]) == "puli" && at(m.body, ["data", "2", "ready"]) == "true" && at(m.body, ["data", "3", "ready"]) == "false")
+    let one = get(port, "/v1/models/MOCK-PULI")?
+    r.check("GET /v1/models/ID finds one, whatever its case", at(one.body, ["id"]) == "mock-puli")
+    let o = send(port, "OPTIONS /v1/chat/completions HTTP/1.1\r\nOrigin: http://a\r\nAccess-Control-Request-Headers: authorization\r\n\r\n")?
+    r.check("OPTIONS lets browsers in", o.status == 204 && o.head.contains("Access-Control-Allow-Origin: *") && o.head.contains("Access-Control-Allow-Headers: authorization"))
+}
+
+priv fn chat_page(mut r: Report, port: u16, file: str) needs { std.sys.Stdio, std.sys.Fs, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let a = get(port, "/")?
+    if file.is_empty() {
+        r.check("GET / is GET /health, as there is no web_ui/index.html", a.status == 200 && at(a.body, ["status"]) == "ok" && get(port, "/index.html")?.status == 404)
+        return
+    }
+    let html = std.sys.Fs.read_text(file) ?? "unreadable"
+    r.check("GET / serves $file", a.status == 200 && a.head.contains("Content-Type: text/html; charset=utf-8") && a.head.contains("Cache-Control: no-cache") && a.head.contains("Content-Security-Policy: ") && a.body.lower().starts_with("<!doctype html>") && a.body == html)
+    r.check("so does GET /index.html, and /health stays JSON", get(port, "/index.html?x=1")?.body == html && at(get(port, "/health")?.body, ["status"]) == "ok")
+}
+
+priv fn chats(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let a = chat(port, "mock-dory2", "hi", "")?
+    let message = ["choices", "0", "message", "content"]
+    r.check("a chat gets its whole answer", a.status == 200 && at(a.body, message.to_vec()) == ANSWER && at(a.body, ["choices", "0", "finish_reason"]) == "stop" && at(a.body, ["object"]) == "chat.completion")
+    r.check("reasoning is kept apart", at(a.body, ["choices", "0", "message", "reasoning_content"]) == "hm…")
+    r.check("usage and timings come from the engine", at(a.body, ["usage", "prompt_tokens"]) == "7" && at(a.body, ["usage", "completion_tokens"]) == "7" && at(a.body, ["timings", "predicted_per_second"]) == "10.00")
+
+    let s = chat(port, "mock-dory2", "hi", ",\"stream\":true,\"stream_options\":{\"include_usage\":true}")?
+    let all = events(s.body)
+    let n = all.len()
+    let content = joined(s.body, ["choices", "0", "delta", "content"])
+    r.check("a stream carries the same answer in ${n} events", s.status == 200 && s.head.contains("Content-Type: text/event-stream") && s.head.contains("Cache-Control: no-cache") && content == ANSWER)
+    r.check("a stream names its speaker first and ends with [DONE]", n > 4 && at(all[0], ["choices", "0", "delta", "role"]) == "assistant" && at(all[n - 3], ["choices", "0", "finish_reason"]) == "stop" && at(all[n - 2], ["usage", "total_tokens"]) == "14" && all[n - 1] == "[DONE]")
+    r.check("the stream arrived as it was made: ${s.pieces} pieces over ${s.spread / MS} ms", s.pieces >= 6 && s.spread > 100 * MS)
+    r.check("no character was split", !s.body.contains("\u{fffd}"))
+
+    let e = "ECHO \"a b\" \\\" c:\\dir\\ 'x' %PATH% $$HOME é 漢字 🌍\nline two\\"
+    let back = chat(port, "mock-dory2", e, ",\"no_think\":true")?
+    r.check("a prompt reaches the engine unchanged", at(back.body, message.to_vec()) == e)
+    let cut = chat(port, "mock-dory2", "hi", ",\"max_tokens\":2")?
+    r.check("max_tokens ends a reply with \"length\"", at(cut.body, ["choices", "0", "finish_reason"]) == "length" && at(cut.body, message.to_vec()) == "Hello wörld")
+    let stop = chat(port, "mock-dory2", "hi", ",\"stop\":[\"and\"]")?
+    r.check("a stop string ends a reply", at(stop.body, ["choices", "0", "finish_reason"]) == "stop" && at(stop.body, message.to_vec()) == "Hello wörld 🌍 ")
+
+    let late = chat(port, "mock-dory2", "WAIT", ",\"stream\":true")?
+    r.check("a stream begins before an engine that reads for 900 ms has said anything", late.spread > 250 * MS && late.body.contains("[DONE]"))
+    let c = post(port, "/v1/completions", "{\"prompt\":\"hi\",\"no_think\":true}")?
+    r.check("/v1/completions answers, with the default model", at(c.body, ["choices", "0", "text"]) == ANSWER && at(c.body, ["object"]) == "text_completion" && at(c.body, ["model"]) == "mock-dory2")
+    let cs = post(port, "/v1/completions", "{\"prompt\":\"hi\",\"no_think\":true,\"stream\":true}")?
+    r.check("/v1/completions streams", joined(cs.body, ["choices", "0", "text"]) == ANSWER && cs.body.ends_with("data: [DONE]\n\n"))
+}
+
+priv fn refusals(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let code = ["error", "code"]
+    let gone = chat(port, "gpt-4", "hi", "")?
+    r.check("an unknown model is 404", gone.status == 404 && at(gone.body, code.to_vec()) == "model_not_found")
+    let none = chat(port, "plain", "hi", "")?
+    r.check("a model whose engine isn't there is 503 and names it", none.status == 503 && at(none.body, code.to_vec()) == "no_engine" && at(none.body, ["error", "message"]).contains("gguf_runner.exe, which was not found") && !none.head.contains("Retry-After"))
+    r.check("bad JSON is 400", post(port, "/v1/chat/completions", "{")?.status == 400)
+    let odd = chat(port, "mock-dory2", "hi", ",\"backend\":\"gpu\"")?
+    r.check("an option the engine lacks is 400", odd.status == 400 && at(odd.body, ["error", "param"]) == "backend")
+    r.check("the wrong method is 405 and an unknown path 404", get(port, "/v1/completions")?.status == 405 && get(port, "/nope")?.status == 404)
+    let broke = chat(port, "mock-dory2", "FAIL\n", "")?
+    r.check("an engine's failure is 500 with its own words", broke.status == 500 && at(broke.body, ["error", "message"]) == "mock: it broke, as asked")
+    let streamed = chat(port, "mock-dory2", "FAIL\n", ",\"stream\":true")?
+    r.check("the same when streaming", streamed.status == 500)
+    let long = chat(port, "mock-dory2", "x".repeat(40000), "")?
+    r.check("a conversation too long for a command line is 400", long.status == 400 && at(long.body, code.to_vec()) == "context_length_exceeded")
+}
+
+/// Starts an endless reply, waits for its first words, and gives the engine's id.
+priv fn start_slow(t: blood_infer.win32_net.TcpStream, port: u16) -> u32 needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    t.set_timeouts(20000, 20000)?
+    t.send(post_text("/v1/chat/completions", chat_body("mock-dory2", "SLOW", ",\"stream\":true")))?
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got).contains("tick") { if t.recv(mut got, 4096)? == 0 { return 0 } }
+    let h = get(port, "/health")?
+    if at(h.body, ["loaded_model", "busy"]) != "true" { return 0 }
+    (std.num.parse_u64(at(h.body, ["loaded_model", "pid"])) ?? 0).to_u32()
+}
+
+priv fn endings(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_net.Error } {
+    let t = blood_infer.win32_net.TcpStream.connect(LOOPBACK, port)?
+    let pid = start_slow(t, port) ?? 0
+    let was = pid != 0 && blood_infer.win32_proc.is_running(pid)
+    r.check("/health answers while a reply is under way", was)
+    t.close()
+    let waited: u64 = 0
+    while waited < 3000 && blood_infer.win32_proc.is_running(pid) {
+        blood_infer.win32_proc.sleep_ms(10)
+        waited += 10
+    }
+    r.check("an engine whose client leaves is gone within $waited ms", was && waited < 3000)
+    r.check("and the next request works", chat(port, "mock-dory2", "hi", "")?.status == 200)
+}
+
+priv fn warmth(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_net.Error } {
+    let a = chat(port, "mock-puli", "hi", "")?
+    r.check("a chat engine's labels become reasoning and answer", at(a.body, ["choices", "0", "message", "content"]) == ANSWER && at(a.body, ["choices", "0", "message", "reasoning_content"]) == "hm…")
+    let pid = at(get(port, "/health")?.body, ["loaded_model", "pid"])
+    let said = blood_infer.openai.quoted(ANSWER)
+    let body = "{\"model\":\"mock-puli\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":$said},{\"role\":\"user\",\"content\":\"more\"}]}"
+    let b = post(port, "/v1/chat/completions", body)?
+    r.check("the next turn goes on from the same engine's cache", pid != "" && at(get(port, "/health")?.body, ["loaded_model", "pid"]) == pid && joined(b.body, ["choices", "0", "delta", "content"]) == ANSWER && joined(b.body, ["usage", "prompt_tokens_details", "cached_tokens"]) == "12")
+    let c = chat(port, "mock-puli", "another", "")?
+    r.check("another conversation starts over in it", at(c.body, ["usage", "prompt_tokens_details", "cached_tokens"]) == "0" && at(get(port, "/health")?.body, ["loaded_model", "pid"]) == pid)
+    let d = chat(port, "mock-puli", "CRASH", "")?
+    r.check("if it dies, a fresh engine answers instead", d.status == 200 && at(d.body, ["choices", "0", "message", "content"]) == ANSWER)
+    let e = chat(port, "mock-puli", "hi", "")?
+    let old = (std.num.parse_u64(at(get(port, "/health")?.body, ["loaded_model", "pid"])) ?? 0).to_u32()
+    let f = chat(port, "mock-dory2", "hi", "")?
+    r.check("another model replaces the warm engine", e.status == 200 && f.status == 200 && old != 0 && !blood_infer.win32_proc.is_running(old))
+}
+
+/// A conversation as a request body, the user first.
+priv fn talk_body(model: str, texts: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..texts.len() { parts.push("{\"role\":\"${if i % 2 == 0 { "user" } else { "assistant" }}\",\"content\":${blood_infer.openai.quoted(texts[i])}}") }
+    "{\"model\":\"$model\",\"messages\":[${std.text.join(parts, ",")}]}"
+}
+
+/// Replies of many lines, as real ones are, with a warm engine.
+priv fn long_talks(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let path = "/v1/chat/completions"
+    let content = ["choices", "0", "message", "content"]
+    let cached = ["usage", "prompt_tokens_details", "cached_tokens"]
+    let process = ["loaded_model", "pid"]
+    let first = chat(port, "mock-puli", "MARKDOWN", "")?
+    let reply = at(first.body, content.to_vec())
+    let pid = at(get(port, "/health")?.body, process.to_vec())
+    r.check("a warm engine's reply keeps its lines", reply == "# Steps\n\n- one\n- two\n\n```js\n  x()\n```" && pid != "")
+    let second = post(port, path, talk_body("mock-puli", ["MARKDOWN", reply.clone(), "MARKDOWN again"]))?
+    r.check("the turn after it goes on from the cache", at(second.body, cached.to_vec()) == "10" && at(get(port, "/health")?.body, process.to_vec()) == pid)
+    let third = post(port, path, talk_body("mock-puli", ["MARKDOWN", reply.clone(), "MARKDOWN again", reply.replace("\n", "\r\n"), "ECHO only this"]))?
+    r.check("and the one after that, told only the new message", at(third.body, cached.to_vec()) == "20" && at(third.body, content.to_vec()) == "ECHO only this" && at(get(port, "/health")?.body, process.to_vec()) == pid)
+    let other = post(port, path, talk_body("mock-puli", ["hi", reply.clone(), "more"]))?
+    r.check("a conversation it doesn't know is told to the same engine", other.status == 200 && at(other.body, cached.to_vec()) == "0" && at(get(port, "/health")?.body, process.to_vec()) == pid)
+    let lines = "ECHO if a:\n    b()"
+    let exact = chat(port, "mock-puli", lines, "")?
+    r.check("a message with line breaks reaches a new engine unchanged", at(exact.body, content.to_vec()) == lines)
+}
+
+/// What the engines are started with.
+priv fn options(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let content = ["choices", "0", "message", "content"]
+    r.check("fp16 is passed on to Puli", at(chat(port, "mock-puli", "ARGS", ",\"fp16\":true")?.body, content.to_vec()).contains(" --fp16 "))
+    r.check("and only if asked for", !at(chat(port, "mock-puli", "ARGS", ",\"fp16\":false")?.body, content.to_vec()).contains("--fp16"))
+    let no = chat(port, "mock-dory2", "hi", ",\"fp16\":true")?
+    r.check("an engine without fp16 is 400", no.status == 400 && at(no.body, ["error", "param"]) == "fp16")
+
+    let all = ",\"max_tokens\":9,\"temperature\":0.5,\"top_p\":0.9,\"top_k\":40,\"seed\":1,\"backend\":\"gpu\",\"ctx\":8192,\"kv_quant\":\"q8\""
+    let g = chat(port, "mock-gguf", "ARGS", all)?
+    r.check("a GGUF model's runner gets its options", at(g.body, content.to_vec()) == "gguf --model nowhere --max-tokens 9 --temp 0.500000 --top-p 0.900000 --top-k 40 --seed 1 --ctx 8192 --backend gpu --kv-quant q8 --prompt ARGS")
+    let s = chat(port, "mock-gguf", "hi", ",\"stream\":true")?
+    r.check("and its reply streams: ${s.pieces} pieces over ${s.spread / MS} ms", joined(s.body, ["choices", "0", "delta", "content"]) == ANSWER && s.body.ends_with("data: [DONE]\n\n") && s.pieces >= 6 && s.spread > 100 * MS)
+    r.check("completions reach it with --raw", at(post(port, "/v1/completions", "{\"model\":\"mock-gguf\",\"prompt\":\"ARGS\"}")?.body, ["choices", "0", "text"]).contains(" --raw --prompt ARGS"))
+    r.check("the NPU is one of its backends", at(chat(port, "mock-gguf", "ARGS", ",\"backend\":\"tri\"")?.body, content.to_vec()).contains(" --backend tri "))
+    let hybrid = chat(port, "mock-gguf", "hi", ",\"backend\":\"hybrid\"")?
+    r.check("a backend it lacks is 400", hybrid.status == 400 && at(hybrid.body, ["error", "param"]) == "backend")
+}
+
+/// Leaves a reply under way with nobody reading it, and gives the engine's id.
+priv fn leave_running(port: u16) -> u32 needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let t = blood_infer.win32_net.TcpStream.connect(LOOPBACK, port)?
+    let pid = try start_slow(t, port)
+    t.close()
+    pid?
+}

@@ -1,0 +1,153 @@
+/// Block layouts against bytes worked out by hand from ggml's definitions, and kernels against `f64`.
+namespace gguf_runner.quant_tests
+
+priv fn row(form: gguf_runner.quant.Form, b: Vec<u8>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(form.block(), 99.0)
+    gguf_runner.quant.Weight { form, rows: 1, cols: form.block(), data: b.view_of() }.row_floats(mut out, 0)
+    out
+}
+
+/// 1.0 and 0.5 as `f16`, high byte; the low one is 0.
+const ONE: u8 = 0x3c
+const HALF: u8 = 0x38
+
+test "Q8_0, Q4_0 and Q4_1 decode as ggml defines them" {
+    let q8: Vec<u8> = Vec.filled(34, 0)
+    q8[1] = HALF
+    q8[2] = 1
+    q8[3] = 254
+    q8[33] = 128
+    let a = row(.Q8_0, q8)
+    assert a[0] == 0.5 && a[1] == -1.0 && a[2] == 0.0 && a[31] == -64.0
+    let q4: Vec<u8> = Vec.filled(18, 0x88)
+    q4[0] = 0
+    q4[1] = ONE
+    q4[2] = 0x9f
+    let b = row(.Q4_0, q4)
+    assert b[0] == 7.0 && b[16] == 1.0 && b[1] == 0.0 && b[31] == 0.0
+    let q4m: Vec<u8> = Vec.filled(20, 0)
+    q4m[1] = ONE
+    q4m[3] = HALF
+    q4m[4] = 0x9f
+    let c = row(.Q4_1, q4m)
+    assert c[0] == 15.5 && c[16] == 9.5 && c[1] == 0.5
+}
+
+test "Q5_0 and Q5_1 take their fifth bit from 32 bits in element order" {
+    let q5: Vec<u8> = Vec.filled(22, 0)
+    q5[1] = ONE
+    q5[2] = 0x01
+    q5[4] = 0x80
+    q5[6] = 0x21
+    let a = row(.Q5_0, q5)
+    // Element 0: 1 + 16 - 16. Element 16: 2 - 16. Element 23: 0 + 16 - 16.
+    assert a[0] == 1.0 && a[16] == -14.0 && a[23] == 0.0 && a[1] == -16.0
+    let q5m: Vec<u8> = Vec.filled(24, 0)
+    q5m[1] = ONE
+    q5m[3] = HALF
+    q5m[5] = 0x02
+    q5m[8 + 9] = 0x43
+    let b = row(.Q5_1, q5m)
+    assert b[9] == 19.5 && b[25] == 4.5 && b[0] == 0.5
+}
+
+/// Block scales of 1 and 1. Sub-block 0 has scale 5 and minimum 3. Sub-block 4 has scale 33 and minimum 18,
+/// whose top bits lie above those of sub-block 0. Every byte after `head` is 0.
+priv fn k_head(bytes: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.filled(bytes, 0)
+    k[1] = ONE
+    k[3] = ONE
+    k[4] = 5 | 0x80
+    k[8] = 3 | 0x40
+    k[12] = 0x21
+    k
+}
+
+test "Q4_K decodes as ggml defines it" {
+    let k = k_head(144)
+    k[16] = 0x72
+    k[16 + 64] = 0x04
+    let a = row(.Q4_K, k)
+    // Element 32 is code 7 of sub-block 1, whose scale is 0.
+    assert a[0] == 7.0 && a[1] == -3.0 && a[32] == 0.0
+    assert a[128] == 4.0 * 33.0 - 18.0 && a[129] == -18.0
+}
+
+test "Q5_K takes bit pairs of its fifth bits by quarter" {
+    let k = k_head(176)
+    // Fifth bits of elements 0, 32, 64... of position 0 are bits 0, 1, 2...; element 128 is bit 4.
+    k[16] = 0x11
+    k[48] = 0x72
+    k[48 + 64] = 0x04
+    let a = row(.Q5_K, k)
+    assert a[0] == 18.0 * 5.0 - 3.0 && a[1] == -3.0 && a[32] == 0.0
+    assert a[128] == 20.0 * 33.0 - 18.0
+}
+
+test "Q6_K joins low halves, bit pairs and signed scales" {
+    let k: Vec<u8> = Vec.filled(210, 0)
+    k[209] = ONE
+    // Scales: 1 everywhere, -2 for elements 32..48, 3 for 64..80, 4 for 240..256.
+    for i in 0..16u64 { k[192 + i] = 1 }
+    k[194] = 254
+    k[196] = 3
+    k[207] = 4
+    // Byte 0 of the low halves: elements 0 and 64. Byte 32: elements 32 and 96.
+    k[0] = 0x51
+    k[32] = 0x03
+    // Bit pairs of position 0: 3 for element 0, 2 for 32, 1 for 64, 0 for 96.
+    k[128] = 0x1b
+    // The last element: high half of byte 127, top pair of byte 191.
+    k[127] = 0xf0
+    k[191] = 0xc0
+    let a = row(.Q6_K, k)
+    assert a[0] == 17.0 && a[1] == -32.0
+    assert a[32] == -2.0 * (3.0 + 32.0 - 32.0) && a[64] == 3.0 * (5.0 + 16.0 - 32.0) && a[96] == -32.0
+    assert a[255] == 4.0 * 31.0
+}
+
+test "BF16, F16 and F32 decode" {
+    assert row(.BF16, [0xc0u8, 0x3f])[0] == 1.5
+    assert row(.F16, [0x00u8, 0xc0])[0] == -2.0
+    assert row(.F32, [0x00u8, 0x00, 0x20, 0xc1])[0] == -10.0
+}
+
+test "row_floats agrees with the f64 definition" {
+    for f in gguf_runner.quant.FORMS {
+        let seed: u64 = 3
+        let m = gguf_runner.quant.random_matrix(f, 2, 512, 1.0, mut seed)
+        let w = gguf_runner.quant.Weight { form: f, rows: 2, cols: 512, data: m.view_of() }
+        let out: Vec<f32> = Vec.filled(512, 0.0)
+        w.row_floats(mut out, 1)
+        let want = w.row_f64(1)
+        for i in 0..512u64 { assert (out[i].to_f64() - want[i]).abs() < 1.0e-6 }
+    }
+}
+
+test "Q8_K activations keep their sums" {
+    let seed: u64 = 9
+    let x = gguf_runner.quant.random_floats(mut seed, 512, 3.0)
+    let b = gguf_runner.quant.ActBuf.new(512)
+    b.fill(x, true, true)
+    let a = b.act(x)
+    assert a.kd.len() == 2 && a.bsums.len() == 32 && a.kq.len() == 512
+    for g in 0..32u64 {
+        let s: i32 = 0
+        for j in 0..16u64 { s += a.kq[g * 16 + j].to_i8().to_i32() }
+        assert s == a.bsums[g].to_i32()
+    }
+    for i in 0..512u64 { assert (a.kq[i].to_i8().to_f32() * a.kd[i / 256] - x[i]).abs() <= a.kd[i / 256] * 0.501 }
+    // Zeros stay zeros.
+    b.fill(Vec.filled<f32>(512, 0.0), true, true)
+    assert b.act(x).kd[0] == 0.0 && b.act(x).kq[5] == 0
+}
+
+test "the integer kernels are exact, singly and by fours" {
+    for f in gguf_runner.quant.FORMS { if f.block() > 1 { assert gguf_runner.quant.exact_error(f) < gguf_runner.quant.EXACT } }
+}
+
+test "products match f64 for every format, singly and in batches" {
+    provide { std.tasks.PoolTasks } {
+        for f in gguf_runner.quant.FORMS { for n in [1u64, 4, 6] { assert gguf_runner.quant.mul_error(f, 40, 512, n) < f.tolerance() } }
+    }
+}

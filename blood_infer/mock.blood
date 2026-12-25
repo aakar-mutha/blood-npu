@@ -1,0 +1,111 @@
+/// A stand-in for the engines, for the self-test: this same program started with `--mock-engine`. It speaks
+/// as `puli.exe`, `dory2.exe` or `gguf_runner.exe` does, loads nothing, and answers at once.
+namespace blood_infer.mock
+
+const USAGE: str = "usage: mock [puli|dory2] --model X --prompt TEXT [--max-tokens N] [--temp T] [--seed N] [--loops N] [--no-think]"
+/// The options `gguf_runner.exe` has.
+pub const GGUF_USAGE: str = "usage: gguf_runner.exe --model FILE.gguf --prompt TEXT [--backend cpu|gpu|tri] [--ctx N] [--kv-quant f16|q8] [--max-tokens N] [--temp T] [--top-p P] [--top-k K] [--seed N] [--raw]"
+
+struct Options {
+    puli: bool = false
+    gguf: bool = false
+    /// Its command line, for prompts that ask for it.
+    said: str = ""
+    chat: bool = false
+    think: bool = true
+    prompt: str = ""
+    max_tokens: u64 = 256
+}
+
+priv fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
+    let o = Options { said: std.text.join(args, " ") }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        match name {
+            "puli" => { o.puli = true }
+            "dory2" => { o.puli = false }
+            "gguf" => {
+                o.gguf = true
+                o.think = false
+            }
+            "--fp16" | "--raw" => {}
+            "--chat" => { o.chat = true }
+            "--no-think" => { o.think = false }
+            _ => {
+                if i == args.len() { break }
+                if name == "--prompt" { o.prompt = args[i].clone() }
+                if name == "--max-tokens" { o.max_tokens = std.num.parse_u64(args[i]) ?? 256 }
+                i += 1
+            }
+        }
+    }
+    if o.prompt.is_empty() && !o.chat {
+        // Without `--chat` the server starts this one for each request, so the self-test sees both ways.
+        note("mock: nothing to do\n${if o.gguf { GGUF_USAGE } else { USAGE }}${if o.puli { "\n --chat --fp16 " } else { "" }}")
+        return 2
+    }
+    note("loaded 0.01 GB in 0.1 s, 1 threads")
+    if o.chat { return chat(o)? }
+    if o.prompt.contains("FAIL") {
+        note("mock: it broke, as asked")
+        return 1
+    }
+    let made = reply(o, o.prompt)?
+    if o.puli {
+        note("prefill: 7 tokens in 0.01 s, 700.0 tok/s\ndecode: $made tokens, ${made - 1} steps in 0.10 s, 10.00 tok/s")
+    } else {
+        note("prefill: 7 tokens, 700.0 tok/s, first token in 0.01 s\ndecode: $made tokens, 10.00 tok/s, 0 heap allocations in the forward passes")
+    }
+    0
+}
+
+/// Writes a reply a word at a time, with some characters cut in two. Returns how many words.
+priv fn reply(o: Options, prompt: str) -> u64 needs { std.sys.Stdio, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
+    // As long as a real engine takes to read a prompt.
+    if prompt.contains("WAIT") { blood_infer.win32_proc.sleep_ms(900) }
+    let words: Vec<str> = ["Hello", " wörld", " 🌍", " and", " \"quotes\"", " \\", " done."]
+    if prompt.contains("SLOW") { words = Vec.filled(400, "tick 🌍 ") }
+    if prompt.starts_with("ECHO") { words = [prompt.clone()] }
+    if prompt.contains("ARGS") { words = [o.said.clone()] }
+    if prompt.contains("MARKDOWN") { words = ["# Steps\n\n", "- one\n", "- two\n\n", "```js\n  x()\n", "```"] }
+    if o.puli { std.sys.Stdio.write_out("[self] hm…\n[user] ")? } else if o.think { std.sys.Stdio.write_out("hm…\n</think>\n")? }
+    let made: u64 = 0
+    for w in words {
+        if made == o.max_tokens { break }
+        made += 1
+        let b: [u8] = w
+        // Inside the last character, where it is more than one byte.
+        let cut = b.len() - 1
+        std.sys.Stdio.write_out(b[0..cut])?
+        blood_infer.win32_proc.sleep_ms(15)
+        std.sys.Stdio.write_out(b[cut..])?
+        blood_infer.win32_proc.sleep_ms(15)
+    }
+    std.sys.Stdio.write_out("\n")?
+    made
+}
+
+priv fn chat(o: Options) -> u8 needs { std.sys.Stdio, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
+    note("one message per line; /reset starts over, /quit leaves")
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    let cached: u64 = 0
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let next = lines.next_line() catch { _ => return 1 }
+        let .Some(line) = next else { return 0 }
+        if line == "/quit" { return 0 }
+        if line == "/reset" {
+            cached = 0
+            note("[kv 0/4096]")
+            continue
+        }
+        if line.contains("CRASH") { return 1 }
+        let made = reply(o, line)?
+        note("[prefill 5 tokens after $cached cached, first token in 0.01 s; decode: $made tokens, ${made - 1} steps in 0.10 s, 10.00 tok/s; kv ${cached + 5 + made}/4096]")
+        cached += 5 + made
+    }
+}

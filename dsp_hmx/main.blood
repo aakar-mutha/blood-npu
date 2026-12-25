@@ -1,0 +1,636 @@
+// hmx_probe: runs batched matrix multiply on the NPU's HMX unit through our own DSP module
+// (`build\libblood_hmx_v73.so`), checks every result against `f64`, and times HMX against an HVX-only
+// kernel that reads the same weights.
+//
+//   hmx_probe [--quick] [--runs N] [--shape int8|fp16 M K N] [--llm-prefill]
+//
+// --quick leaves out the large shapes. --shape runs one shape only. --llm-prefill runs the kernels for native
+// weight formats instead; see `prefill.blood`.
+//
+// C[M, N] = A[M, K] * W[K, N]. README.md has the ABI and the results.
+namespace hmx_probe
+
+const MIB: u64 = 1024 * 1024
+/// Weights, inputs and results. With the reference below and the driver's libraries the process peaks at 75 MiB.
+const SHARED_BYTES: u64 = 40 * MIB
+const REF_BYTES: u64 = 8 * MIB
+
+const SKEL_URI: std.ffi.CStr = c"file:///libblood_hmx_v73.so?blood_hmx_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+const MAGIC: u32 = 0x584d_4831
+const SC_PROBE: u32 = 0x0200_0100
+const SC_EXEC: u32 = 0x0301_0100
+const SC_MAP: u32 = 0x0401_0100
+const SC_UNMAP: u32 = 0x0501_0100
+
+const OP_PING: u32 = 0
+const OP_HMX_I8: u32 = 1
+const OP_HVX_I8: u32 = 2
+const OP_HMX_F16: u32 = 3
+const OP_HVX_F16: u32 = 4
+const OP_DMA: u32 = 5
+const F_W_CLEAN: u32 = 2
+const F_RESIDUAL: u32 = 4
+
+@derive(Show)
+struct Failed { what: str }
+
+// ---- Wire structs ----------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+struct Arg {
+    addr: u64
+    bytes: u64
+}
+
+@repr(C) @derive(Copy)
+struct Req {
+    op: u32 = 0
+    flags: u32 = 0
+    m: u32 = 0
+    k: u32 = 0
+    n: u32 = 0
+    reps: u32 = 1
+    threads: u32 = 0
+    reserved0: u32 = 0
+    a_buf: u32 = 0
+    a_off: u32 = 0
+    w_buf: u32 = 0
+    w_off: u32 = 0
+    out_buf: u32 = 0
+    out_off: u32 = 0
+    reserved1: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct Rsp {
+    status: i32 = 0
+    vtcm_bytes: u32 = 0
+    us: u64 = 0
+    pcycles: u64 = 0
+    macs: u64 = 0
+    lock_us: u64 = 0
+    mul_us: u64 = 0
+    mul_pcycles: u64 = 0
+    stall_us: u64 = 0
+    compute_us: u64 = 0
+    dma_stops: u32 = 0
+    dma_state: u32 = 0
+    stuck_line: u32 = 0
+    multiplied: u32 = 0
+    n_slots: u32 = 0
+    release_us: u32 = 0
+    loaded: [u16; 4] = [0; 4]
+    stored: [u16; 4] = [0; 4]
+    hmx_pcycles: u64 = 0
+    unpack_us: u32 = 0
+    dma_wait_us: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct Probe {
+    magic: u32 = 0
+    arch: u32 = 0
+    n_hvx: u32 = 0
+    vtcm_bytes: u32 = 0
+    rc_apptype: i32 = 0
+    rc_dcvs: i32 = 0
+    rc_hvx_power: i32 = 0
+    rc_hmx_power: i32 = 0
+    rc_attr_init: i32 = 0
+    rc_attr_vtcm: i32 = 0
+    rc_attr_hmx: i32 = 0
+    rc_vtcm_ptr: i32 = 0
+    rc_hmx_lock: i32 = 0
+    rc_hmx_unlock: i32 = 0
+    rc_release: i32 = 0
+    context: u32 = 0
+    core_hz: u32 = 0
+    vtcm_page: u32 = 0
+    preemption_rc: u32 = 0
+    qurt_hmx_exported: u32 = 0
+    reserved: [u32; 12] = [0; 12]
+}
+
+// ---- Data ------------------------------------------------------------------------------------
+
+/// A shape and element type. `i8` gives int32 results, otherwise fp16 gives fp32.
+@derive(Copy)
+struct Shape {
+    i8: bool
+    m: u64
+    k: u64
+    n: u64
+}
+
+fn page_up(x: u64) -> u64 { (x + 4095) / 4096 * 4096 }
+
+fn Shape.elem(s: Shape) -> u64 { if s.i8 { 1 } else { 2 } }
+
+/// Weights and, for int8, the sums of their columns.
+fn Shape.w_bytes(s: Shape) -> u64 { s.k * s.n * s.elem() + (if s.i8 { s.n * 4 } else { 0 }) }
+
+fn Shape.a_at(s: Shape) -> u64 { page_up(s.w_bytes()) }
+
+fn Shape.out_at(s: Shape) -> u64 { s.a_at() + page_up(s.m * s.k * s.elem()) }
+
+fn Shape.end(s: Shape) -> u64 { s.out_at() + s.m * s.n * 4 }
+
+/// Index of weight (k, n) in the packed blob, in elements: the HMX `weight:deep` order, 64 outputs at a
+/// time. A 32 x 32 tile holds `group` inputs next to each other: 4 int8, or 2 fp16.
+fn weight_index(s: Shape, k: u64, n: u64) -> u64 {
+    let group: u64 = if s.i8 { 4 } else { 2 }
+    let tile = (k / 32) * 2 + n % 64 / 32
+    n / 64 * 64 * s.k + tile * 1024 + k % 32 / group * (32 * group) + n % 32 * group + k % group
+}
+
+/// A well-mixed word for every (seed, i).
+@overflow(wrap) @inline
+fn mix(seed: u64, i: u64) -> u64 {
+    let z = (i + seed) * 0x9e37_79b9_7f4a_7c15
+    z = (z ^ (z >> 32)) * 0xd6e8_feb8_6659_fd93
+    z ^ (z >> 32)
+}
+
+@overflow(wrap) @inline
+priv fn any_i8(seed: u64, i: u64) -> i8 { (mix(seed, i) >> 40).to_u8().to_i8() }
+
+/// fp16 bits with either sign, any fraction, and a size in [2^-6, 1).
+@overflow(wrap) @inline
+priv fn any_f16(seed: u64, i: u64) -> u16 {
+    let r = mix(seed, i) >> 24
+    ((r & 0x83ff) | ((9 + ((r >> 16) % 6)) << 10)).to_u16()
+}
+
+/// Value of the finite, normal fp16 number `bits`.
+@inline
+fn half(bits: u16) -> f64 {
+    let b = bits.to_u64()
+    let wide = ((b & 0x8000) << 48) | ((((b >> 10) & 31) + 1008) << 52) | ((b & 0x3ff) << 42)
+    std.f64.from_bits(wide)
+}
+
+const SEED_A: u64 = 0x1_0000_0000
+const SEED_W: u64 = 0x2_0000_0000
+
+@overflow(wrap) @inline
+priv fn a_index(m: u64, k: u64) -> u64 { m * 8192 + k }
+
+@overflow(wrap) @inline
+priv fn w_index(k: u64, n: u64) -> u64 { n * 8192 + k }
+
+/// Writes W (packed) and A into the shared buffer.
+@overflow(wrap)
+priv fn fill(s: Shape, base: u64) needs { std.Unsafe } {
+    let (wb, ab) = (base, base + s.a_at())
+    if s.i8 {
+        let w: std.ffi.MutPtr<i8> = std.ffi.MutPtr.from_raw(wb)
+        let a: std.ffi.MutPtr<i8> = std.ffi.MutPtr.from_raw(ab)
+        let sums: std.ffi.MutPtr<i32> = std.ffi.MutPtr.from_raw(wb + s.k * s.n)
+        for n in 0..s.n {
+            let sum: i32 = 0
+            for k in 0..s.k {
+                let v = any_i8(SEED_W, w_index(k, n))
+                w.write_at(weight_index(s, k, n), v)
+                sum += v.to_i32()
+            }
+            sums.write_at(n, sum)
+        }
+        for m in 0..s.m { for k in 0..s.k { a.write_at(m * s.k + k, any_i8(SEED_A, a_index(m, k))) } }
+    } else {
+        let w: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(wb)
+        let a: std.ffi.MutPtr<u16> = std.ffi.MutPtr.from_raw(ab)
+        for n in 0..s.n { for k in 0..s.k { w.write_at(weight_index(s, k, n), any_f16(SEED_W, w_index(k, n))) } }
+        for m in 0..s.m { for k in 0..s.k { a.write_at(m * s.k + k, any_f16(SEED_A, a_index(m, k))) } }
+    }
+}
+
+/// `f64` products from the generators, not from the shared memory, so a misplaced element shows.
+/// Element (m, n) goes to `to[n * m_even + m]`.
+@overflow(wrap)
+priv fn reference(s: Shape, scratch: u64, to: u64) needs { std.Unsafe } {
+    let rows = even(s.m)
+    let a: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw(scratch)
+    for k in 0..s.k {
+        for m in 0..rows {
+            let i = a_index(m, k)
+            let v = if m >= s.m { 0.0 } else if s.i8 { any_i8(SEED_A, i).to_f64() } else { half(any_f16(SEED_A, i)) }
+            a.write_at(k * rows + m, v)
+        }
+    }
+    let pairs = rows / 2
+    let av: std.ffi.Ptr<simd<f64, 2>> = std.ffi.Ptr.from_raw(scratch)
+    let out: std.ffi.MutPtr<simd<f64, 2>> = std.ffi.MutPtr.from_raw(to)
+    for n in 0..s.n {
+        let c = out.add(n * pairs)
+        for p in 0..pairs { c.write_at(p, std.simd.f64x2.splat(0.0)) }
+        for k in 0..s.k {
+            let i = w_index(k, n)
+            let w = std.simd.f64x2.splat(if s.i8 { any_i8(SEED_W, i).to_f64() } else { half(any_f16(SEED_W, i)) })
+            let x = av.add(k * pairs)
+            for p in 0..pairs { c.write_at(p, std.simd.f64x2.fma(x.read_at(p), w, c.read_at(p))) }
+        }
+    }
+}
+
+priv fn even(m: u64) -> u64 { (m + 1) / 2 * 2 }
+
+// ---- Checking --------------------------------------------------------------------------------
+
+/// How a result compares with the reference.
+@derive(Copy)
+struct Accuracy {
+    wrong: u64 = 0     // int8: results that are not exactly right
+    bad: u64 = 0       // NaN or infinite
+    worst: f64 = 0.0   // largest absolute error
+    rms: f64 = 0.0     // root mean square error over that of the reference
+}
+
+/// Compares C with the reference. After `reps` repeats, int8 results must be `reps` times it, modulo 2^32.
+@overflow(wrap)
+priv fn compare(s: Shape, base: u64, reference: u64, reps: u64) -> Accuracy needs { std.Unsafe } {
+    let r: std.ffi.Ptr<f64> = std.ffi.Ptr.from_raw(reference)
+    let ci: std.ffi.Ptr<i32> = std.ffi.Ptr.from_raw(base + s.out_at())
+    let cf: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(base + s.out_at())
+    let q = Accuracy {}
+    let (errors, squares): (f64, f64) = (0.0, 0.0)
+    for n in 0..s.n {
+        for m in 0..s.m {
+            let want = r.read_at(n * even(s.m) + m)
+            if s.i8 {
+                if (want.to_i64() * reps.to_i64()).to_i32() != ci.read_at(m * s.n + n) { q.wrong += 1 }
+                continue
+            }
+            let got = cf.read_at(m * s.n + n).to_f64()
+            let e = if got > want { got - want } else { want - got }
+            if !(e < 1e30) { q.bad += 1; continue }
+            errors += e * e
+            squares += want * want
+            if e > q.worst { q.worst = e }
+        }
+    }
+    if !s.i8 { q.rms = std.f64.sqrt(errors / squares) }
+    q
+}
+
+// ---- Calls -----------------------------------------------------------------------------------
+
+@derive(Copy)
+struct Session {
+    d: hmx_probe.fastrpc.Driver
+    handle: u64
+    page: u64  // arguments at 0, request at 128, response at 256
+    shared: hmx_probe.fastrpc.Shared
+    buf: u32
+    reference: u64
+    scratch: u64
+}
+
+priv fn call(d: hmx_probe.fastrpc.Driver, handle: u64, page: u64, scalars: u32, in_bytes: u64, out_bytes: u64)
+    needs { hmx_probe.fastrpc.Abi, std.Unsafe } fails { hmx_probe.fastrpc.Error }
+{
+    let args: std.ffi.MutPtr<Arg> = std.ffi.MutPtr.from_raw(page)
+    if in_bytes > 0 {
+        args.write_at(0, Arg { addr: page + 128, bytes: in_bytes })
+        args.write_at(1, Arg { addr: page + 256, bytes: out_bytes })
+    } else {
+        args.write_at(0, Arg { addr: page + 256, bytes: out_bytes })
+    }
+    d.invoke(handle, scalars, page)?
+}
+
+/// Runs one op and returns the DSP's account of it and the host's round trip in microseconds.
+fn Session.exec(s: Session, q: Req) -> (Rsp, f64)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio } fails { hmx_probe.fastrpc.Error, Failed }
+{
+    let req: std.ffi.MutPtr<Req> = std.ffi.MutPtr.from_raw(s.page + 128)
+    let rsp: std.ffi.MutPtr<Rsp> = std.ffi.MutPtr.from_raw(s.page + 256)
+    req.write(q)
+    rsp.write(Rsp {})
+    let t = hmx_probe.fastrpc.now_us()
+    call(s.d, s.handle, s.page, SC_EXEC, 64, 128)?
+    let us = hmx_probe.fastrpc.now_us() - t
+    let r = rsp.read()
+    if r.status != 0 { fail Failed { what: "op ${q.op} (${q.m} x ${q.k} x ${q.n}) returned ${hex(r.status.to_u32())}; stuck at line ${r.stuck_line}: ${r.multiplied} blocks multiplied, ${r.n_slots} slots, loaded ${r.loaded[0]} ${r.loaded[1]} ${r.loaded[2]} ${r.loaded[3]}, stored ${r.stored[0]} ${r.stored[1]} ${r.stored[2]} ${r.stored[3]}, ${r.dma_stops} DMA stops (${hex(r.dma_state)})" } }
+    if r.dma_stops > 0 { std.sys.Stdio.eprintln("  note: the DMA engine gave up on ${r.dma_stops} copies, status ${hex(r.dma_state)}") }
+    (r, us)
+}
+
+priv fn Session.request(s: Session, op: u32, z: Shape) -> Req {
+    Req { op, m: z.m.to_u32(), k: z.k.to_u32(), n: z.n.to_u32(), a_buf: s.buf, a_off: z.a_at().to_u32(), w_buf: s.buf, out_buf: s.buf, out_off: z.out_at().to_u32() }
+}
+
+/// Middle values of several runs.
+@derive(Copy)
+struct Timing {
+    r: Rsp      // the run with the median DSP time
+    best: f64   // least DSP microseconds
+    host: f64   // median round trip
+}
+
+/// `runs` timed runs after one that also cleans the caches over the weights. A is synced on every run.
+fn Session.time(s: Session, q: Req, runs: u64) -> Timing
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio } fails { hmx_probe.fastrpc.Error, Failed }
+{
+    let _ = s.exec(q)?
+    let warm = Req { flags: q.flags | F_W_CLEAN, ..q }
+    let all: Vec<Rsp> = []
+    let host: Vec<f64> = []
+    for _i in 0..runs {
+        let (r, us) = s.exec(warm)?
+        all.push(r)
+        host.push(us)
+    }
+    all.sort_by { (a: Rsp, b: Rsp) -> Ordering => a.us.cmp(b.us) }
+    host.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    Timing { r: all[runs / 2], best: all[0].us.to_f64(), host: host[runs / 2] }
+}
+
+// ---- Output ----------------------------------------------------------------------------------
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+fn hex(x: u32) -> str {
+    let s = "0x"
+    s.push_hex_u64(x.to_u64(), 1)
+    s
+}
+
+/// x with `digits` decimals, at least `width` wide.
+fn fixed(x: f64, digits: u64, width: u64) -> str {
+    let scale: f64 = 1.0
+    for _i in 0..digits { scale *= 10.0 }
+    let n = (x * scale + 0.5).to_u64()
+    let one = scale.to_u64()
+    let s = "${n / one}"
+    if digits > 0 {
+        let f = "${n % one}"
+        s.push(".")
+        for _i in f.len()..digits { s.push("0") }
+        s.push(f)
+    }
+    left(s, width)
+}
+
+fn left(s: str, width: u64) -> str {
+    let out = ""
+    for _i in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out.push(s)
+    out
+}
+
+fn right(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _i in s.len()..std.num.max(width, s.len()) { out.push(" ") }
+    out
+}
+
+/// x as `1.23e-4`.
+fn small(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let (v, e) = (x, 0u64)
+    while v < 1.0 { v *= 10.0; e += 1 }
+    "${fixed(v, 2, 0)}e-$e"
+}
+
+/// 10^12 operations per second, two per multiply-accumulate.
+fn tera(macs: u64, us: f64) -> f64 { macs.to_f64() * 2.0 / us / 1e6 }
+
+// ---- Tests on the NPU ------------------------------------------------------------------------
+
+priv fn Session.probe(s: Session) needs { hmx_probe.fastrpc.Abi, std.Unsafe, std.sys.Stdio } fails { hmx_probe.fastrpc.Error, Failed, std.sys.IoError } {
+    let at: std.ffi.MutPtr<Probe> = std.ffi.MutPtr.from_raw(s.page + 256)
+    at.write(Probe {})
+    call(s.d, s.handle, s.page, SC_PROBE, 0, 128)?
+    let p = at.read()
+    if p.magic != MAGIC { fail Failed { what: "bad magic ${hex(p.magic)}" } }
+    say("[probe] Hexagon v${p.arch}, ${p.n_hvx} HVX contexts, ${p.vtcm_bytes} bytes of VTCM, core clock ${p.core_hz / 1_000_000} MHz, unsigned PD")?
+    say("[probe] HAP_power_set: apptype ${hex(p.rc_apptype.to_u32())}, DCVS_v3 ${hex(p.rc_dcvs.to_u32())}, HVX ${hex(p.rc_hvx_power.to_u32())}, HMX ${hex(p.rc_hmx_power.to_u32())}")?
+    say("[probe] HAP_compute_res_attr: init ${hex(p.rc_attr_init.to_u32())}, vtcm_param_v2 ${hex(p.rc_attr_vtcm.to_u32())}, hmx_param ${hex(p.rc_attr_hmx.to_u32())}")?
+    say("[probe] HAP_compute_res_acquire: context ${hex(p.context)}, VTCM ${p.vtcm_page} bytes in one page (${hex(p.rc_vtcm_ptr.to_u32())})")?
+    say("[probe] HAP_compute_res_hmx_lock ${hex(p.rc_hmx_lock.to_u32())}, hmx_unlock ${hex(p.rc_hmx_unlock.to_u32())}, release ${hex(p.rc_release.to_u32())}")?
+    say("[probe] qurt_hmx_lock2 exported to this PD: ${p.qurt_hmx_exported != 0}; query_capability(PREEMPTION) ${hex(p.preemption_rc)}")?
+    if p.context == 0 || p.rc_hmx_lock != 0 { fail Failed { what: "HMX is not available" } }
+}
+
+/// Repeats one multiply on tiles that stay in VTCM. The accumulators must end up at `reps` times the
+/// product, so every multiply that is counted did happen.
+priv fn Session.peak(s: Session, runs: u64)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, Failed, std.sys.IoError }
+{
+    say("")?
+    say("== peak: tiles resident in VTCM, multiply instructions only")?
+    for i8 in [true, false] {
+        let z = Shape { i8, m: if i8 { 64 } else { 32 }, k: 512, n: 64 }
+        fill(z, s.shared.addr)
+        reference(z, s.scratch, s.reference)
+        // From a third of a millisecond up, because HMX slows down when it stays busy.
+        for reps in if i8 { [2048u64, 16384, 65536, 262_144] } else { [1024u64, 2048, 8192, 16384] } {
+            let q = Req { reps: reps.to_u32(), ..s.request(if i8 { OP_HMX_I8 } else { OP_HMX_F16 }, z) }
+            let t = s.time(q, runs)?
+            let a = compare(z, s.shared.addr, s.reference, reps)
+            let ok = if i8 { "${a.wrong} wrong of ${z.m * z.n}" } else { "rms ${small(a.rms)}, ${a.bad} NaN" }
+            say("  ${if i8 { "int8" } else { "fp16" }} ${z.m} x 512 x 64, ${left("$reps", 6)} times in ${left("${t.r.mul_us}", 5)} us: ${fixed(tera(t.r.macs, t.r.mul_us.to_f64()), 2, 5)} ${if i8 { "TOPS   " } else { "TFLOP/s" }} (${fixed(t.r.macs.to_f64() / t.r.mul_pcycles.to_f64(), 0, 5)} MAC per cycle at ${t.r.mul_pcycles / t.r.mul_us} MHz); $ok")?
+            if a.wrong + a.bad > 0 || a.rms > 0.001 { fail Failed { what: "wrong accumulators after repeated multiplies" } }
+        }
+    }
+}
+
+priv fn Session.copy_rate(s: Session, runs: u64)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, Failed, std.sys.IoError }
+{
+    say("")?
+    say("== DDR to VTCM by user DMA, 32 MiB")?
+    for threads in 1u32..5 {
+        let z = Shape { i8: true, m: 1, k: 4096, n: 8192 - 64 }
+        let t = s.time(Req { threads, ..s.request(OP_DMA, z) }, runs)?
+        say("  $threads engines: ${fixed((z.k * z.n).to_f64() / t.r.compute_us.to_f64() / 1e3, 1, 5)} GB/s")?
+    }
+}
+
+/// Checks and times every kernel for each batch size in `ms`, all on the same W and prefixes of the same A.
+priv fn Session.shapes(s: Session, i8: bool, ms: [u64], k: u64, n: u64, runs: u64)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, Failed, std.sys.IoError }
+{
+    for m in ms {
+        let z = Shape { i8, m, k, n }
+        if z.end() > s.shared.bytes || even(m) * n * 8 > REF_BYTES { fail Failed { what: "$m x $k x $n does not fit" } }
+        fill(z, s.shared.addr)
+        reference(z, s.scratch, s.reference)
+        let kernels: [(str, u32, u32); 3] = if i8 {
+            [("HVX x4", OP_HVX_I8, 0u32), ("HMX", OP_HMX_I8, 0u32), ("", 0u32, 0u32)]
+        } else {
+            [("HVX x4", OP_HVX_F16, 0u32), ("HMX", OP_HMX_F16, 0u32), ("HMX+res", OP_HMX_F16, F_RESIDUAL)]
+        }
+        let (baseline, kernel): (f64, f64) = (0.0, 0.0)
+        for (name, op, flags) in kernels {
+            if op == OP_PING { continue }
+            // Stale results must not pass.
+            let out: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(s.shared.addr + z.out_at())
+            for i in 0..m * n { out.write_at(i, 0x7fc0_dead) }
+            let t = s.time(Req { flags, ..s.request(op, z) }, runs)?
+            let a = compare(z, s.shared.addr, s.reference, 1)
+            let us = t.r.us.to_f64()
+            let inner = t.r.compute_us.to_f64()
+            if baseline == 0.0 { baseline = us; kernel = inner }
+            let ok = if i8 { "${a.wrong} wrong" } else { "rms ${small(a.rms)}, max ${small(a.worst)}, ${a.bad} NaN" }
+            let where = if op == OP_HMX_I8 || op == OP_HMX_F16 { "HMX waits ${fixed(t.r.stall_us.to_f64() * 100.0 / inner, 0, 2)}%" } else { "             " }
+            say("  ${if i8 { "int8" } else { "fp16" }} ${right("${m} x $k x $n", 17)} ${right(name, 8)}${fixed(us, 0, 7)} us (best ${fixed(t.best, 0, 6)}, host ${fixed(t.host, 0, 6)}, lock ${t.r.lock_us}, release ${t.r.release_us}) ${fixed(tera(t.r.macs, us), 3, 7)} T/s ${fixed(baseline / us, 2, 5)}x | compute ${fixed(inner, 0, 6)} us ${fixed(tera(t.r.macs, inner), 3, 7)} T/s ${fixed(kernel / inner, 2, 5)}x $where  $ok")?
+            if a.wrong + a.bad > 0 || a.rms > 0.001 { fail Failed { what: "results differ from the reference" } }
+        }
+    }
+}
+
+priv fn Session.run(s: Session, quick: bool, runs: u64, only: Option<Shape>)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, Failed, std.sys.IoError }
+{
+    s.probe()?
+    if only is .Some(z) {
+        s.shapes(z.i8, [z.m], z.k, z.n, runs)?
+        return
+    }
+    s.peak(runs)?
+    s.copy_rate(runs)?
+    say("")?
+    say("== GEMM from DDR to DDR. us is all DSP time: cache maintenance of A and C, VTCM and HMX locks, compute. T/s counts 2 per MAC.")?
+    for i8 in [true, false] {
+        // Odd sizes: a partly filled crouton, less than one instruction, a tail of K.
+        s.shapes(i8, [1u64, 7, 33], 160, 128, 3)?
+        s.shapes(i8, [32u64], 256, 256, runs)?
+        s.shapes(i8, [64u64], 1024, 1024, runs)?
+        if quick { continue }
+        s.shapes(i8, [32u64], 6656, 2048, runs)?
+        s.shapes(i8, [16u64, 32, 64, 128, 256], 4096, 4096, runs)?
+    }
+    if !quick { s.shapes(true, [32u64, 128], 6656, 4096, runs)? }
+}
+
+/// Opens the DSP module, shares the buffers with it, runs the tests and cleans up.
+priv fn session(quick: bool, prefill: bool, runs: u64, only: Option<Shape>)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, Failed, std.sys.IoError }
+{
+    let dir = "${hmx_probe.fastrpc.program_dir()}\\build"
+    hmx_probe.fastrpc.set_library_dir(dir)?
+    say("[host] ADSP_LIBRARY_PATH=$dir")?
+    let d = hmx_probe.fastrpc.Driver.load()?
+    d.enable_unsigned_pd()?
+    let handle = d.open(SKEL_URI)?
+    defer d.close(handle)?
+    let page = hmx_probe.fastrpc.pages(4096)?
+    defer hmx_probe.fastrpc.release_pages(page)
+    let (shared_bytes, scratch_bytes) = if prefill { (hmx_probe.prefill.SHARED_BYTES, hmx_probe.prefill.SCRATCH_BYTES) } else { (SHARED_BYTES, REF_BYTES) }
+    let reference = hmx_probe.fastrpc.pages(REF_BYTES)?
+    defer hmx_probe.fastrpc.release_pages(reference)
+    let scratch = hmx_probe.fastrpc.pages(scratch_bytes)?
+    defer hmx_probe.fastrpc.release_pages(scratch)
+    let shared = d.share(shared_bytes)?
+    defer d.unshare(shared)?
+
+    let words: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(page + 128)
+    let reply: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(page + 256)
+    words.write_at(0, shared.fd.to_u32())
+    words.write_at(1, shared_bytes.to_u32())
+    call(d, handle, page, SC_MAP, 8, 8)?
+    let buf = reply.read_at(0)
+    if reply.read_at(1) != 0 { fail Failed { what: "map_buf returned ${hex(reply.read_at(1))}" } }
+
+    defer unmap(d, handle, page, buf)?
+    let s = Session { d, handle, page, shared, buf, reference, scratch }
+    if prefill {
+        s.probe()?
+        hmx_probe.prefill.run(s, runs)?
+    } else {
+        s.run(quick, runs, only)?
+    }
+}
+
+priv fn unmap(d: hmx_probe.fastrpc.Driver, handle: u64, page: u64, buf: u32)
+    needs { hmx_probe.fastrpc.Abi, std.Unsafe } fails { hmx_probe.fastrpc.Error }
+{
+    let words: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(page + 128)
+    words.write_at(0, buf)
+    words.write_at(1, 0)
+    call(d, handle, page, SC_UNMAP, 8, 8)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let (quick, prefill) = (false, false)
+    let runs: u64 = 15
+    let only: Option<Shape> = .None
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--quick" { quick = true }
+        if args[i] == "--llm-prefill" { prefill = true }
+        if args[i] == "--shape" && i + 4 < args.len() {
+            let (m, k, n) = (std.num.parse_u64(args[i + 2]) ?? 0, std.num.parse_u64(args[i + 3]) ?? 0, std.num.parse_u64(args[i + 4]) ?? 0)
+            if m == 0 || k == 0 || k % 32 != 0 || n == 0 || n % 64 != 0 {
+                std.sys.Stdio.eprintln("hmx_probe: M must be positive, K a multiple of 32 and N a multiple of 64")
+                return 1
+            }
+            only = .Some(Shape { i8: args[i + 1] != "fp16", m, k, n })
+        }
+        if args[i] == "--runs" && i + 1 < args.len() { runs = std.num.clamp(std.num.parse_u64(args[i + 1]) ?? 15, 1, 1000) }
+    }
+    try {
+        provide { hmx_probe.fastrpc.Win32, std.Unsafe } {
+            provide { hmx_probe.fastrpc.Abi } { session(quick, prefill, runs, only)? }
+        }
+        say("hmx_probe: ok")?
+        0
+    } catch {
+        hmx_probe.fastrpc.Error { op, code } => { std.sys.Stdio.eprintln("hmx_probe: $op failed, ${hex(code)}"); 1 }
+        Failed { what } => { std.sys.Stdio.eprintln("hmx_probe: $what"); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}
+
+// ---- Tests -----------------------------------------------------------------------------------
+
+test "structs have their C sizes" {
+    assert std.mem.size_of<Arg>() == 16
+    assert std.mem.size_of<Req>() == 64
+    assert std.mem.size_of<Rsp>() == 128
+    assert std.mem.size_of<Probe>() == 128
+}
+
+test "weights are packed one to one, 64 outputs at a time" {
+    for i8 in [true, false] {
+        let s = Shape { i8, m: 1, k: 96, n: 128 }
+        let seen: Vec<bool> = Vec.filled(s.k * s.n, false)
+        for k in 0..s.k {
+            for n in 0..s.n {
+                let i = weight_index(s, k, n)
+                assert !seen[i]
+                seen[i] = true
+            }
+        }
+    }
+    let i = Shape { i8: true, m: 1, k: 96, n: 128 }
+    // Four inputs side by side, then the next output, the next four inputs, the other half, the next 32 inputs.
+    assert weight_index(i, 3, 0) == 3 && weight_index(i, 0, 1) == 4 && weight_index(i, 4, 0) == 128
+    assert weight_index(i, 0, 32) == 1024 && weight_index(i, 32, 0) == 2048 && weight_index(i, 0, 64) == 64 * 96
+    let f = Shape { i8: false, m: 1, k: 96, n: 128 }
+    assert weight_index(f, 1, 0) == 1 && weight_index(f, 0, 1) == 2 && weight_index(f, 2, 0) == 64
+    assert weight_index(f, 0, 32) == 1024 && weight_index(f, 32, 0) == 2048
+}
+
+test "fp16 decodes exactly" {
+    assert half(0x3c00) == 1.0 && half(0xc000) == -2.0 && half(0x3555) == 0.333251953125
+}
+
+test "random fp16 inputs are finite, normal and below 1" {
+    for i in 0..5000u64 {
+        let v = half(any_f16(SEED_A, i))
+        let v = if v < 0.0 { 0.0 - v } else { v }
+        assert v >= 0.015625 && v < 1.0
+    }
+}
+
+test "numbers print with fixed decimals" {
+    assert fixed(12.345, 2, 0) == "12.35" && fixed(1.05, 2, 6) == "  1.05" && fixed(7.0, 0, 0) == "7"
+    assert small(0.00123) == "1.23e-3"
+}

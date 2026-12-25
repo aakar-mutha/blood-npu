@@ -1,10 +1,12 @@
-/// `puli.exe`: runs Loyal Puli 1.5 30B on the CPU or the Adreno GPU, with no runtime but Blood's own.
+/// `puli.exe`: runs Loyal Puli 1.5 30B on the CPU, the Adreno GPU and the Hexagon NPU, one of the first two or
+/// all three at once, with no runtime but Blood's own.
 ///
 /// Build with `BLOOD_CPU=oryon-1`. Without it the compiler assumes no dot-product instruction, and
 /// every kernel here is built around that one.
 namespace puli
 
 const USAGE: str = "usage: puli.exe --self-test
+       puli.exe --layer-bench [--tri-split C,G,N] [--tri-reply PERCENT] [--tri-scope mlp|all] [--batch N]
        puli.exe --model DIR --prompt TEXT [--max-tokens N] [--strength low|medium|high|xhigh]
                 [--temp T] [--top-p P] [--top-k K] [--seed N]
        puli.exe --model DIR --chat [the same]
@@ -24,23 +26,37 @@ all, the second reuses the cache and must recall a code from near the document's
 need if that is more. Only 13 of the 52 layers grow with it; the rest stop at 2048.
 --kv-quant f16|q8 sets how the cache is stored. q8 takes about half the memory of f16, the default.
 
---backend cpu|gpu|hybrid says where the matrix products run. hybrid reads the prompt on the CPU and
+--backend cpu|gpu|hybrid|tri says where the matrix products run. hybrid reads the prompt on the CPU and
 writes the reply on the GPU, for --prompt, --score and --logits. The default is gpu where there is an
 Adreno GPU, otherwise cpu; for --chat and --prefix-bench it is cpu, which reads prompts faster.
 --fp16 lets the GPU use 16-bit floats: faster, and off by about 0.1%.
+
+tri uses the CPU, the GPU and the NPU at the same time, each for some rows of every shared matrix. Prompts are read
+with the NPU's matrix unit, $TRI_BATCH tokens at a time; --batch N makes that fewer, and the NPU helps from ${puli.tri_backend.NPU_LEAST} on.
+--tri-split C,G,N sets the parts for that, ${DEFAULT_SPLIT.cpu},${DEFAULT_SPLIT.gpu},${DEFAULT_SPLIT.npu} by default. Replies are written without the NPU: the CPU reads
+the NPU's rows where they are, except that the GPU takes --tri-reply percent of each MLP matrix, $DEFAULT_REPLY by default.
+--tri-scope mlp|all says which matrices are shared: those of the MLP, or also the attention's, the default.
+--tri-head C,G shares the output matrix; the default leaves it to the CPU. The GPU uses 16-bit floats unless there is --fp32.
+The NPU needs libblood_hmx_v73.so. Its directory is --dsp-dir DIR, or else ADSP_LIBRARY_PATH, or else it is
+looked for beside puli.exe and in dsp_hmx\\build next to or above it and the current directory.
+--layer-bench times the CPU and then tri on four layers of the released shape, with random weights.
 
 --temp 0, the default, always takes the likeliest token. Above 0 it samples, from the --top-k likeliest
 tokens (default 64, 0 for all) that make up --top-p of the probability (default 0.95).
 "
 
-/// Tokens prefilled together. Larger batches need more scratch and gain little.
+/// Tokens prefilled together. Larger batches need more scratch and gain the CPU and the GPU little.
 const BATCH: u64 = 32
+/// The same with the NPU, which takes as long for 32 as for one.
+const TRI_BATCH: u64 = puli.tri_backend.BATCH
 /// Room made without --ctx.
 const DEFAULT_CONTEXT: u64 = 4096
 /// Memory left for Windows after the weights, the cache and the buffers are in.
 const SPARE: u64 = 1 << 30
 /// What the GPU's driver and buffers were seen to add to the peak: 1.2 GB.
 const GPU_EXTRA: u64 = 1_300_000_000
+/// The same for the three engines together: 0.4 to 1.4 GB, more with more of the model on the devices.
+const TRI_EXTRA: u64 = 1_400_000_000
 /// The model's own stop tokens.
 const STOP: [u32; 2] = [200001, 200008]
 
@@ -57,10 +73,24 @@ priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
 struct BadUsage { why: str }
 
 @derive(Copy, Eq)
-enum Backend { Auto, Cpu, Gpu, Hybrid }
+enum Backend { Auto, Cpu, Gpu, Hybrid, Tri }
 
 @derive(Copy, Eq)
 enum Job { None, Prompt, Score, Logits, Chat, PrefixBench }
+
+/// How `--backend tri` divides the matrices for a prompt: the CPU and the NPU then finish at about the same time. On four
+/// layers of the released shape, up to 7 parts for the GPU changed the speed by less than runs differ, because all
+/// three read the same memory, and made replies slower.
+const DEFAULT_SPLIT: puli.tri_backend.Split = puli.tri_backend.Split { cpu: 12, gpu: 0, npu: 88 }
+/// Percent of the MLP's rows that the GPU multiplies for a reply. The CPU alone gets as much from memory: 25 was no
+/// faster and 45 was slower.
+const DEFAULT_REPLY: u64 = 0
+/// What `--self-test` checks, so that every engine has rows of each kind.
+const CHECKED_SPLIT: puli.tri_backend.Split = puli.tri_backend.Split { cpu: 12, gpu: 8, npu: 80 }
+const CHECKED_REPLY: u64 = 30
+const DEFAULT_SCOPE: puli.tri_backend.Scope = .All
+/// Halving the output matrix with the GPU changed the speed by less than runs differ, and took 0.6 GB more memory.
+const DEFAULT_HEAD: puli.tri_backend.Split = puli.tri_backend.Split { cpu: 100, gpu: 0, npu: 0 }
 
 struct Options {
     job: Job = .None
@@ -70,8 +100,17 @@ struct Options {
     format: puli.kv.Format = .F16
     prefix_tokens: u64 = 512
     self_test: bool = false
+    layer_bench: bool = false
     backend: Backend = .Auto
     fp16: bool = false
+    fp32: bool = false
+    split: puli.tri_backend.Split = DEFAULT_SPLIT
+    reply_gpu: u64 = DEFAULT_REPLY
+    scope: puli.tri_backend.Scope = DEFAULT_SCOPE
+    head: puli.tri_backend.Split = DEFAULT_HEAD
+    dsp_dir: str = ""
+    /// 0 for what suits the backend.
+    batch: u64 = 0
     sampling: puli.sampler.Settings = puli.sampler.Settings {}
     seed: Option<u64> = .None
     model: str = ""
@@ -91,6 +130,14 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
         }
         if name == "--fp16" {
             o.fp16 = true
+            continue
+        }
+        if name == "--layer-bench" {
+            o.layer_bench = true
+            continue
+        }
+        if name == "--fp32" {
+            o.fp32 = true
             continue
         }
         if name == "--chat" {
@@ -125,8 +172,33 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
                     "cpu" => .Cpu
                     "gpu" => .Gpu
                     "hybrid" => .Hybrid
+                    "tri" => .Tri
                     _ => fail BadUsage { why: "unknown backend '$value'" }
                 }
+            }
+            "--tri-split" => {
+                let .Some(s) = puli.tri_backend.Split.parse(value) else { fail BadUsage { why: "--tri-split wants three parts, like 12,0,88" } }
+                o.split = s
+            }
+            "--tri-reply" => {
+                o.reply_gpu = parse_count(value)?
+                if o.reply_gpu > 100 { fail BadUsage { why: "--tri-reply is a percentage" } }
+            }
+            "--tri-scope" => {
+                o.scope = match value {
+                    "mlp" => .Mlp
+                    "all" => .All
+                    _ => fail BadUsage { why: "--tri-scope is mlp or all" }
+                }
+            }
+            "--tri-head" => {
+                let .Some(s) = puli.tri_backend.Split.parse("$value,0") else { fail BadUsage { why: "--tri-head wants two parts, like 50,50" } }
+                o.head = s
+            }
+            "--dsp-dir" => { o.dsp_dir = value.clone() }
+            "--batch" => {
+                o.batch = parse_count(value)?
+                if o.batch < 2 || o.batch > TRI_BATCH { fail BadUsage { why: "--batch goes from 2 to $TRI_BATCH" } }
             }
             "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
             "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
@@ -139,9 +211,10 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             _ => fail BadUsage { why: "unknown option '$name'" }
         }
     }
-    if !o.self_test && (o.model.is_empty() || o.job == .None) { fail BadUsage { why: "give --model and something to do" } }
+    if !o.self_test && !o.layer_bench && (o.model.is_empty() || o.job == .None) { fail BadUsage { why: "give --model and something to do" } }
     // The CPU gives up the weights to the GPU after the first prompt.
     if o.backend == .Hybrid && o.job is .Chat | .PrefixBench { fail BadUsage { why: "hybrid reads only one prompt; use cpu or gpu" } }
+    if o.fp16 && o.fp32 { fail BadUsage { why: "give --fp16 or --fp32" } }
     if o.fp16 && o.backend == .Cpu { fail BadUsage { why: "--fp16 is for the GPU" } }
     o
 }
@@ -166,8 +239,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let args = std.os.args()
     try {
         let o = parse_args(args)?
-        provide { std.tasks.PoolTasks, puli.memory.Win32, puli.vulkan.Win32, std.Unsafe, puli.model.LinearBackend.CpuPool } {
-            provide { puli.vulkan.Vk, puli.vulkan.Queue.Live } { if o.self_test { self_test()? } else { run(o)? } }
+        provide { std.tasks.PoolTasks, puli.memory.Win32, puli.vulkan.Win32, puli.npu.Win32, puli.tri_backend.Memory, std.Unsafe, puli.model.LinearBackend.CpuPool } {
+            provide { puli.vulkan.Vk, puli.vulkan.Queue.Live, puli.npu.Abi, puli.npu.Calls.Live } { if o.self_test { self_test(o)? } else if o.layer_bench { layer_bench(o)? } else { run(o)? } }
         }
     } catch {
         BadUsage { why } => {
@@ -184,6 +257,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         puli.model.Error.ContextFull { pos, more } => report("no room for $more tokens after $pos")
         puli.model.BackendError { code } => report("the compute device failed with status $code")
         puli.vulkan.Error { op, code } => report("couldn't $op on the GPU: status $code")
+        puli.npu.Error { op, code } => report("couldn't $op for the NPU: status 0x${std.text.fmt_hex_u64(code.to_u64(), 0)}")
         puli.tokenizer.Error.BadJson { at } => report("tokenizer.json: bad JSON near byte $at")
         puli.tokenizer.Error.BadVocab => report("tokenizer.json: unusable vocabulary")
         puli.tokenizer.Error.BadToken { text } => report("tokenizer.json: can't place '$text'")
@@ -253,9 +327,15 @@ priv fn load_layer(path: str, c: puli.model.Config, l: u64, scales: puli.model.S
 
 // --- Inference ---------------------------------------------------------------------------------
 
+/// Tokens to read at a time.
+priv fn Options.batch_on(o: Options, tri: bool) -> u64 { if o.batch > 0 { o.batch } else if tri { TRI_BATCH } else { BATCH } }
+
 priv fn run(o: Options) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.model.LinearBackend }
-    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error, puli.tokenizer.Error, TooLittleMemory, BadUsage }
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue
+        puli.npu.Win32, puli.npu.Abi, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe, puli.model.LinearBackend
+    }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error, puli.npu.Error, puli.tokenizer.Error, TooLittleMemory, BadUsage }
 {
     let start = std.perf.now_ns()
     let c = puli.model.Config.parse(std.sys.Fs.read(std.path.join(o.model, "config.json"))?)?
@@ -273,10 +353,11 @@ priv fn run(o: Options) -> u8
         .Chat | .None => []
     }
     let context = choose_context(o, c, tokens.len())?
+    let batch = o.batch_on(backend == .Tri)
 
     // Checked before anything is allocated, and again before the cache is.
-    let sizes = puli.model.State.sizes(c, context, BATCH, o.format)
-    let gpu_extra = if backend == .Cpu { 0 } else { GPU_EXTRA }
+    let sizes = puli.model.State.sizes(c, context, batch, o.format)
+    let gpu_extra = if backend == .Cpu { 0 } else if backend == .Tri { TRI_EXTRA } else { GPU_EXTRA }
     let need = c.resident_size() + sizes.total() + gpu_extra + SPARE
     let free = puli.memory.available()
     if free < need { fail TooLittleMemory { need, free } }
@@ -299,7 +380,7 @@ priv fn run(o: Options) -> u8
     free = puli.memory.available()
     let rest = sizes.total() + gpu_extra + SPARE
     if free < rest { fail TooLittleMemory { need: rest, free } }
-    let state = puli.model.State.new(model.config, context, BATCH, o.format)
+    let state = puli.model.State.new(model.config, context, batch, o.format)
     note_cache(model.config, state, sizes, o.format)
     let passed = true
     if backend == .Cpu {
@@ -307,6 +388,17 @@ priv fn run(o: Options) -> u8
         provide { puli.model.LinearBackend.CpuPool } {
             passed = work(mut state, model, tokenizer, o, tokens)?
         }
+    } else if backend == .Tri {
+        let began = std.perf.now_ns()
+        let dir = find_library(o.dsp_dir)?
+        let plan = puli.tri_backend.Plan { split: o.split, reply_gpu: o.reply_gpu, scope: o.scope, head: o.head, half: !o.fp32 }
+        let t = puli.tri_backend.Tri.open(plan)?
+        defer puli.tri_backend.Tri.close(move t)
+        t.plan_model(mut model)?
+        note("backend: tri, split ${plan.split.name()} (cpu/gpu/npu) of ${plan.scope.name()} for prompts, ${plan.reply_gpu}% on the gpu for replies, head ${plan.head.cpu}/${plan.head.gpu}: cpu ${std.tasks.Tasks.width()} threads, gpu ${t.gpu_name()} (${if plan.half { "fp16" } else { "f32" }}), npu ${t.npu_name()} from $dir")
+        note("ready in ${fixed(seconds(std.perf.now_ns() - began), 1)} s: weights cpu ${gigabytes(t.held.cpu)}, gpu ${gigabytes(t.held.gpu)}, npu ${gigabytes(t.held.npu)} in ${t.shared()} buffers, ${gigabytes(t.held_lent)} of it lent to the gpu for replies")
+        passed = work_on(t.work, mut state, model, tokenizer, o, tokens)?
+        for line in t.work.report() { note(line) }
     } else {
         // The CPU can only read the weights before they are planned, because that moves them.
         if backend == .Hybrid {
@@ -337,6 +429,34 @@ priv fn run(o: Options) -> u8
     let used = puli.memory.usage()
     note("peak memory: ${megabytes(used.peak_working_set)} resident, ${megabytes(used.peak_commit)} committed")
     if passed { 0 } else { 1 }
+}
+
+/// [[work]] on the three engines. (A layer may only borrow such a thing from a parameter.)
+priv fn work_on(t: view puli.tri_backend.Work, mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options, tokens: [u32]) -> bool
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Queue, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    provide { puli.tri_backend.LinearBackend.Tri(t) } { work(mut s, m, k, o, tokens)? }
+}
+
+/// Makes sure the NPU's driver will find our DSP library, and says where: in `asked`, or else where
+/// `ADSP_LIBRARY_PATH` says, or else in the first likely place that has it.
+priv fn find_library(asked: str) -> str
+    needs { std.sys.Env, std.sys.Fs, puli.npu.Win32, puli.vulkan.Win32 } fails { puli.npu.Error, BadUsage }
+{
+    if asked.is_empty() {
+        if std.sys.Env.var(puli.npu.PATH_VARIABLE) is .Some(set) { if !set.is_empty() { return set.clone() } }
+    }
+    let near = puli.npu.program_dir()
+    let places: Vec<str> = if asked.is_empty() { [near.clone(), "$near\\..\\dsp_hmx\\build", "$near\\dsp_hmx\\build", "..\\dsp_hmx\\build", "dsp_hmx\\build"] } else { [asked.clone()] }
+    for p in places {
+        if !(std.sys.Fs.exists("$p\\${puli.npu.SKEL}") ?? false) { continue }
+        // The driver doesn't look relative to our directory.
+        let whole = puli.npu.full_path(p)
+        puli.npu.set_library_dir(whole)?
+        return whole
+    }
+    fail BadUsage { why: "no ${puli.npu.SKEL} in ${std.text.join(places, ", ")}; give its directory with --dsp-dir" }
 }
 
 /// How many tokens to make room for, given the length of the first prompt.
@@ -688,8 +808,11 @@ priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio }
 
 /// Repeats the unit tests in this build, because `blood test` runs on the compiler's own x86-64 and
 /// never executes the NEON code. Then times the kernels on the model's shapes.
-priv fn self_test() -> u8
-    needs { std.sys.Stdio, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue, std.Unsafe, puli.model.LinearBackend }
+priv fn self_test(o: Options) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue
+        puli.npu.Win32, puli.npu.Abi, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe, puli.model.LinearBackend
+    }
     fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error }
 {
     let r = Report {}
@@ -750,6 +873,7 @@ priv fn self_test() -> u8
     } else {
         say("  SKIP  gpu: no Adreno GPU here")?
     }
+    let tri = check_tri(mut r, o, gpu)?
 
     say("\nTernary GEMV, best and median of $RUNS runs. GB/s counts packed weight bytes read.")?
     bench(19968, 6656, 1)?
@@ -767,6 +891,15 @@ priv fn self_test() -> u8
             bench_gpu(half, 6656, 19968, 1, 8)?
         }
     }
+    if tri {
+        say("Three engines, split ${o.split.name()}, GPU in fp16, from call to result:")?
+        for n in [1u64, 32, TRI_BATCH] {
+            bench_tri(o, 19968, 6656, 2, n)?
+            bench_tri(o, 6656, 19968, 1, n)?
+            bench_tri(o, 6656, 6656, 2, n)?
+            bench_tri(o, 6656, 6656, 1, n)?
+        }
+    }
     if r.failed == 0 {
         say("\nAll checks passed.")?
         return 0
@@ -774,6 +907,135 @@ priv fn self_test() -> u8
     say("\n${r.failed} checks FAILED.")?
     1
 }
+
+/// The three engines together. Returns whether they are all here.
+priv fn check_tri(mut r: Report, o: Options, gpu: bool) -> bool
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue
+        puli.npu.Win32, puli.npu.Abi, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe
+    }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error }
+{
+    let why = if !gpu { "no Adreno GPU here" } else {
+        try {
+            let _ = find_library(o.dsp_dir)?
+            puli.npu.Session.close(puli.npu.Session.open()?)
+            ""
+        } catch {
+            BadUsage { why } => why
+            puli.npu.Error { op, code } => "couldn't $op, status 0x${std.text.fmt_hex_u64(code.to_u64(), 0)}"
+        }
+    }
+    if !why.is_empty() {
+        say("  SKIP  tri: $why")?
+        return false
+    }
+    try {
+        for half in [false, true] {
+            let form = if half { "fp16" } else { "f32" }
+            let plan = puli.tri_backend.Plan { split: CHECKED_SPLIT, reply_gpu: CHECKED_REPLY, scope: .All, head: o.head, half }
+            // All three, and then each device alone.
+            for split in [CHECKED_SPLIT, puli.tri_backend.Split { cpu: 0, gpu: 1, npu: 0 }, puli.tri_backend.Split { cpu: 0, gpu: 0, npu: 1 }] {
+                for cols in [6656u64, 19968] {
+                    let e = puli.tri_backend.reference_error(puli.tri_backend.Plan { split, ..plan }, 1024, cols, [1, 7, 16, 33, 64, 128])?
+                    let ok = e.cpu < puli.ternary.ACT_ERROR && e.gpu < if half { 5.0e-3 } else { 1.0e-5 } && e.npu < puli.ternary.ACT_ERROR
+                    r.check("tri ${split.name()}: products of $cols columns, singly and batched, are within ${fixed(e.cpu * 100.0, 3)}% (cpu), ${fixed(e.gpu * 100.0, 5)}% (gpu $form) and ${fixed(e.npu * 100.0, 3)}% (npu) rms of f64", ok)?
+                }
+            }
+            for (rows, cols) in [(19968u64, 6656u64), (6656, 19968)] {
+                let sizes = [32u64, 64, 128]
+                let (gaps, _) = puli.tri_backend.batch_gap(plan, rows, cols, sizes, 1, false)?
+                for i in 0..sizes.len() {
+                    r.check("tri $form: ${sizes[i]} vectors at once, with the NPU, times two $cols -> $rows are within ${fixed(gaps[i] * 100.0, 3)}% rms of one by one, without it", gaps[i] < 2.0 * puli.ternary.ACT_ERROR)?
+                }
+            }
+            let (gaps, swaps) = puli.tri_backend.batch_gap(plan, 1024, 6656, [16], 12, true)?
+            r.check("tri $form: the same holds (${fixed(gaps[0] * 100.0, 3)}%) for 24 matrices in more buffers than the NPU can map; $swaps made room for others", gaps[0] < 2.0 * puli.ternary.ACT_ERROR && swaps > 0)?
+            let e = puli.tri_backend.model_error(plan)?
+            r.check("tri $form: tiny model's logits are within ${fixed(e * 100.0, 2)}% of the f64 backend's", e < 0.1)?
+            for f in [puli.kv.Format.F16, .Q8] {
+                let (many, one) = puli.tri_backend.count_allocations(plan, f)?
+                r.check("tri $form: ${f.name()}, a forward pass on three engines makes no heap allocations ($many for ${puli.tri_backend.COUNTED} tokens with the NPU, $one for 1 without, on the calling thread)", many == 0 && one == 0)?
+            }
+        }
+    } catch {
+        puli.npu.Error { op, code } => r.check("tri: couldn't $op, status 0x${std.text.fmt_hex_u64(code.to_u64(), 0)}", false)?
+        _ => ?
+    }
+    true
+}
+
+priv fn bench_tri(o: Options, rows: u64, cols: u64, count: u64, n: u64)
+    needs {
+        std.sys.Stdio, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue
+        puli.npu.Win32, puli.npu.Abi, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe
+    }
+    fails { std.sys.IoError, puli.vulkan.Error }
+{
+    let plan = puli.tri_backend.Plan { split: o.split, reply_gpu: o.reply_gpu, scope: .All, head: o.head, half: true }
+    let t = puli.tri_backend.time(plan, rows, cols, count, n, RUNS) catch { puli.npu.Error { op, .. } => return say("  couldn't $op")?, _ => ? }
+    let best = t.best.to_f64()
+    say("  $count x $cols -> $rows, batch $n  ${fixed(best / 1.0e3, 1)} us best, ${fixed(t.median.to_f64() / 1.0e3, 1)} us median, ${fixed((count * n * rows * cols).to_f64() / best, 0)} GMAC/s")?
+    for line in t.clocks { say("    $line")? }
+}
+
+/// Layers in [[layer_bench]]: more than any cache holds.
+const BENCH_LAYERS: u64 = 4
+const BENCH_BATCHES: u64 = 8
+const BENCH_STEPS: u64 = 60
+
+/// Times prefill and decode through a few layers with random weights, on the CPU and then on all three engines.
+priv fn layer_bench(o: Options) -> u8
+    needs {
+        std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Win32, puli.vulkan.Vk, puli.vulkan.Queue
+        puli.npu.Win32, puli.npu.Abi, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe
+    }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError, puli.vulkan.Error, puli.npu.Error, BadUsage }
+{
+    let source = puli.model.Tiny.wide()
+    let m = source.model()
+    m.repeat(BENCH_LAYERS)
+    provide { puli.model.LinearBackend.CpuPool } { time_layers("cpu", m, o, o.batch_on(false))? }
+    let _ = find_library(o.dsp_dir)?
+    let plan = puli.tri_backend.Plan { split: o.split, reply_gpu: o.reply_gpu, scope: o.scope, head: o.head, half: !o.fp32 }
+    let t = puli.tri_backend.Tri.open(plan)?
+    defer puli.tri_backend.Tri.close(move t)
+    t.plan_model(mut m)?
+    time_layers_on(t.work, "tri ${plan.split.name()} ${plan.scope.name()}", m, o)?
+    for line in t.work.report() { say(line)? }
+    0
+}
+
+priv fn time_layers_on(t: view puli.tri_backend.Work, name: str, m: puli.model.Model, o: Options)
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.memory.Win32, puli.vulkan.Queue, puli.npu.Calls, puli.tri_backend.Memory, std.Unsafe }
+    fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    provide { puli.tri_backend.LinearBackend.Tri(t) } { time_layers(name, m, o, o.batch_on(true))? }
+}
+
+priv fn time_layers(name: str, m: puli.model.Model, o: Options, batch: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    let s = puli.model.State.new(m.config, 2048, batch, o.format)
+    let tokens: Vec<u32> = Vec.from_fn(batch) { i => (i % 64).to_u32() }
+    let (many, one): (Vec<u64>, Vec<u64>) = ([], [])
+    for _ in 0..BENCH_BATCHES {
+        let start = std.perf.now_ns()
+        puli.model.forward(mut s, m, tokens)?
+        many.push((std.perf.now_ns() - start) / batch)
+    }
+    for _ in 0..BENCH_STEPS {
+        let start = std.perf.now_ns()
+        puli.model.forward(mut s, m, tokens[0..1])?
+        one.push(std.perf.now_ns() - start)
+    }
+    many.sort()
+    one.sort()
+    say("$name: 52 such layers would read ${whole_rate(many[BENCH_BATCHES / 2])} tok/s (best ${whole_rate(many[0])}) in batches of $batch and write ${whole_rate(one[BENCH_STEPS / 2])} tok/s (best ${whole_rate(one[0])})")?
+}
+
+/// Tokens per second of all 52 layers, if one token takes `ns` in [[BENCH_LAYERS]] of them. Leaves out the output matrix.
+priv fn whole_rate(ns: u64) -> str { fixed(1.0e9 * BENCH_LAYERS.to_f64() / 52.0 / ns.to_f64(), 2) }
 
 /// The 128K cache: needles in a layer of each kind, the time of a step over all of it, and the whole
 /// model's cache, allocated for real if there is room.

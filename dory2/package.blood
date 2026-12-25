@@ -7,6 +7,38 @@ Package {
             "GlobalMemoryStatusEx"
             "K32GetProcessMemoryInfo"
             "GetCurrentProcess"
+            "EncodePointer"
+            "DecodePointer"
+            "VirtualUnlock"
+            "RtlMoveMemory"
+            // The GPU's driver (vulkan.Win32).
+            "LoadLibraryA"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "VirtualAlloc"
+            "VirtualFree"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            // The NPU's driver (npu.Win32).
+            "LoadLibraryW"
+            "GetWindowsDirectoryW"
+            "GetModuleFileNameW"
+            "GetFullPathNameW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "SetEnvironmentVariableA"
+            "_putenv_s"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            // Our own callback, which reads weights in shared memory (kernels.Symbols).
+            "dory2_tile"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk, npu.Abi).
+            "@indirect"
         ]
+        windows: Link { libs: ["advapi32"] }
     }
 }

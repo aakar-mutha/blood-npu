@@ -18,8 +18,23 @@ Package {
             "VirtualFree"
             "QueryPerformanceCounter"
             "QueryPerformanceFrequency"
-            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk).
+            // The NPU's driver (npu.Win32).
+            "LoadLibraryW"
+            "GetWindowsDirectoryW"
+            "GetModuleFileNameW"
+            "GetFullPathNameW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "SetEnvironmentVariableA"
+            "_putenv_s"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk, npu.Abi).
             "@indirect"
         ]
+        windows: Link { libs: ["advapi32"] }
     }
 }

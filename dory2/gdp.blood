@@ -54,6 +54,22 @@ pub struct State {
     /// The last three tokens' projections before the convolution, oldest first.
     priv lines: Vec<f32>
     priv batch: u64
+    /// What [[try_step]] needs to take tokens back. All of it is empty in a state that never does.
+    priv trial: Trial = Trial {}
+}
+
+/// Tokens taken in but not settled. `State.heads` stays as it was before the first of them.
+struct Trial {
+    /// Tokens it has room for.
+    depth: u64 = 0
+    /// Tokens in it.
+    len: u64 = 0
+    /// What `State.heads` becomes if every token stays.
+    heads: Vec<f32> = []
+    /// What the heads need of each token, `[depth, stage]`, to run over them again.
+    stages: Vec<f32> = []
+    /// `State.lines` as it was, then every token's projections: `[TAPS - 1 + depth, channels]`.
+    lines: Vec<f32> = []
 }
 
 /// An empty memory that takes up to `batch` tokens at a time.
@@ -65,12 +81,28 @@ pub fn State.new(s: Shape, batch: u64) -> State {
     }
 }
 
+/// An empty memory that can also try up to `depth` tokens at a time, with [[try_step]] and [[State.settle]].
+pub fn State.with_trial(s: Shape, batch: u64, depth: u64) -> State {
+    let new = State.new(s, batch)
+    if depth == 0 { return new }
+    new.trial = Trial {
+        depth
+        heads: Vec.filled(new.heads.len(), 0.0)
+        stages: Vec.filled(depth * s.stage(), 0.0)
+        lines: Vec.filled((TAPS - 1 + depth) * s.channels(), 0.0)
+    }
+    new
+}
+
 pub fn State.clear(mut s: State) {
     std.slice.fill(mut s.heads, 0.0)
     std.slice.fill(mut s.lines, 0.0)
+    s.trial.len = 0
 }
 
-pub fn State.byte_len(s: State) -> u64 { (s.heads.len() + s.lines.len()) * 4 }
+pub fn State.byte_len(s: State) -> u64 {
+    (s.heads.len() + s.lines.len() + s.trial.heads.len() + s.trial.stages.len() + s.trial.lines.len()) * 4
+}
 
 priv fn head_len(s: Shape, batch: u64) -> u64 { s.rows * (KEY + batch) }
 
@@ -86,12 +118,10 @@ const PAR_TOKENS: u64 = 4
 /// `y` gets `[n, inner]`, ready for the output projection.
 @overflow(wrap)
 pub fn step(mut y: [f32], p: [f32], l: Params, mut s: State, sh: Shape, n: u64, mut w: Work) needs { std.tasks.Tasks }
-    requires n > 0 && n <= s.batch && p.len() == n * sh.projected() && y.len() == n * sh.inner()
+    requires n > 0 && n <= s.batch && s.trial.len == 0 && p.len() == n * sh.projected() && y.len() == n * sh.inner()
 {
     let wide = sh.stage()
-    std.tasks.par_for_chunks_mut(mut w.stage[0..n * wide], if n < PAR_TOKENS { n * wide } else { wide }) { c, mut part =>
-        for i in 0..part.len() / wide { prepare(mut part[i * wide..(i + 1) * wide], p, l, s.lines, sh, n, c + i) }
-    }
+    prepare_all(mut w.stage[0..n * wide], p, l, s.lines, sh, n)
     s.remember(p, sh, n)
     let len = head_len(sh, s.batch)
     let split = std.tasks.Tasks.width() * (if n < PAR_TOKENS { 1 } else { 4 })
@@ -99,13 +129,96 @@ pub fn step(mut y: [f32], p: [f32], l: Params, mut s: State, sh: Shape, n: u64, 
     std.tasks.par_for_chunks_mut(mut s.heads, group * len) { c, mut part =>
         for i in 0..part.len() / len { run_head(mut part[i * len..(i + 1) * len], w.stage, sh, n, c * group + i) }
     }
+    finish_all(mut y, p[n * wide..], s.heads, l.norm, sh, len, n)
+}
+
+/// [[step]], except that the tokens aren't settled: [[State.settle]] says how many of all the tokens tried
+/// since the last call to it stay. Gives the same bits as [[step]].
+@overflow(wrap)
+pub fn try_step(mut y: [f32], p: [f32], l: Params, mut s: State, sh: Shape, n: u64) needs { std.tasks.Tasks }
+    requires n > 0 && n <= s.batch && s.trial.len + n <= s.trial.depth && p.len() == n * sh.projected() && y.len() == n * sh.inner()
+{
+    let wide = sh.stage()
+    let all = sh.channels()
+    let done = s.trial.len
+    if done == 0 { let _ = std.slice.copy_from(mut s.trial.lines[0..(TAPS - 1) * all], s.lines) }
+    prepare_all(mut s.trial.stages[done * wide..(done + n) * wide], p, l, s.lines, sh, n)
+    let from: u64 = 0
+    for width in [sh.values(), sh.key_width(), sh.query_width()] {
+        for t in 0..n {
+            let to = (TAPS - 1 + done + t) * all + from
+            let _ = std.slice.copy_from(mut s.trial.lines[to..to + width], p[from * n + t * width..from * n + (t + 1) * width])
+        }
+        from += width
+    }
+    s.remember(p, sh, n)
+    s.trial.run(if done == 0 { .Some(s.heads.view_of()) } else { .None }, sh, s.batch, done, n)
+    s.trial.len = done + n
+    finish_all(mut y, p[n * wide..], s.trial.heads, l.norm, sh, head_len(sh, s.batch), n)
+}
+
+/// Runs the heads over tokens `first..first + n` of the trial, after starting them afresh from `heads`, if given.
+@overflow(wrap)
+priv fn Trial.run(mut r: Trial, heads: Option<[f32]>, sh: Shape, batch: u64, first: u64, n: u64) needs { std.tasks.Tasks } {
+    let wide = sh.stage()
+    let len = head_len(sh, batch)
+    let split = std.tasks.Tasks.width() * (if n < PAR_TOKENS { 1 } else { 4 })
+    let group = std.num.max(sh.heads / split, 1)
+    let stages = r.stages[first * wide..(first + n) * wide]
+    std.tasks.par_for_chunks_mut(mut r.heads, group * len) { c, mut part =>
+        for i in 0..part.len() / len {
+            let h = c * group + i
+            if heads is .Some(old) { let _ = std.slice.copy_from(mut part[i * len..i * len + sh.rows * KEY], old[h * len..h * len + sh.rows * KEY]) }
+            run_head(mut part[i * len..(i + 1) * len], stages, sh, n, h)
+        }
+    }
+}
+
+/// Keeps the first `keep` of the tokens tried, and forgets the others as if they had never come.
+pub fn State.settle(mut s: State, sh: Shape, keep: u64) needs { std.tasks.Tasks } requires keep <= s.trial.len {
+    let all = sh.channels()
+    if s.trial.len == 0 { return }
+    let _ = std.slice.copy_from(mut s.lines, s.trial.lines[keep * all..(keep + TAPS - 1) * all])
+    if keep > 0 {
+        let from = if keep < s.trial.len { 0 } else { keep }
+        while from < keep {
+            let n = std.num.min(s.batch, keep - from)
+            s.trial.run(if from == 0 { .Some(s.heads.view_of()) } else { .None }, sh, s.batch, from, n)
+            from += n
+        }
+        std.mem.swap(mut s.heads, mut s.trial.heads)
+    }
+    s.trial.len = 0
+}
+
+/// Whether two states hold the same bits.
+pub fn State.same(a: State, b: State, sh: Shape) -> bool {
+    let (x, y) = (head_len(sh, a.batch), head_len(sh, b.batch))
+    for h in 0..sh.heads {
+        for i in 0..sh.rows * KEY { if a.heads[h * x + i].to_bits() != b.heads[h * y + i].to_bits() { return false } }
+    }
+    for i in 0..a.lines.len() { if a.lines[i].to_bits() != b.lines[i].to_bits() { return false } }
+    true
+}
+
+/// [[finish]] for every token of a batch.
+@overflow(wrap)
+priv fn finish_all(mut y: [f32], gates: [f32], heads: [f32], norm: [f32], sh: Shape, len: u64, n: u64) needs { std.tasks.Tasks } {
     let inner = sh.inner()
-    let gates = p[n * wide..]
     std.tasks.par_for_chunks_mut(mut y, if n < PAR_TOKENS { n * inner } else { inner }) { c, mut part =>
         for i in 0..part.len() / inner {
             let t = c + i
-            finish(mut part[i * inner..(i + 1) * inner], gates[t * inner..(t + 1) * inner], s.heads, l.norm, sh, len, t)
+            finish(mut part[i * inner..(i + 1) * inner], gates[t * inner..(t + 1) * inner], heads, norm, sh, len, t)
         }
+    }
+}
+
+/// [[prepare]] for every token of a batch.
+@overflow(wrap)
+priv fn prepare_all(mut out: [f32], p: [f32], l: Params, lines: [f32], sh: Shape, n: u64) needs { std.tasks.Tasks } {
+    let wide = sh.stage()
+    std.tasks.par_for_chunks_mut(mut out, if n < PAR_TOKENS { n * wide } else { wide }) { c, mut part =>
+        for i in 0..part.len() / wide { prepare(mut part[i * wide..(i + 1) * wide], p, l, lines, sh, n, c + i) }
     }
 }
 
@@ -467,6 +580,64 @@ pub fn step_error(sh: Shape, batches: [u64]) -> f64 needs { std.tasks.Tasks } {
     }
     worst
 }
+
+/// Tries `tries` tokens in batches of `n`, keeps `keep` of them, and takes in the rest of a sequence of 12 for
+/// good. Whether that ends in the very bits, outputs and memory, of a state that only saw what was kept.
+pub fn settles(sh: Shape, tries: u64, n: u64, keep: u64) -> bool needs { std.tasks.Tasks } {
+    let seed: u64 = 57
+    let l = random_params(sh, mut seed)
+    let plain = State.new(sh, 3)
+    let tried = State.with_trial(sh, n, tries)
+    let work = Work.new(sh, 3)
+    let y: Vec<f32> = Vec.filled(sh.inner(), 0.0)
+    let z: Vec<f32> = Vec.filled(n * sh.inner(), 0.0)
+    for t in 0..2u64 {
+        step(mut y, numbered(sh, t, 1), l, mut plain, sh, 1, mut work)
+        step(mut z[0..sh.inner()], numbered(sh, t, 1), l, mut tried, sh, 1, mut work)
+    }
+    // Two rounds, so that the second starts from settled buffers.
+    for round in 0..2u64 {
+        let at: u64 = 0
+        while at < tries {
+            let count = std.num.min(n, tries - at)
+            try_step(mut z[0..count * sh.inner()], numbered(sh, 2 + at, count), l, mut tried, sh, count)
+            at += count
+        }
+        tried.settle(sh, keep)
+        for t in 0..keep { step(mut y, numbered(sh, 2 + t, 1), l, mut plain, sh, 1, mut work) }
+        if !plain.same(tried, sh) { return false }
+    }
+    step(mut y, numbered(sh, 40, 1), l, mut plain, sh, 1, mut work)
+    step(mut z[0..sh.inner()], numbered(sh, 40, 1), l, mut tried, sh, 1, mut work)
+    for i in 0..y.len() { if y[i].to_bits() != z[i].to_bits() { return false } }
+    plain.same(tried, sh)
+}
+
+/// Random projections for `count` tokens from number `from` on. A token's don't depend on its batch.
+priv fn numbered(sh: Shape, from: u64, count: u64) -> Vec<f32> {
+    let rows: Vec<Vec<f32>> = []
+    for t in 0..count {
+        let seed = 900 + from + t
+        rows.push(dory2.kernels.random_floats(mut seed, sh.projected(), 2.5))
+    }
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    for width in [sh.values(), sh.key_width(), sh.query_width(), sh.heads, sh.steps * sh.heads, sh.inner()] {
+        for r in rows { for v in r.view_of()[at..at + width] { out.push(v) } }
+        at += width
+    }
+    out
+}
+
+/// [[settles]] for every number of tokens kept, tried together and one by one.
+pub fn rollback_exact(sh: Shape) -> bool needs { std.tasks.Tasks } {
+    for keep in 0..6u64 {
+        for n in [1u64, 2, 5] { if !settles(sh, 5, n, keep) { return false } }
+    }
+    true
+}
+
+test "tokens taken back leave no trace" { provide { std.tasks.PoolTasks } { assert rollback_exact(SMALL) } }
 
 /// Writing with a full beta along a unit key and reading back along it returns the value written:
 /// a Householder step replaces what the state held in that direction.

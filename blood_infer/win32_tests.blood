@@ -1,0 +1,81 @@
+namespace blood_infer.win32_tests
+
+test "command lines quote spaces, quotes and backslashes" {
+    assert blood_infer.win32_proc.command_line(["a.exe", "b c", ""]) == "a.exe \"b c\" \"\""
+    assert blood_infer.win32_proc.command_line(["say \"hi\""]) == r#""say \"hi\"""#
+    assert blood_infer.win32_proc.command_line([r"C:\my dir\", r"C:\dir\"]) == r#""C:\my dir\\" C:\dir\"#
+    assert blood_infer.win32_proc.command_line([r#"a\"b\\c"#]) == r#""a\\\"b\\c""#
+}
+
+test "hosts parse" {
+    assert blood_infer.win32_net.parse_host("127.0.0.1") == .Some(0x0100007f)
+    assert blood_infer.win32_net.parse_host("localhost") == .Some(0x0100007f)
+    assert blood_infer.win32_net.parse_host("256.0.0.1") == .None
+    assert blood_infer.win32_net.parse_host("1.2.3") == .None
+}
+
+test "a socket pair carries bytes both ways and notices the end" {
+    provide { blood_infer.win32_net.Winsock } {
+        let session = blood_infer.win32_net.Session.open()?
+        defer blood_infer.win32_net.Session.close(move session)
+        let l = blood_infer.win32_net.TcpListener.bind(0x0100007f, 0)?
+        defer blood_infer.win32_net.TcpListener.close(move l)
+        if l.accept(0)? is .Some(t) {
+            t.close()
+            assert false
+        }
+        let a = blood_infer.win32_net.TcpStream.connect(0x0100007f, l.port())?
+        let .Some(b) = l.accept(2000) ?? .None else {
+            a.close()
+            fail NotFound {}
+        }
+        let talked = try exchange(a, b)
+        a.finish()
+        let rest = std.bytes.Bytes.new()
+        let end = b.recv(mut rest, 100) ?? 99
+        let gone = b.is_gone()
+        b.close()
+        assert talked is .Ok(true)
+        assert end == 0 && gone
+    }
+}
+
+priv fn exchange(a: blood_infer.win32_net.TcpStream, b: blood_infer.win32_net.TcpStream) -> bool
+    needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error }
+{
+    a.set_timeouts(2000, 2000)?
+    b.set_timeouts(2000, 2000)?
+    a.send("ping")?
+    let got = std.bytes.Bytes.new()
+    if b.recv(mut got, 100)? != 4 || !got.view_of().eq("ping") || a.is_gone() || b.is_gone() { return false }
+    b.send("pong")?
+    got.clear()
+    a.recv(mut got, 100)? == 4 && got.view_of().eq("pong")
+}
+
+test "a child's pipes, exit code and end" {
+    provide { blood_infer.win32_proc.Kernel32 } {
+        let c = blood_infer.win32_proc.Child.spawn(r"C:\Windows\System32\cmd.exe", ["/c", "echo out& echo err 1>&2& exit 7"])?
+        let pid = c.pid()
+        let (out, err) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let code = c.wait(10000)
+        assert code == .Some(7)
+        while c.read_out(mut out) == .Some {}
+        while c.read_err(mut err) == .Some {}
+        c.end()
+        assert out.to_str()?.trim() == "out"
+        assert err.to_str()?.trim() == "err"
+        assert !blood_infer.win32_proc.is_running(pid)
+        assert blood_infer.win32_proc.memory().available() > 0
+    }
+}
+
+test "a child that won't end is killed" {
+    provide { blood_infer.win32_proc.Kernel32 } {
+        let c = blood_infer.win32_proc.Child.spawn(r"C:\Windows\System32\cmd.exe", ["/k"])?
+        let pid = c.pid()
+        assert c.wait(50) == .None && blood_infer.win32_proc.is_running(pid)
+        c.end()
+        assert !blood_infer.win32_proc.is_running(pid)
+    }
+}

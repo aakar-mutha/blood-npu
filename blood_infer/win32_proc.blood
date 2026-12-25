@@ -1,0 +1,341 @@
+/// Child processes, their pipes, and free memory, straight from kernel32. HANDLEs and addresses cross as
+/// `u64`; BOOL as `i32`, where 0 is failure.
+///
+/// Every child lives in a job of its own that Windows kills when the last handle to it closes. However
+/// this process ends, even by `taskkill /F`, its children end with it.
+namespace blood_infer.win32_proc
+
+/// `STARTUPINFOEXW`, 112 bytes.
+@repr(C) @derive(Copy)
+struct StartupInfo {
+    size: u32 = 112
+    reserved: u64 = 0
+    desktop: u64 = 0
+    title: u64 = 0
+    x: u32 = 0
+    y: u32 = 0
+    width: u32 = 0
+    height: u32 = 0
+    columns: u32 = 0
+    rows: u32 = 0
+    fill: u32 = 0
+    /// `STARTF_USESTDHANDLES`.
+    flags: u32 = 0x100
+    show: u16 = 0
+    extra_size: u16 = 0
+    extra: u64 = 0
+    stdin: u64 = 0
+    stdout: u64 = 0
+    stderr: u64 = 0
+    attributes: u64 = 0
+}
+
+/// `PROCESS_INFORMATION`, 24 bytes.
+@repr(C) @derive(Copy)
+struct ProcessInfo {
+    process: u64 = 0
+    thread: u64 = 0
+    pid: u32 = 0
+    tid: u32 = 0
+}
+
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, 144 bytes.
+@repr(C) @derive(Copy)
+struct JobLimits {
+    process_time: u64 = 0
+    job_time: u64 = 0
+    flags: u32 = 0
+    min_working_set: u64 = 0
+    max_working_set: u64 = 0
+    active_processes: u32 = 0
+    affinity: u64 = 0
+    priority: u32 = 0
+    scheduling: u32 = 0
+    /// `IO_COUNTERS`, then four memory limits.
+    rest: [u64; 10] = [0; 10]
+}
+
+/// `MEMORYSTATUSEX`, 64 bytes. `length` must hold that size before the call.
+@repr(C) @derive(Copy)
+pub struct Memory {
+    pub length: u32 = 64
+    pub load: u32 = 0
+    pub total: u64 = 0
+    pub free: u64 = 0
+    pub total_commit: u64 = 0
+    pub free_commit: u64 = 0
+    pub total_virtual: u64 = 0
+    pub free_virtual: u64 = 0
+    pub extended: u64 = 0
+}
+
+/// Each of these may be called from any thread.
+pub shareable extern service Kernel32 {
+    fn create_pipe(mut read: u64, mut write: u64, security: u64, size: u32) -> i32 = "CreatePipe";
+    fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn create_process_w(@ptr app: [u16], @ptr mut command: [u16], process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, directory: u64, startup: StartupInfo, mut info: ProcessInfo) -> i32 = "CreateProcessW";
+    fn init_attributes(list: u64, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+    fn update_attribute(list: u64, flags: u32, attribute: u64, value: u64, size: u64, previous: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn delete_attributes(list: u64) = "DeleteProcThreadAttributeList";
+    fn create_job_object_w(security: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn set_information_job_object(job: u64, class: i32, limits: JobLimits, size: u32) -> i32 = "SetInformationJobObject";
+    fn terminate_job_object(job: u64, code: u32) -> i32 = "TerminateJobObject";
+    fn peek_named_pipe(pipe: u64, buffer: u64, size: u32, read: u64, mut available: u32, left: u64) -> i32 = "PeekNamedPipe";
+    fn read_file(file: u64, @ptr mut buffer: [u8], size: u32, mut read: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn write_file(file: u64, @ptr buffer: [u8], size: u32, mut written: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn wait_for_single_object(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn get_exit_code_process(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn virtual_alloc(addr: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc";
+    fn virtual_free(addr: u64, size: u64, kind: u32) -> i32 = "VirtualFree";
+    fn copy_words(to: u64, @ptr from: [u64], bytes: u64) = "RtlMoveMemory";
+    fn set_environment_variable_w(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn global_memory_status_ex(mut status: Memory) -> i32 = "GlobalMemoryStatusEx";
+    fn get_last_error() -> u32 = "GetLastError";
+    fn sleep(ms: u32) = "Sleep";
+}
+
+/// A failed Win32 call and its `GetLastError` code.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: u32
+}
+
+priv fn last_error(op: str) -> Error needs { Kernel32 } {
+    // Read the code first: building the message must not disturb it.
+    let code = Kernel32.get_last_error()
+    Error { op: op.clone(), code }
+}
+
+const HANDLE_FLAG_INHERIT: u32 = 1
+const CREATE_NO_WINDOW: u32 = 0x0800_0000
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000
+const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: u64 = 0x2_0002
+const PROC_THREAD_ATTRIBUTE_JOB_LIST: u64 = 0x2_000d
+const JOB_LIMIT_KILL_ON_CLOSE: u32 = 0x2000
+const JOB_EXTENDED_LIMITS: i32 = 9
+const STILL_RUNNING: u32 = 258
+const PAGE: u64 = 4096
+/// Large enough that a child never waits for this process to read its notes, and that a chat line up to
+/// this long can be written before the child reads any of it.
+pub const PIPE_SIZE: u32 = 1_048_576
+/// `CreateProcessW` takes at most this many UTF-16 units, the final NUL included.
+pub const LONGEST_COMMAND: u64 = 32767
+
+// --- Memory, time and environment --------------------------------------------------------------
+
+/// The machine's memory now, all 0 if Windows won't say.
+pub fn memory() -> Memory needs { Kernel32 } {
+    let m = Memory {}
+    if Kernel32.global_memory_status_ex(mut m) == 0 { return Memory {} }
+    m
+}
+
+/// What a new process can still take without paging: free physical memory, or what may still be committed
+/// if that is less.
+pub fn Memory.available(m: Memory) -> u64 { std.num.min(m.free, m.free_commit) }
+
+pub fn sleep_ms(ms: u32) needs { Kernel32 } { Kernel32.sleep(ms) }
+
+/// Sets a variable that children started from now on inherit.
+pub fn set_env(name: str, value: str) needs { Kernel32 } fails { Error } {
+    if Kernel32.set_environment_variable_w(wide(name), wide(value)) == 0 { fail last_error("SetEnvironmentVariableW") }
+}
+
+/// Whether a process with this id is still running.
+pub fn is_running(pid: u32) -> bool needs { Kernel32 } {
+    // SYNCHRONIZE is enough to wait on it.
+    let h = Kernel32.open_process(0x0010_0000, 0, pid)
+    if h == 0 { return false }
+    let running = Kernel32.wait_for_single_object(h, 0) == STILL_RUNNING
+    close(h)
+    running
+}
+
+priv fn close(handle: u64) needs { Kernel32 } { if handle != 0 { let _ = Kernel32.close_handle(handle) } }
+
+/// `s` as NUL-terminated UTF-16.
+priv fn wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+// --- Command lines -----------------------------------------------------------------------------
+
+/// `args` joined so that the usual Windows argument rules split them apart again unchanged: backslashes
+/// matter only before a quote.
+pub fn command_line(args: Vec<str>) -> str {
+    let out = ""
+    for a in args {
+        if !out.is_empty() { out.push(" ") }
+        if !a.is_empty() && !a.contains(" ") && !a.contains("\t") && !a.contains("\n") && !a.contains("\"") {
+            out.push(a)
+            continue
+        }
+        out.push("\"")
+        let slashes: u64 = 0
+        let from: u64 = 0
+        for i in 0..a.len() {
+            let c = a.byte(i)
+            if c == '\\' {
+                slashes += 1
+                continue
+            }
+            if c == '"' {
+                let run: view str = a[from..i]
+                out.push(run)
+                out.push("\\".repeat(slashes + 1))
+                from = i
+            }
+            slashes = 0
+        }
+        let tail: view str = a[from..]
+        out.push(tail)
+        out.push("\\".repeat(slashes))
+        out.push("\"")
+    }
+    out
+}
+
+// --- Children ----------------------------------------------------------------------------------
+
+/// A running child and this side of its three pipes. `linear`: the compiler requires exactly one
+/// [[Child.end]].
+pub linear struct Child {
+    priv process: u64
+    priv job: u64
+    priv stdin: u64
+    priv stdout: u64
+    priv stderr: u64
+    priv pid: u32
+}
+
+/// What a pipe had to give.
+@derive(Copy, Eq)
+pub enum Read { Some, Nothing, Closed }
+
+/// Starts `exe` with `args`, which don't include the program's own name.
+pub fn Child.spawn(exe: str, args: Vec<str>) -> Child needs { Kernel32 } fails { Error } {
+    let all: Vec<str> = [exe.clone()]
+    all.append_cloned(args)
+    let command = wide(command_line(all))
+    if command.len() > LONGEST_COMMAND { fail Error { op: "CreateProcessW", code: 206 } }
+
+    // Handles closed on every path: the child's ends, once it has its own copies.
+    let theirs: Vec<u64> = []
+    // Closed only if the child never starts.
+    let ours: Vec<u64> = []
+    let started = try start(exe, mut command, mut theirs, mut ours)
+    for h in theirs { close(h) }
+    match started {
+        .Ok(info) => {
+            close(info.thread)
+            Child { process: info.process, job: ours[0], stdin: ours[1], stdout: ours[2], stderr: ours[3], pid: info.pid }
+        }
+        .Err(e) => {
+            for h in ours { close(h) }
+            fail e
+        }
+    }
+}
+
+priv fn start(exe: str, mut command: Vec<u16>, mut theirs: Vec<u64>, mut ours: Vec<u64>) -> ProcessInfo needs { Kernel32 } fails { Error } {
+    let job = Kernel32.create_job_object_w(0, 0)
+    if job == 0 { fail last_error("CreateJobObjectW") }
+    ours.push(job)
+    if Kernel32.set_information_job_object(job, JOB_EXTENDED_LIMITS, JobLimits { flags: JOB_LIMIT_KILL_ON_CLOSE }, 144) == 0 {
+        fail last_error("SetInformationJobObject")
+    }
+    for i in 0..3u64 {
+        let (r, w) = (0u64, 0u64)
+        if Kernel32.create_pipe(mut r, mut w, 0, PIPE_SIZE) == 0 { fail last_error("CreatePipe") }
+        // Pipe 0 is the child's stdin, which it reads; it writes the other two.
+        let (mine, its) = if i == 0 { (w, r) } else { (r, w) }
+        ours.push(mine)
+        theirs.push(its)
+        if Kernel32.set_handle_information(its, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) == 0 { fail last_error("SetHandleInformation") }
+    }
+
+    // The attribute list keeps pointers to its values, so both live in one page of their own.
+    let page = Kernel32.virtual_alloc(0, PAGE, 0x3000, 4)
+    if page == 0 { fail last_error("VirtualAlloc") }
+    defer free_page(page)
+    let size = PAGE / 2
+    if Kernel32.init_attributes(page, 2, 0, mut size) == 0 { fail last_error("InitializeProcThreadAttributeList") }
+    defer Kernel32.delete_attributes(page)
+    let handles = page + PAGE / 2
+    let jobs = handles + 24
+    Kernel32.copy_words(handles, theirs, 24)
+    Kernel32.copy_words(jobs, [job], 8)
+    // Only these three handles are inherited, so no child holds a socket of this process open.
+    if Kernel32.update_attribute(page, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, 24, 0, 0) == 0 { fail last_error("UpdateProcThreadAttribute") }
+    // The child is in its job from its first instruction.
+    if Kernel32.update_attribute(page, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs, 8, 0, 0) == 0 { fail last_error("UpdateProcThreadAttribute") }
+
+    let startup = StartupInfo { stdin: theirs[0], stdout: theirs[1], stderr: theirs[2], attributes: page }
+    let info = ProcessInfo {}
+    if Kernel32.create_process_w(wide(exe), mut command, 0, 0, 1, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, 0, 0, startup, mut info) == 0 {
+        fail last_error("CreateProcessW")
+    }
+    info
+}
+
+priv fn free_page(page: u64) needs { Kernel32 } { let _ = Kernel32.virtual_free(page, 0, 0x8000) }
+
+pub fn Child.pid(c: Child) -> u32 { c.pid }
+
+/// Appends what the child's stdout holds now, without waiting.
+pub fn Child.read_out(c: Child, mut into: std.bytes.Bytes) -> Read needs { Kernel32 } { read_pipe(c.stdout, mut into) }
+
+/// Appends what the child's stderr holds now, without waiting.
+pub fn Child.read_err(c: Child, mut into: std.bytes.Bytes) -> Read needs { Kernel32 } { read_pipe(c.stderr, mut into) }
+
+priv fn read_pipe(pipe: u64, mut into: std.bytes.Bytes) -> Read needs { Kernel32 } {
+    let available: u32 = 0
+    // Fails once the other side has closed the pipe and it is empty.
+    if Kernel32.peek_named_pipe(pipe, 0, 0, 0, mut available, 0) == 0 { return .Closed }
+    if available == 0 { return .Nothing }
+    let want = std.num.min(available, 65536)
+    let at = into.len()
+    into.resize(at + want.to_u64(), 0)
+    let got: u32 = 0
+    let ok = Kernel32.read_file(pipe, mut into.slice_mut(at, at + want.to_u64()), want, mut got, 0)
+    into.truncate(at + got.to_u64())
+    if ok == 0 { .Closed } else if got == 0 { .Nothing } else { .Some }
+}
+
+/// Writes all of `bytes` to the child's stdin.
+pub fn Child.write_in(c: Child, bytes: [u8]) needs { Kernel32 } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n: u32 = 0
+        if Kernel32.write_file(c.stdin, bytes[at..], (bytes.len() - at).to_u32(), mut n, 0) == 0 { fail last_error("WriteFile") }
+        at += n.to_u64()
+    }
+}
+
+/// Tells the child that nothing more is coming.
+pub fn Child.close_in(mut c: Child) needs { Kernel32 } {
+    close(c.stdin)
+    c.stdin = 0
+}
+
+/// Waits up to `ms` for the child to end by itself, and gives its exit code if it did.
+pub fn Child.wait(c: Child, ms: u32) -> Option<u32> needs { Kernel32 } {
+    if Kernel32.wait_for_single_object(c.process, ms) != 0 { return .None }
+    let code: u32 = 0
+    if Kernel32.get_exit_code_process(c.process, mut code) == 0 { .None } else { .Some(code) }
+}
+
+/// Kills the child, and anything it started, unless it has already ended. Returns once it is gone.
+pub fn Child.end(move c: Child) needs { Kernel32 } {
+    let Child { process, job, stdin, stdout, stderr, .. } = c
+    if Kernel32.wait_for_single_object(process, 0) != 0 {
+        let _ = Kernel32.terminate_job_object(job, 1)
+        let _ = Kernel32.wait_for_single_object(process, 10000)
+    }
+    for h in [stdin, stdout, stderr, process, job] { close(h) }
+}

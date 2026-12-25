@@ -1,0 +1,69 @@
+/// How fast the kernels read weights that aren't in any cache.
+namespace gguf_runner.bench
+
+/// Weights per run. The CPU's caches hold less than a third of it, so every run reads it from memory.
+pub const SLAB: u64 = 128 << 20
+const COLS: u64 = 4096
+/// Rows made at random; the slab repeats them.
+const FRESH: u64 = 96
+const RUNS: u64 = 9
+
+pub struct Speed {
+    pub form: gguf_runner.quant.Form
+    /// Vectors multiplied at once.
+    pub batch: u64
+    pub bytes: u64
+    pub flops: u64
+    pub median_ns: u64
+    pub best_ns: u64
+}
+
+/// Weights read per second, in 10^9 bytes, over the median run.
+pub fn Speed.gb(s: Speed) -> f64 { s.bytes.to_f64() / s.median_ns.to_f64() }
+pub fn Speed.best_gb(s: Speed) -> f64 { s.bytes.to_f64() / s.best_ns.to_f64() }
+pub fn Speed.gflops(s: Speed) -> f64 { s.flops.to_f64() / s.median_ns.to_f64() }
+
+pub fn Speed.line(s: Speed) -> str {
+    "${s.form.name()} x${s.batch}: ${std.text.fmt_f64_fixed(s.gb(), 1)} GB/s median, ${std.text.fmt_f64_fixed(s.best_gb(), 1)} best, ${std.text.fmt_f64_fixed(s.gflops(), 0)} GFLOPS"
+}
+
+/// Fills the front of `slab` with whole rows of random weights and returns how many there are.
+pub fn fill(form: gguf_runner.quant.Form, mut slab: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let seed: u64 = 7
+    let row = form.row_bytes(COLS)
+    let fresh = gguf_runner.quant.random_matrix(form, FRESH, COLS, 1.0, mut seed)
+    let rows = slab.len() / (row * FRESH) * FRESH
+    std.tasks.par_for_chunks_mut(mut slab[0..rows * row], fresh.len()) { _, mut part =>
+        let _ = std.slice.copy_from(mut part, fresh)
+    }
+    rows
+}
+
+/// The matrix [[fill]] made.
+pub fn matrix(form: gguf_runner.quant.Form, slab: [u8], rows: u64) -> gguf_runner.quant.Weight from { slab } {
+    gguf_runner.quant.Weight { form, rows, cols: COLS, data: slab[0..rows * form.row_bytes(COLS)] }
+}
+
+/// Times products of `w` with one vector and with four, on the backend at hand.
+pub fn time(w: gguf_runner.quant.Weight) -> Vec<Speed> needs { gguf_runner.model.LinearBackend } fails { gguf_runner.model.BackendError } {
+    let seed: u64 = 9
+    let ws = [w]
+    let out: Vec<Speed> = []
+    for batch in [1u64, 4] {
+        let x = gguf_runner.quant.random_floats(mut seed, batch * COLS, 2.0)
+        let y: Vec<f32> = Vec.filled(batch * w.rows, 0.0)
+        let s = gguf_runner.quant.Scratch.new(batch, COLS, w.rows)
+        let times: Vec<u64> = []
+        for i in 0..RUNS + 2 {
+            let t = std.perf.now_ns()
+            gguf_runner.model.LinearBackend.mul(mut y, ws, x, batch, mut s)?
+            let took = std.perf.now_ns() - t
+            let _ = y[i].black_box()
+            // The first runs fault pages in and wake the threads.
+            if i >= 2 { times.push(took) }
+        }
+        times.sort()
+        out.push(Speed { form: w.form, batch, bytes: w.data.len(), flops: 2 * w.rows * COLS * batch, median_ns: times[RUNS / 2], best_ns: times[0] })
+    }
+    out
+}

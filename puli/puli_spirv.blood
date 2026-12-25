@@ -716,6 +716,20 @@ pub fn shader_tern2_gemv(rows: u32, batch: u32) -> Vec<u32>
 pub fn shader_tern2_gemv_f16(rows: u32, batch: u32) -> Vec<u32>
     requires rows > 0 && rows <= 16 && batch > 0 && batch <= 16
 {
+    tern2_f16(rows, batch, false)
+}
+
+/// [[shader_tern2_gemv_f16]] for the plain `f32` `x` of [[shader_tern2_gemv]], as the CPU and the NPU read
+/// it. The shader converts and orders it itself.
+pub fn shader_tern2_gemv_f16_plain(rows: u32, batch: u32) -> Vec<u32>
+    requires rows > 0 && rows <= 16 && batch > 0 && batch <= 16
+{
+    tern2_f16(rows, batch, true)
+}
+
+priv fn tern2_f16(rows: u32, batch: u32, plain: bool) -> Vec<u32>
+    requires rows > 0 && rows <= 16 && batch > 0 && batch <= 16
+{
     let s = Shader.new()
     s.gemv_capabilities()
     emit(mut s.capabilities, OP_CAPABILITY, [CAP_FLOAT16])
@@ -726,7 +740,7 @@ pub fn shader_tern2_gemv_f16(rows: u32, batch: u32) -> Vec<u32>
     emit(mut s.globals, OP_TYPE_VECTOR, [v4h, half, 4])
     emit(mut s.globals, OP_TYPE_VECTOR, [v2u, T_U32, 2])
     let q = s.buffer(.U32, true)
-    let x = s.buffer(.V4U, true)
+    let x = s.buffer(if plain { .V4F } else { .V4U }, true)
     let gains = s.buffer(.U32, true)
     let scales = s.buffer(.U32, true)
     let factor = s.buffer(.F32, true)
@@ -746,13 +760,31 @@ pub fn shader_tern2_gemv_f16(rows: u32, batch: u32) -> Vec<u32>
         shifts.push(s.composite(v2u, parts))
     }
 
-    let x_stride = s.div(k, s.u(8))
+    let x_stride = s.div(k, s.u(if plain { 4 } else { 8 }))
     let (l, c) = s.begin_loop(lane, t.words, LOCAL_SIZE)
     let one = s.u(1)
-    let x_first = s.shl(c, one)
+    let x_first = s.shl(c, if plain { s.u(2) } else { one })
+    // Which halves the masked pairs above meet: elements 7, 15, 6, 14, then 5, 13, 4, 12 and so on.
+    let upper: [u32; 4] = [3, 7, 2, 6]
+    let lower: [u32; 4] = [1, 5, 0, 4]
     let xs: Vec<u32> = []
     for b in 0..batch {
         let x_at = s.nth(x_first, x_stride, b)
+        if plain {
+            let quads: Vec<u32> = []
+            for j in 0..4u32 {
+                let offset = s.u(j)
+                let at = s.add(x_at, offset)
+                quads.push(s.read(x, at))
+            }
+            for pair in [1u64, 0] {
+                for lanes in [upper, lower] {
+                    let four = s.op(OP_VECTOR_SHUFFLE, T_V4F, [quads[pair], quads[pair + 2], lanes[0], lanes[1], lanes[2], lanes[3]])
+                    xs.push(s.op(OP_F_CONVERT, v4h, [four]))
+                }
+            }
+            continue
+        }
         let first = s.read(x, x_at)
         let next = s.add(x_at, one)
         let second = s.read(x, next)

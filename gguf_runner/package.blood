@@ -1,0 +1,42 @@
+Package {
+    name: "gguf_runner"
+    version: "0.1.0"
+    entry: "gguf_runner.main"
+    ffi: Ffi {
+        symbols: [
+            "GlobalMemoryStatusEx"
+            "K32GetProcessMemoryInfo"
+            "GetCurrentProcess"
+            "EncodePointer"
+            "DecodePointer"
+            "VirtualUnlock"
+            "RtlMoveMemory"
+            // The GPU's driver (vulkan.Win32).
+            "LoadLibraryA"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "VirtualAlloc"
+            "VirtualFree"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            // The NPU's driver (npu.Win32).
+            "LoadLibraryW"
+            "GetWindowsDirectoryW"
+            "GetModuleFileNameW"
+            "GetFullPathNameW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "SetEnvironmentVariableA"
+            "_putenv_s"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (vulkan.Vk, npu.Abi).
+            "@indirect"
+        ]
+        windows: Link { libs: ["advapi32"] }
+    }
+}

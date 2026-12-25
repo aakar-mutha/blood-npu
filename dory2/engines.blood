@@ -1,0 +1,884 @@
+/// The large matrix products on the Adreno GPU, or on the CPU, the GPU and the Hexagon NPU at the same time.
+///
+/// Matrices that are multiplied by the same vectors form a group, and a group's rows are counted through as
+/// if it were one matrix. The first rows go to the GPU, the last to the NPU and those between to the CPU.
+///
+/// How they are divided depends on how many vectors there are. A prompt comes in batches of [[WIDE]] vectors or more,
+/// which are limited by arithmetic, and there the NPU's matrix unit does most of the work. It takes nearly as long for
+/// one vector as for 32, so for fewer, as when writing or checking tokens, only the CPU and the GPU work.
+///
+/// [[Engines.plan]] copies a group into memory that the devices can read, and drops it from this process's view of the
+/// file, so that no weight is resident twice. The NPU's rows lie in memory that all three can read, the others in memory
+/// for the GPU and the CPU. So a row's place doesn't limit who may multiply it, except that the NPU only has its own.
+///
+/// A product starts the NPU, then the GPU, computes the CPU's rows on the task pool and waits for the others.
+/// Small groups stay on the CPU: a GPU submission alone costs more than their whole product.
+///
+/// If the NPU fails, the CPU computes its rows, and [[Work.report]] says so.
+///
+/// The CPU and the GPU round the vectors alike, to 8 bits with a scale per 32 values, but add the blocks up in different
+/// orders, so they agree to about the precision of `f32`, not to the bit. The NPU keeps 16 bits and comes ten times closer
+/// to the exact result.
+namespace dory2.engines
+
+/// Rows go to an engine in multiples of this, which keeps every engine's outputs on cache lines of their own.
+pub const STEP: u64 = 32
+/// Vectors from which the NPU helps.
+pub const WIDE: u64 = 16
+/// The most vectors in one product when the NPU helps. It is hardly slower for 64 than for 32.
+pub const BATCH: u64 = 128
+/// Groups with more rows are never multiplied by many vectors: they are the logits, wanted for a few tokens at most.
+pub const WIDEST: u64 = 32768
+const FEW: u64 = 9
+/// The NPU gets no part smaller than this many rows: a call costs it 0.3 ms before it multiplies anything.
+pub const NPU_LEAST: u64 = 256
+/// Groups with fewer bytes of weights stay on the CPU.
+pub const LEAST: u64 = 1 << 22
+/// Vector counts the GPU's work is recorded for. Others use the next larger one.
+const COUNTS: [u64; 17] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 24, 32, 48, 64, 96, 128]
+/// Rows per dispatch are limited so that the weights fit Adreno's 128 MiB binding.
+const BINDING: u64 = 1 << 27
+
+/// Smallest buffer of NPU weights.
+const SLAB: u64 = 1 << 26
+/// The weights go into about this many buffers, which leaves some of the DSP library's [[dory2.npu.MAX_MAPS]] for the
+/// vectors and for what doesn't fit a buffer's end.
+const SLABS: u64 = 12
+/// Each group starts on a page of its own.
+const PAGE: u64 = 4096
+/// The most weights the NPU can be given. Its process has 32-bit addresses.
+const NPU_MOST: u64 = 3_400_000_000
+/// Failed calls after which the NPU isn't asked again.
+const PATIENCE: u64 = 3
+
+const RELAXED: std.sync.Ordering = std.sync.Ordering.Relaxed
+
+/// Rows per workgroup of the GPU's kernels. On an Adreno X1-85, 14720 x 3072 takes 0.51 ms for one vector with 2 or
+/// 4 rows and 0.63 with 8; for several, 2 rows were the fastest and 8 ran out of registers.
+const ROWS: u32 = 2
+/// The most vectors in one dispatch.
+const MOST: u64 = 7
+
+/// Vectors in the next dispatch when `left` are left: all of up to 7 (5 take 1.0 ms at once and 1.3 as 4 and 1), and
+/// from 8 on fours (8 take 1.9 ms at once and 1.7 in two halves).
+priv fn next_batch(left: u64) -> u64 { if left > MOST { 4 } else { left } }
+
+// --- Dividing the rows -------------------------------------------------------------------------
+
+/// Parts of the work per engine, in any unit.
+@derive(Copy, Eq)
+pub struct Split {
+    pub cpu: u64
+    pub gpu: u64
+    pub npu: u64
+}
+
+/// `"45,33,22"`.
+pub fn Split.parse(text: str) -> Option<Split> {
+    let n: Vec<u64> = []
+    for part in text.split(",") { n.push(std.num.parse_u64(part) catch { _ => return .None }) }
+    if n.len() != 3 { return .None }
+    for x in n { if x > 1000 { return .None } }
+    if n[0] + n[1] + n[2] == 0 { return .None }
+    .Some(Split { cpu: n[0], gpu: n[1], npu: n[2] })
+}
+
+pub fn Split.name(s: Split) -> str { "${s.cpu}/${s.gpu}/${s.npu}" }
+
+/// Rows per engine of a group of `rows`: whole [[STEP]]s for the GPU and the NPU and the rest for the CPU. An engine
+/// with no part gets no row, except that rows past the last whole step go to the GPU if the CPU has no part.
+pub fn Split.rows(s: Split, rows: u64) -> Split requires s.cpu + s.gpu + s.npu > 0 {
+    let all = s.cpu + s.gpu + s.npu
+    let npu = (rows * s.npu + all * STEP / 2) / (all * STEP) * STEP
+    if npu > rows { npu = rows / STEP * STEP }
+    let gpu = if s.cpu == 0 { if s.gpu == 0 { 0 } else { rows - npu } } else { std.num.min((rows * s.gpu + all * STEP / 2) / (all * STEP) * STEP, (rows - npu) / STEP * STEP) }
+    Split { cpu: rows - gpu - npu, gpu, npu }
+}
+
+/// What the CPU and the GPU do without the NPU: the CPU takes its part.
+pub fn Split.without_npu(s: Split) -> Split { Split { cpu: s.cpu + s.npu, gpu: s.gpu, npu: 0 } }
+
+/// [[Split.rows]], but without an NPU part under [[NPU_LEAST]] rows, unless `least` is 0, which checks use to put
+/// everything on the devices.
+priv fn Split.worth(s: Split, rows: u64, least: u64) -> Split {
+    let r = s.rows(rows)
+    if least == 0 || r.npu >= NPU_LEAST || s.cpu + s.gpu == 0 { return r }
+    Split { cpu: s.cpu, gpu: s.gpu, npu: 0 }.rows(rows)
+}
+
+test "rows are divided without a gap, in whole steps" {
+    for text in ["100,0,0", "0,100,0", "45,33,22", "0,75,25", "1,1,998", "10,0,5"] {
+        let s = Split.parse(text) ?? Split { cpu: 0, gpu: 0, npu: 0 }
+        for rows in [32u64, 48, 256, 3072, 14720, 131072] {
+            let r = s.rows(rows)
+            assert r.cpu + r.gpu + r.npu == rows && r.npu % STEP == 0
+            assert r.gpu % STEP == 0 || r.cpu == 0
+            if s.gpu == 0 { assert r.gpu == 0 }
+            if s.npu == 0 { assert r.npu == 0 }
+            if s.cpu == 0 && s.gpu > 0 { assert r.cpu == 0 }
+            // No engine is off by more than a step.
+            let all = (s.cpu + s.gpu + s.npu).to_f64()
+            assert (r.npu.to_f64() - rows.to_f64() * s.npu.to_f64() / all).abs() <= STEP.to_f64()
+        }
+    }
+    assert Split { cpu: 10, gpu: 20, npu: 70 }.without_npu() == Split { cpu: 80, gpu: 20, npu: 0 }
+    let small = Split { cpu: 57, gpu: 38, npu: 5 }
+    assert small.worth(3072, 0).npu == 160 && small.worth(3072, 1).npu == 0 && small.worth(14720, 1).npu == 736
+    assert Split.parse("1,2").is_none() && Split.parse("0,0,0").is_none() && Split.parse("a,1,1").is_none()
+}
+
+// --- The parts ---------------------------------------------------------------------------------
+
+/// Who computes which rows of a group, and where those lie.
+@derive(Copy, Eq)
+struct Layout {
+    /// Rows per engine for fewer than [[WIDE]] vectors, and for as many or more.
+    near: Split
+    far: Split
+    /// The first `own` rows are in a GPU buffer, the last `far.npu` in the NPU's, and those between, if any, in the file.
+    own: u64
+}
+
+/// The most rows that the GPU computes.
+priv fn Layout.on_gpu(l: Layout) -> u64 { std.num.max(l.near.gpu, l.far.gpu) }
+
+priv fn lay_out(rows: u64, near: Split, far: Split, least: u64) -> Layout {
+    let a = near.rows(rows)
+    let b = if rows > WIDEST { a } else { far.worth(rows, least) }
+    let rest = rows - b.npu
+    // Rows past the GPU's own are read where the NPU has them, which must start on a whole step.
+    if rest % STEP != 0 && a.gpu > rest { a = Split { cpu: rows - rest / STEP * STEP, gpu: rest / STEP * STEP, npu: 0 } }
+    let l = Layout { near: a, far: b, own: 0 }
+    l.own = std.num.min(l.on_gpu(), rest)
+    l
+}
+
+test "every row has one place, and the devices only get rows they can read" {
+    let decode = Split { cpu: 60, gpu: 40, npu: 0 }
+    for far in [Split { cpu: 12, gpu: 8, npu: 80 }, Split { cpu: 50, gpu: 45, npu: 5 }, Split { cpu: 0, gpu: 0, npu: 1 }] {
+        for rows in [32u64, 1040, 3072, 14720, 131072] {
+            let l = lay_out(rows, decode, far, 1)
+            assert l.near.npu == 0 && l.near.cpu + l.near.gpu == rows && l.far.cpu + l.far.gpu + l.far.npu == rows
+            assert l.own + l.far.npu <= rows && l.far.gpu <= l.own
+            if l.near.gpu > l.own { assert l.own + l.far.npu == rows && l.own % STEP == 0 }
+            if rows > WIDEST { assert l.far == l.near }
+        }
+    }
+}
+
+struct Group {
+    rows: u64
+    cols: u64
+    at: Layout
+    /// Where the CPU finds each row.
+    spans: Vec<dory2.kernels.Span>
+    /// The GPU's products by [[COUNTS]].
+    programs: [Option<dory2.vulkan.Program>; 17]
+    /// The NPU's rows.
+    npu: dory2.npu.Place
+}
+
+/// Where the time went, in ns, summed over products.
+struct Clocks {
+    products: std.sync.Atomic<u64>
+    vectors: std.sync.Atomic<u64>
+    total: std.sync.Atomic<u64>
+    start: std.sync.Atomic<u64>
+    cpu: std.sync.Atomic<u64>
+    /// The GPU's own time, and how long the CPU waited for it after its own rows.
+    gpu: std.sync.Atomic<u64>
+    gpu_wait: std.sync.Atomic<u64>
+    /// The NPU's own time, and from the start of the product until its answer.
+    npu: std.sync.Atomic<u64>
+    npu_end: std.sync.Atomic<u64>
+    gather: std.sync.Atomic<u64>
+}
+
+priv fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+priv fn Clocks.new() -> Clocks { Clocks { products: zero(), vectors: zero(), total: zero(), start: zero(), cpu: zero(), gpu: zero(), gpu_wait: zero(), npu: zero(), npu_end: zero(), gather: zero() } }
+priv fn add(to: std.sync.Atomic<u64>, x: u64) { let _ = to.fetch_add(x, RELAXED) }
+
+/// All that a product needs. It owns no device, so a layer may borrow it.
+pub struct Work {
+    /// The CPU's kernel for weights in shared memory.
+    kernel: u64
+    gpu: dory2.vulkan.Launcher
+    gpu_at: u64
+    /// The one session, if the NPU has a part.
+    npu: Vec<dory2.npu.Session>
+    npu_at: u64
+    npu_io: u32
+    /// Bytes from the vectors to the outputs in both devices' shared buffers.
+    y_at: u64
+    /// The most vectors in one product.
+    batch: u64
+    groups: Vec<Group>
+    /// Groups by the address of their first weight.
+    index: Map<u64, u64>
+    /// By how many vectors a product had: one, fewer than [[WIDE]], more.
+    clocks: [Clocks; 3]
+    /// Calls that the NPU failed, and how the last one did.
+    lost: std.sync.Atomic<u64>
+    why: std.sync.Atomic<u32>
+}
+
+/// A buffer of NPU weights, and how much of it is taken. The GPU's view of it is the import with the same number.
+struct Slab {
+    memory: dory2.npu.Shared
+    used: u64
+}
+
+/// The open devices and the products planned on them. `linear`: end it with [[Engines.close]].
+pub linear struct Engines {
+    instance: dory2.vulkan.Instance
+    context: dory2.vulkan.GpuContext
+    /// For 1 to [[MOST]] vectors.
+    kernels: Vec<dory2.vulkan.ComputePipeline>
+    gpu_io: dory2.vulkan.GpuBuffer
+    buffers: Vec<dory2.vulkan.GpuBuffer>
+    slabs: Vec<Slab>
+    imports: Vec<dory2.vulkan.GpuBuffer>
+    near: Split
+    far: Split
+    least: u64
+    /// Bytes of weights for the NPU still to come.
+    left: u64
+    /// Bytes of weights each device was given. The CPU reads both, and the GPU some of the NPU's.
+    pub gpu_bytes: u64
+    pub npu_bytes: u64
+    pub work: Work
+}
+
+/// What the devices must hold.
+@derive(Copy, Eq, Show)
+pub struct Needs {
+    /// Bytes of weights to copy for the GPU and for the NPU.
+    pub gpu: u64 = 0
+    pub npu: u64 = 0
+    /// The most columns, and outputs of one product.
+    pub cols: u64 = 0
+    pub outputs: u64 = 0
+}
+
+/// Opens the Adreno GPU, and the NPU if `far` gives it a part. Products of fewer than [[WIDE]] vectors are divided as
+/// `near`, others as `far`, and have at most `batch`. `all` is what the groups [[Needs]], and those with fewer than
+/// `least` bytes of weights will stay on the CPU.
+pub fn Engines.open(near: Split, far: Split, batch: u64, all: Needs, least: u64) -> Engines
+    needs { dory2.kernels.Symbols, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.npu.Win32, dory2.npu.Abi, std.Unsafe } fails { dory2.vulkan.Error, dory2.npu.Error }
+    requires near.npu == 0 && batch > 0 && batch <= BATCH
+{
+    let instance = dory2.vulkan.Instance.open()?
+    errdefer dory2.vulkan.Instance.close(move instance)
+    // The vendor's own driver: Microsoft's Direct3D 12 layer lists the same GPU a second time.
+    let chosen: Option<u64> = .None
+    for device in instance.devices()? {
+        if chosen.is_none() && instance.describe(device)?.is_qualcomm() { chosen = .Some(device) }
+    }
+    let .Some(device) = chosen else { fail dory2.vulkan.Error { op: "find an Adreno GPU", code: -9 } }
+    if !instance.describe(device)?.integer_dot { fail dory2.vulkan.Error { op: "find integer dot products", code: -8 } }
+    let context = dory2.vulkan.GpuContext.open(instance, device)?
+    errdefer dory2.vulkan.GpuContext.close(move context)
+    let kernels = open_kernels(context)?
+    errdefer close_kernels(context, move kernels)
+    let y_at = round_up(whole_batch(batch) * all.cols * 4, PAGE)
+    let io_bytes = y_at + round_up(all.outputs * 4, PAGE)
+    let gpu_io = context.alloc(io_bytes)?
+    errdefer context.free(move gpu_io)
+    let npu: Vec<dory2.npu.Session> = []
+    let (npu_at, npu_io) = (0u64, 0u32)
+    if all.npu > NPU_MOST { fail dory2.npu.Error { op: "fit more than ${NPU_MOST} bytes of weights", code: 2 } }
+    if far.npu > 0 {
+        npu.push(dory2.npu.Session.open()?)
+        let io = npu[0].share(io_bytes)?
+        npu_at = io.addr
+        npu_io = io.buf
+    }
+    let work = Work {
+        kernel: dory2.kernels.Symbols.tile().raw()
+        gpu: context.launcher()
+        gpu_at: gpu_io.addr()
+        npu: move npu
+        npu_at
+        npu_io
+        y_at
+        batch
+        groups: []
+        index: Map.new()
+        clocks: [Clocks.new(), Clocks.new(), Clocks.new()]
+        lost: zero()
+        why: std.sync.Atomic.new(0)
+    }
+    Engines {
+        instance: move instance
+        context: move context
+        kernels: move kernels
+        gpu_io: move gpu_io
+        buffers: Vec.new_linear<dory2.vulkan.GpuBuffer>()
+        slabs: []
+        imports: Vec.new_linear<dory2.vulkan.GpuBuffer>()
+        near
+        far
+        least
+        left: all.npu
+        gpu_bytes: 0
+        npu_bytes: 0
+        work: move work
+    }
+}
+
+/// The count in [[COUNTS]] that `n` vectors use.
+priv fn whole_batch(n: u64) -> u64 {
+    for c in COUNTS { if c >= n { return c } }
+    n
+}
+
+/// Whether there is a GPU for [[Engines.open]].
+pub fn present() -> bool needs { dory2.vulkan.Win32, dory2.vulkan.Vk, std.Unsafe } {
+    try {
+        let instance = dory2.vulkan.Instance.open()?
+        defer dory2.vulkan.Instance.close(move instance)
+        for device in instance.devices()? { if instance.describe(device)?.is_qualcomm() { return true } }
+        false
+    } catch { dory2.vulkan.Error { .. } => false }
+}
+
+pub fn Engines.close(move e: Engines) needs { dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.npu.Abi, std.Unsafe } {
+    let Engines { instance, context, kernels, gpu_io, buffers, imports, work, .. } = e
+    let Work { npu, .. } = work
+    context.free(move gpu_io)
+    std.Vec.drain_with(move buffers) { move b => context.free(move b) }
+    // The GPU lets go of the NPU's memory before that is freed.
+    std.Vec.drain_with(move imports) { move b => context.free(move b) }
+    std.Vec.drain_with(move npu) { move s => dory2.npu.Session.close(move s) }
+    close_kernels(context, move kernels)
+    dory2.vulkan.GpuContext.close(move context)
+    dory2.vulkan.Instance.close(move instance)
+}
+
+priv fn open_kernels(c: dory2.vulkan.GpuContext) -> Vec<dory2.vulkan.ComputePipeline> needs { dory2.vulkan.Vk, std.Unsafe } fails { dory2.vulkan.Error } {
+    let out = Vec.new_linear<dory2.vulkan.ComputePipeline>()
+    errdefer close_kernels(c, move out)
+    for batch in 1..MOST + 1 {
+        let p = c.pipeline(dory2.spirv.gemm_q8_0(ROWS, batch.to_u32()), 3, dory2.spirv.PUSH_BYTES, dory2.spirv.LOCAL_SIZE)?
+        out.push_linear(move p)
+    }
+    out
+}
+
+priv fn close_kernels(c: dory2.vulkan.GpuContext, move kernels: Vec<dory2.vulkan.ComputePipeline>) needs { dory2.vulkan.Vk } {
+    std.Vec.drain_with(move kernels) { move p => c.destroy_pipeline(move p) }
+}
+
+/// Bytes of one vector as the GPU reads it.
+priv fn packed_bytes(cols: u64) -> u64 { dory2.kernels.packed_words(cols) * 4 }
+
+priv fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+pub fn Engines.name(e: Engines) -> str { e.context.info.name.clone() }
+
+// --- Placing the weights -----------------------------------------------------------------------
+
+/// Whether the devices can take the group `ws` at all.
+priv fn shareable(ws: [dory2.kernels.Weight], least: u64) -> bool {
+    let bytes: u64 = 0
+    for w in ws {
+        if w.form != .Q8_0 || w.cols != ws[0].cols || w.cols % 64 != 0 { return false }
+        bytes += w.data.len()
+    }
+    ws.len() > 0 && bytes >= least
+}
+
+/// Adds what [[Engines.plan]] would need for the group `ws`.
+pub fn Needs.add(mut all: Needs, ws: [dory2.kernels.Weight], near: Split, far: Split, batch: u64, least: u64) {
+    if !shareable(ws, least) { return }
+    let rows: u64 = 0
+    for w in ws { rows += w.rows }
+    let l = lay_out(rows, near, far, least)
+    let each = ws[0].form.row_bytes(ws[0].cols)
+    all.gpu += l.own * each
+    if l.far.npu > 0 { all.npu += round_up(l.far.npu * each, PAGE) }
+    all.cols = std.num.max(all.cols, ws[0].cols)
+    all.outputs = std.num.max(all.outputs, rows * (if rows > WIDEST { FEW } else { whole_batch(batch) }))
+}
+
+/// Divides the group `ws`, whose matrices lie in the mapped file, and prepares its products. It stays on the CPU if
+/// it is small or its shape doesn't suit the devices.
+pub fn Engines.plan(mut e: Engines, ws: [dory2.kernels.Weight])
+    needs { dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.npu.Abi, dory2.npu.Calls, std.Unsafe, dory2.memory.Win32, dory2.memory.Copies, std.tasks.Tasks } fails { dory2.vulkan.Error, dory2.npu.Error }
+{
+    if !shareable(ws, e.least) { return }
+    let rows: u64 = 0
+    for w in ws { rows += w.rows }
+    let cols = ws[0].cols
+    let each = ws[0].form.row_bytes(cols)
+    let l = lay_out(rows, e.near, e.far, e.least)
+    let g = Group { rows, cols, at: l, spans: [], programs: [.None; 17], npu: dory2.npu.Place {} }
+    let pieces: Vec<Piece> = []
+    if l.own > 0 {
+        let b = e.context.alloc(l.own * each)?
+        copy_rows(b.addr(), ws, 0, l.own)
+        e.gpu_bytes += l.own * each
+        g.spans.push(dory2.kernels.Span { first: 0, last: l.own, at: b.addr() })
+        pieces.push(Piece { weights: b.slice(0, l.own * each), first: 0, count: l.own })
+        e.buffers.push_linear(move b)
+    }
+    let shared = rows - l.far.npu
+    let base: u64 = 0
+    for w in ws {
+        let (from, to) = (std.num.clamp(l.own, base, base + w.rows), std.num.clamp(shared, base, base + w.rows))
+        if from < to { g.spans.push(dory2.kernels.Span { first: from, last: to, at: dory2.memory.address(w.data) + (from - base) * each }) }
+        base += w.rows
+    }
+    if l.far.npu > 0 {
+        let (number, off) = e.place_npu(ws, shared, l.far.npu)?
+        let memory = e.slabs[number].memory
+        g.spans.push(dory2.kernels.Span { first: shared, last: rows, at: memory.addr + off })
+        g.npu = dory2.npu.Place { buf: memory.buf, off: off.to_u32() }
+        if l.near.gpu > l.own { pieces.push(Piece { weights: e.imports[number].slice(off, l.far.npu * each), first: shared, count: l.far.npu }) }
+        // One vector, so that the DSP drops whatever its cache holds for these addresses, and any trouble shows now.
+        let npu: view dory2.npu.Session = e.work.npu[0]
+        let call = npu.prepare(g.product(e.work, 1, false))
+        let _ = npu.finish(call, npu.run(call))?
+    }
+    for i in 0..COUNTS.len() {
+        let n = COUNTS[i]
+        let mine = if n < WIDE { l.near.gpu } else { l.far.gpu }
+        if mine == 0 || n > whole_batch(e.work.batch) || (rows > WIDEST && n > FEW) { continue }
+        g.programs[i] = .Some(e.record(pieces, mine, cols, n)?)
+    }
+    e.work.index.insert(dory2.memory.address(ws[0].data), e.work.groups.len())
+    e.work.groups.push(move g)
+}
+
+/// The NPU's part of the group times `n` vectors.
+priv fn Group.product(g: Group, w: Work, n: u64, clean: bool) -> dory2.npu.Product {
+    dory2.npu.Product { rows: g.at.far.npu, cols: g.cols, vectors: n, w: g.npu, x: dory2.npu.Place { buf: w.npu_io, off: 0 }, out: dory2.npu.Place { buf: w.npu_io, off: w.y_at.to_u32() }, clean }
+}
+
+/// Reads the rows of `ws` that stay in the file, so that the first tokens don't wait for the disk.
+pub fn Engines.warm(e: Engines, ws: [dory2.kernels.Weight]) needs { std.tasks.Tasks } {
+    let (low, high) = (0u64, 0u64)
+    for w in ws { high += w.rows }
+    if shareable(ws, e.least) {
+        let l = lay_out(high, e.near, e.far, e.least)
+        low = l.own
+        high -= l.far.npu
+    }
+    let base: u64 = 0
+    for w in ws {
+        let each = w.form.row_bytes(w.cols)
+        let (from, to) = (std.num.clamp(low, base, base + w.rows) - base, std.num.clamp(high, base, base + w.rows) - base)
+        if from < to { let _ = dory2.gguf_mmap.warm(w.data[from * each..to * each]).black_box() }
+        base += w.rows
+    }
+}
+
+/// Bytes copied by one task.
+const COPY: u64 = 1 << 21
+
+/// Copies rows `first..first + count` of the group and forgets the file's.
+priv fn copy_rows(to: u64, ws: [dory2.kernels.Weight], first: u64, count: u64) needs { dory2.memory.Copies, dory2.memory.Win32, std.tasks.Tasks } {
+    let base: u64 = 0
+    let at = to
+    for w in ws {
+        let each = w.form.row_bytes(w.cols)
+        let low = std.num.clamp(first, base, base + w.rows) - base
+        let high = std.num.clamp(first + count, base, base + w.rows) - base
+        if low < high {
+            let part = w.data[low * each..high * each]
+            let start = at
+            std.tasks.for_n_unordered((part.len() + COPY - 1) / COPY, std.tasks.Tasks.width()) { i =>
+                let some = part[i * COPY..std.num.min((i + 1) * COPY, part.len())]
+                dory2.memory.Copies.copy_bytes_out(start + i * COPY, some, some.len())
+            }
+            dory2.memory.forget(part)
+            at += part.len()
+        }
+        base += w.rows
+    }
+}
+
+/// Copies rows `first..first + count` to a buffer that all three can read. Returns its number and the place in it.
+priv fn Engines.place_npu(mut e: Engines, ws: [dory2.kernels.Weight], first: u64, count: u64) -> (u64, u64)
+    needs { dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.npu.Abi, std.Unsafe, dory2.memory.Win32, dory2.memory.Copies, std.tasks.Tasks } fails { dory2.vulkan.Error, dory2.npu.Error }
+{
+    let bytes = count * ws[0].form.row_bytes(ws[0].cols)
+    let taken = round_up(bytes, PAGE)
+    let number: u64 = 0
+    while number < e.slabs.len() && e.slabs[number].used + taken > e.slabs[number].memory.bytes { number += 1 }
+    if number == e.slabs.len() {
+        // Equal buffers, but none larger than what is still to come.
+        let size = std.num.max(std.num.min(e.left, std.num.max(SLAB, round_up((e.left + e.npu_bytes) / SLABS, PAGE))), taken)
+        let memory = e.work.npu[0].share(size)?
+        e.imports.push_linear(e.context.import_host(memory.addr, size)?)
+        e.slabs.push(Slab { memory, used: 0 })
+    }
+    let off = e.slabs[number].used
+    copy_rows(e.slabs[number].memory.addr + off, ws, first, count)
+    e.slabs[number].used += taken
+    e.npu_bytes += taken
+    e.left -= std.num.min(taken, e.left)
+    (number, off)
+}
+
+/// Rows of a group that lie together: `count` from `first` on.
+@derive(Copy)
+struct Piece {
+    weights: dory2.vulkan.Slice
+    first: u64
+    count: u64
+}
+
+/// Records the GPU's first `rows` of a group, found in `pieces`, times `n` vectors. The dispatches write apart, so none
+/// waits.
+priv fn Engines.record(e: Engines, pieces: [Piece], rows: u64, cols: u64, n: u64) -> dory2.vulkan.Program needs { dory2.vulkan.Vk, std.Unsafe } fails { dory2.vulkan.Error } {
+    let c = e.context
+    let p = c.program()?
+    let each = dory2.kernels.Form.row_bytes(.Q8_0, cols)
+    let most = BINDING / each / 4096 * 4096
+    let from: u64 = 0
+    while from < n {
+        let take = next_batch(n - from)
+        let x = e.gpu_io.slice(from * packed_bytes(cols), take * packed_bytes(cols))
+        for piece in pieces {
+            let done = piece.first
+            let end = std.num.min(piece.first + piece.count, rows)
+            while done < end {
+                let some = std.num.min(most, end - done)
+                let y = e.gpu_io.slice(e.work.y_at + (from * rows + done) * 4, (take * rows - done) * 4)
+                let groups = ((some + ROWS.to_u64() - 1) / ROWS.to_u64()).to_u32()
+                c.dispatch(p, e.kernels[take - 1], [piece.weights.part((done - piece.first) * each, some * each), x, y], [some.to_u32(), cols.to_u32(), rows.to_u32(), dory2.kernels.packed_words(cols).to_u32()], groups)?
+                done += some
+            }
+        }
+        from += take
+    }
+    c.finish(p)?
+    p
+}
+
+// --- Multiplying -------------------------------------------------------------------------------
+
+/// What [[dory2.model.LinearBackend.mul]] asks for. A group that isn't planned goes to the CPU.
+pub fn Work.mul(w: Work, mut out: [f32], ws: [dory2.kernels.Weight], x: [f32], n: u64, mut s: dory2.kernels.Scratch)
+    needs { dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.npu.Calls, dory2.memory.Copies, dory2.memory.Win32, std.Unsafe, std.tasks.Tasks } fails { dory2.vulkan.Error, dory2.npu.Error }
+    requires n > 0 && ws.len() > 0
+{
+    let .Some(at) = w.index.lookup(dory2.memory.address(ws[0].data)) else { return dory2.kernels.mul(mut out, ws, x, n, mut s) }
+    let g = w.groups[at]
+    assert n <= w.batch && x.len() == n * g.cols
+    let share = if n < WIDE { g.at.near } else { g.at.far }
+    let kind: u64 = if n == 1 { 0 } else if n < WIDE { 1 } else { 2 }
+    let clocks: view Clocks = w.clocks[kind]
+    let began = std.perf.now_ns()
+    let on_npu = if w.lost.load(RELAXED) < PATIENCE { share.npu } else { 0 }
+    let kept = g.rows - on_npu
+    if on_npu == 0 {
+        w.others(g, share.gpu, kept, mut out, ws, x, n, mut s, clocks)?
+    } else {
+        let npu: view dory2.npu.Session = w.npu[0]
+        let call = npu.prepare(g.product(w, n, true))
+        let code: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+        let ended = zero()
+        scope {
+            let task = fork {
+                dory2.memory.Copies.copy_out(w.npu_at, x, x.len() * 4)
+                code.store(npu.run(call), RELAXED)
+                ended.store(std.perf.now_ns(), RELAXED)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            w.others(g, share.gpu, kept, mut out, ws, x, n, mut s, clocks)?
+        }
+        add(clocks.npu_end, ended.load(RELAXED) - began)
+        try {
+            add(clocks.npu, npu.finish(call, code.load(RELAXED))?)
+            let computed = std.perf.now_ns()
+            gather(mut out, ws, n, w.npu_at + w.y_at, kept, on_npu)
+            add(clocks.gather, std.perf.now_ns() - computed)
+        } catch {
+            dory2.npu.Error { code, .. } => {
+                add(w.lost, 1)
+                w.why.store(code, RELAXED)
+                s.quantize(x, n)
+                dory2.kernels.mul_spans(w.kernel, mut out, ws, g.spans, x, n, mut s, kept, g.rows)
+            }
+        }
+    }
+    let computed = std.perf.now_ns()
+    if share.gpu > 0 { gather(mut out, ws, n, w.gpu_at + w.y_at, 0, share.gpu) }
+    let end = std.perf.now_ns()
+    add(clocks.gather, end - computed)
+    add(clocks.total, end - began)
+    add(clocks.products, 1)
+    add(clocks.vectors, n)
+}
+
+/// The first `gpu` rows on the GPU, and those from there to `last` on the CPU.
+priv fn Work.others(w: Work, g: Group, gpu: u64, last: u64, mut out: [f32], ws: [dory2.kernels.Weight], x: [f32], n: u64, mut s: dory2.kernels.Scratch, clocks: Clocks)
+    needs { dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.memory.Copies, std.tasks.Tasks } fails { dory2.vulkan.Error }
+{
+    if last == 0 { return }
+    let a = std.perf.now_ns()
+    s.quantize(x, n)
+    if gpu > 0 {
+        s.pack(g.cols, n)
+        dory2.memory.Copies.copy_words_out(w.gpu_at, s.packed, n * packed_bytes(g.cols))
+        let kind: u64 = 0
+        while kind < COUNTS.len() && COUNTS[kind] < n { kind += 1 }
+        if kind == COUNTS.len() || g.programs[kind].is_none() { fail dory2.vulkan.Error { op: "find a product of $n vectors", code: -1 } }
+        let .Some(p) = g.programs[kind] else { return }
+        dory2.vulkan.Queue.start(w.gpu, p)?
+    }
+    let b = std.perf.now_ns()
+    if gpu < last { dory2.kernels.mul_spans(w.kernel, mut out, ws, g.spans, x, n, mut s, gpu, last) }
+    let c = std.perf.now_ns()
+    if gpu > 0 { add(clocks.gpu, dory2.vulkan.Queue.wait(w.gpu, true)?.gpu_ns) }
+    add(clocks.start, b - a)
+    add(clocks.cpu, c - b)
+    add(clocks.gpu_wait, std.perf.now_ns() - c)
+}
+
+/// Outputs worth copying on several threads.
+const MANY_OUTPUTS: u64 = 1 << 16
+
+/// Copies a device's outputs, `[n, count]` at `from`, for rows `first..first + count` of the group, to where those
+/// belong in `out`: matrix by matrix, vector by vector, row by row.
+priv fn gather(mut out: [f32], ws: [dory2.kernels.Weight], n: u64, from: u64, first: u64, count: u64) needs { dory2.memory.Copies, std.tasks.Tasks } {
+    let base: u64 = 0
+    for w in ws {
+        let rows = w.rows
+        let low = std.num.clamp(first, base, base + rows)
+        let high = std.num.clamp(first + count, base, base + rows)
+        if low < high {
+            std.tasks.par_for_chunks_mut(mut out[base * n..(base + rows) * n], if n * rows < MANY_OUTPUTS { n * rows } else { rows }) { c, mut part =>
+                for i in 0..part.len() / rows {
+                    let to = i * rows + low - base
+                    dory2.memory.Copies.copy_in(mut part[to..to + high - low], from + ((c + i) * count + low - first) * 4, (high - low) * 4)
+                }
+            }
+        }
+        base += rows
+    }
+}
+
+/// Every large product on the devices.
+pub layer LinearBackend.Engines(w: Work): dory2.model.LinearBackend
+    needs { dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.npu.Calls, dory2.memory.Copies, dory2.memory.Win32, std.Unsafe, std.tasks.Tasks }
+{
+    fn mul(mut out: [f32], ws: [dory2.kernels.Weight], x: [f32], n: u64, mut s: dory2.kernels.Scratch) fails { dory2.model.BackendError } {
+        w.mul(mut out, ws, x, n, mut s) catch {
+            dory2.vulkan.Error { code, .. } => fail dory2.model.BackendError { code }
+            dory2.npu.Error { code, .. } => fail dory2.model.BackendError { code: code.to_i32() }
+        }
+    }
+}
+
+/// Calls that the NPU failed so far.
+pub fn Work.npu_failures(w: Work) -> u64 { w.lost.load(RELAXED) }
+
+/// Where the time of the shared products went, in lines for a log, and forgets it.
+pub fn Work.report(w: Work) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..3u64 { if w.clocks[i].products.load(RELAXED) > 0 { lines.push(w.clocks[i].describe()) } }
+    let lost = w.lost.load(RELAXED)
+    if lost > 0 { lines.push("warning: the NPU failed $lost calls, the last with status 0x${std.text.fmt_hex_u64(w.why.load(RELAXED).to_u64(), 0)}; the CPU computed their rows${if lost >= PATIENCE { ", and all later ones" } else { "" }}") }
+    lines
+}
+
+/// Means per product.
+priv fn Clocks.describe(c: Clocks) -> str {
+    let count = c.products.swap(0, RELAXED).to_f64()
+    let vectors = c.vectors.swap(0, RELAXED).to_f64() / count
+    "${std.text.fmt_f64_fixed(count, 0)} shared products of ${std.text.fmt_f64_fixed(vectors, 1)} vectors, mean us: ${mean(c.total, count)} in all, ${mean(c.start, count)} preparing and starting the GPU, ${mean(c.cpu, count)} CPU rows, ${mean(c.gpu_wait, count)} more waiting for the GPU (which ran ${mean(c.gpu, count)}), NPU ran ${mean(c.npu, count)} and answered at ${mean(c.npu_end, count)}, ${mean(c.gather, count)} gathering"
+}
+
+priv fn mean(x: std.sync.Atomic<u64>, count: f64) -> str { std.text.fmt_f64_fixed(x.swap(0, RELAXED).to_f64() / count / 1000.0, 0) }
+
+// --- Checks ------------------------------------------------------------------------------------
+
+const ALL_GPU: Split = Split { cpu: 0, gpu: 1, npu: 0 }
+
+/// What [[check]] found.
+@derive(Copy)
+pub struct Found {
+    /// The worst root-mean-square error against `f64`, relative to the output, below [[WIDE]] vectors and from there on.
+    pub near: f64 = 0.0
+    pub far: f64 = 0.0
+    /// The CPU's own by the same measure.
+    pub cpu: f64 = 0.0
+    /// The largest difference, relative to the largest value, between a vector's outputs in a batch and alone.
+    pub near_gap: f64 = 0.0
+    pub far_gap: f64 = 0.0
+    pub allocs: u64 = 0
+    pub npu_failures: u64 = 0
+}
+
+/// A group of three random matrices of `rows` rows in all, divided as `near` and `far`, times batches of each size.
+pub fn check(near: Split, far: Split, rows: u64, cols: u64, sizes: [u64]) -> Found
+    needs { dory2.kernels.Symbols, dory2.kernels.Kernel, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.vulkan.Queue, dory2.npu.Win32, dory2.npu.Abi, dory2.npu.Calls, dory2.memory.Copies, dory2.memory.Win32, std.Unsafe, std.tasks.Tasks }
+    fails { dory2.vulkan.Error, dory2.npu.Error }
+    requires rows >= 256 && rows % 32 == 0 && cols % 64 == 0
+{
+    let parts = [rows - 160, 64u64, 96]
+    let data: Vec<Vec<u8>> = []
+    let seed: u64 = 21
+    for r in parts { data.push(dory2.kernels.random_matrix(.Q8_0, r, cols, 1.0, mut seed)) }
+    let ws: Vec<dory2.kernels.Weight> = []
+    for i in 0..3u64 { ws.push(dory2.kernels.Weight { form: .Q8_0, rows: parts[i], cols, data: data[i].view_of() }) }
+    let all = Needs {}
+    all.add(ws, near, far, BATCH, 0)
+    let e = Engines.open(near, far, BATCH, all, 0)?
+    defer Engines.close(move e)
+    e.plan(ws)?
+    let most: u64 = 1
+    for n in sizes { most = std.num.max(most, n) }
+    let x = dory2.kernels.random_floats(mut seed, most * cols, 1.0)
+    let scratch = dory2.kernels.Scratch.new(most, cols, rows)
+    // Every vector alone.
+    let single: Vec<f32> = Vec.filled(most * rows, 0.0)
+    for t in 0..most { e.work.mul(mut single[t * rows..(t + 1) * rows], ws, x[t * cols..(t + 1) * cols], 1, mut scratch)? }
+    let f = Found {}
+    let peak: f64 = 0.0
+    for v in single { peak = std.f64.max(peak, v.to_f64().abs()) }
+    let out: Vec<f32> = Vec.filled(most * rows, 0.0)
+    for n in sizes {
+        std.slice.fill(mut out, std.f32.NAN)
+        let before = std.perf.heap_allocs()
+        e.work.mul(mut out[0..n * rows], ws, x[0..n * cols], n, mut scratch)?
+        f.allocs += std.perf.heap_allocs() - before
+        let error = dory2.kernels.rms_error(out[0..n * rows], ws, x[0..n * cols], n)
+        // A row that nobody wrote is still not a number.
+        if !(error >= 0.0) { error = std.f64.INFINITY }
+        let worst: f64 = 0.0
+        let base: u64 = 0
+        for w in ws {
+            for t in 0..n {
+                for r in 0..w.rows {
+                    let gap = (out[base * n + t * w.rows + r] - single[t * rows + base + r]).to_f64().abs() / peak
+                    worst = if gap >= 0.0 { std.f64.max(worst, gap) } else { std.f64.INFINITY }
+                }
+            }
+            base += w.rows
+        }
+        if n < WIDE {
+            f.near = std.f64.max(f.near, error)
+            f.near_gap = std.f64.max(f.near_gap, worst)
+        } else {
+            f.far = std.f64.max(f.far, error)
+            f.far_gap = std.f64.max(f.far_gap, worst)
+        }
+        dory2.kernels.mul(mut out[0..n * rows], ws, x[0..n * cols], n, mut scratch)
+        f.cpu = std.f64.max(f.cpu, dory2.kernels.rms_error(out[0..n * rows], ws, x[0..n * cols], n))
+    }
+    f.npu_failures = e.work.npu_failures()
+    f
+}
+
+/// Twenty-four tokens, enough for the NPU.
+priv fn long_prompt() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..24u64 { out.push(dory2.model.TOKENS[(i * 7 + i / 11) % 11]) }
+    out
+}
+
+/// How a tiny model does when its products are divided.
+@derive(Copy)
+pub struct ModelFound {
+    /// How far its logits are from the `f64` backend's, with tokens one at a time and all at once.
+    pub near: f64
+    pub far: f64
+    /// Greedy speculation against plain greedy decoding, after a prompt that the NPU helps to read.
+    pub greedy: dory2.speculate.Found
+    pub npu_failures: u64
+}
+
+pub fn check_model(near: Split, far: Split) -> ModelFound
+    needs { dory2.kernels.Symbols, dory2.kernels.Kernel, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.vulkan.Queue, dory2.npu.Win32, dory2.npu.Abi, dory2.npu.Calls, dory2.memory.Copies, dory2.memory.Win32, std.Unsafe, std.tasks.Tasks }
+    fails { dory2.vulkan.Error, dory2.npu.Error, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    // Loops that change little, so that some drafts are right.
+    let d = dory2.model.tiny_file_with(.Q8_0, .Some(-2.5))
+    let m = dory2.model.Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    let all = Needs {}
+    for slots in m.groups() { all.add(m.weights(slots), near, far, BATCH, 0) }
+    let e = Engines.open(near, far, BATCH, all, 0)?
+    defer Engines.close(move e)
+    for slots in m.groups() { e.plan(m.weights(slots))? }
+    let tokens = long_prompt()
+    let want = provide { dory2.model.LinearBackend.Reference } { m.run(3, tokens, 24, 24)? }
+    let (many, one, greedy) = run_all(e.work, m, tokens)?
+    ModelFound { near: dory2.model.spread(want, one), far: dory2.model.spread(want, many), greedy, npu_failures: e.work.npu_failures() }
+}
+
+/// A layer may borrow only what a parameter lends it.
+priv fn run_all(w: view Work, m: dory2.model.Model, tokens: [u32]) -> (Vec<f32>, Vec<f32>, dory2.speculate.Found)
+    needs { dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.npu.Calls, dory2.memory.Copies, dory2.memory.Win32, std.Unsafe, std.tasks.Tasks } fails { dory2.model.Error, dory2.model.BackendError }
+{
+    provide { LinearBackend.Engines(w) } { (m.run(3, tokens, 24, 24)?, m.run(3, tokens, 1, 1)?, dory2.speculate.greedy_runs(m, tokens, 24, [1, 4], [2, 4], 30)?) }
+}
+
+/// Nanoseconds of the fastest and of the median of `runs` products.
+@derive(Copy)
+pub struct Timing { pub best: u64, pub median: u64 }
+
+/// Times one matrix, divided as each of `splits` when there are many vectors, and without the NPU when not, with each count of vectors in `sizes`: a row per split.
+pub fn time(splits: [Split], rows: u64, cols: u64, sizes: [u64], runs: u64) -> Vec<Vec<Timing>>
+    needs { dory2.kernels.Symbols, dory2.kernels.Kernel, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.vulkan.Queue, dory2.npu.Win32, dory2.npu.Abi, dory2.npu.Calls, dory2.memory.Copies, dory2.memory.Win32, std.Unsafe, std.tasks.Tasks }
+    fails { dory2.vulkan.Error, dory2.npu.Error }
+{
+    let seed: u64 = 5
+    let data = dory2.kernels.random_matrix(.Q8_0, rows, cols, 1.0, mut seed)
+    let ws = [dory2.kernels.Weight { form: .Q8_0, rows, cols, data: data.view_of() }]
+    let x = dory2.kernels.random_floats(mut seed, BATCH * cols, 1.0)
+    let out: Vec<f32> = Vec.filled(BATCH * rows, 0.0)
+    let scratch = dory2.kernels.Scratch.new(BATCH, cols, rows)
+    let table: Vec<Vec<Timing>> = []
+    for split in splits {
+        let all = Needs {}
+        all.add(ws, split.without_npu(), split, BATCH, LEAST)
+        let e = Engines.open(split.without_npu(), split, BATCH, all, LEAST)?
+        defer Engines.close(move e)
+        e.plan(ws)?
+        let row: Vec<Timing> = []
+        for n in sizes {
+            let times: Vec<u64> = []
+            for _ in 0..runs {
+                let start = std.perf.now_ns()
+                e.work.mul(mut out[0..n * rows], ws, x[0..n * cols], n, mut scratch)?
+                times.push(std.perf.now_ns() - start)
+            }
+            times.sort()
+            row.push(Timing { best: times[0], median: times[runs / 2] })
+        }
+        table.push(move row)
+    }
+    table
+}
+
+// These only open a device under `--self-test`, which runs natively. `blood test` runs emulated, where the drivers
+// aren't to be had.
+test "groups that don't suit the devices are left to the CPU" {
+    let seed: u64 = 3
+    let a = dory2.kernels.random_matrix(.Q8_0, 64, 96, 1.0, mut seed)
+    let odd = [dory2.kernels.Weight { form: .Q8_0, rows: 64, cols: 96, data: a.view_of() }]
+    assert needed(odd, ALL_GPU, ALL_GPU, 0) == Needs {}
+    let b = dory2.kernels.random_matrix(.Q8_0, 128, 64, 1.0, mut seed)
+    let even = [dory2.kernels.Weight { form: .Q8_0, rows: 128, cols: 64, data: b.view_of() }]
+    assert needed(even, ALL_GPU, ALL_GPU, 0) == Needs { gpu: 128 * 68, npu: 0, cols: 64, outputs: 128 * 128 }
+    assert needed(even, ALL_GPU, ALL_GPU, LEAST) == Needs {}
+    // The GPU's half reaches into the NPU's three quarters, and no row is copied twice.
+    assert needed(even, Split { cpu: 1, gpu: 1, npu: 0 }, Split { cpu: 1, gpu: 0, npu: 3 }, 0) == Needs { gpu: 32 * 68, npu: 8192, cols: 64, outputs: 128 * 128 }
+}
+
+priv fn needed(ws: [dory2.kernels.Weight], near: Split, far: Split, least: u64) -> Needs {
+    let all = Needs {}
+    all.add(ws, near, far, BATCH, least)
+    all
+}
+
+test "the model lists every group of its matrices" {
+    let d = dory2.model.tiny_file(.Q8_0)
+    let m = dory2.model.Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    assert m.groups().len() == 32
+    for g in m.groups() { assert m.weights(g).len() == g.len() }
+}

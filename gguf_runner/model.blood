@@ -1,0 +1,727 @@
+/// The decoder that Llama, Mistral, Qwen 2 and 3 and Gemma 1 to 3 share: attention with rotary positions, then a
+/// gated MLP, each behind an RMS norm. What sets them apart comes from [[gguf_runner.gguf.Config]] and from
+/// which optional tensors the file has.
+///
+/// [[Model]] borrows every matrix from the mapped GGUF file. [[State]] holds one conversation: the caches and
+/// every buffer a forward pass writes, so that a token allocates nothing.
+namespace gguf_runner.model
+
+// --- The backend -------------------------------------------------------------------------------
+
+/// A device refused or lost a product. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The matrix products, which are nearly all of the work. The model calls nothing else for them.
+pub service LinearBackend default LinearBackend.CpuPool {
+    /// Multiplies each matrix of `ws` by the same `n` vectors, laid end to end in `x`. The matrices share a
+    /// column count. Their outputs follow one another in `out`, each as `[n, rows]`.
+    fn mul(mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch) fails { BackendError };
+}
+
+/// NEON on every core.
+pub layer LinearBackend.CpuPool: LinearBackend needs { std.tasks.Tasks } {
+    fn mul(mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch) {
+        gguf_runner.quant.mul(mut out, ws, x, n, mut s)
+    }
+}
+
+/// Rebuilds every weight and sums in `f64`: thousands of times slower, and simple enough to trust.
+pub layer LinearBackend.Reference: LinearBackend {
+    fn mul(mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch) {
+        let cols = x.len() / n
+        let base: u64 = 0
+        for w in ws {
+            for r in 0..w.rows {
+                let row = w.row_f64(r)
+                for t in 0..n {
+                    let sum: f64 = 0.0
+                    for i in 0..cols { sum += row[i] * x[t * cols + i].to_f64() }
+                    out[base + t * w.rows + r] = sum.to_f32()
+                }
+            }
+            base += n * w.rows
+        }
+    }
+}
+
+// --- Weights -----------------------------------------------------------------------------------
+
+@derive(Show)
+pub enum Error {
+    BadToken { token: u32 }
+    /// The tokens would run past the context the state was made for. The state is unchanged.
+    ContextFull { pos: u64, more: u64 }
+}
+
+/// A matrix, and what is added to its products, if anything.
+pub struct Linear {
+    pub w: gguf_runner.quant.Slot
+    bias: Vec<f32>
+}
+
+/// Norms that a model lacks are empty.
+pub struct Layer {
+    attn_norm: Vec<f32>
+    q: Linear
+    k: Linear
+    v: Linear
+    o: Linear
+    /// Over each head's queries and keys (Qwen 3, Gemma 3).
+    q_norm: Vec<f32>
+    k_norm: Vec<f32>
+    /// Over what attention and the MLP add (Gemma 2 and 3).
+    attn_post: Vec<f32>
+    ffn_post: Vec<f32>
+    ffn_norm: Vec<f32>
+    gate: Linear
+    up: Linear
+    down: Linear
+}
+
+pub struct Model {
+    /// The whole file. Every [[gguf_runner.quant.Slot]] points into it.
+    file: [u8]
+    pub config: gguf_runner.gguf.Config
+    embedding: gguf_runner.quant.Slot
+    pub layers: Vec<Layer>
+    norm: Vec<f32>
+    pub head: Linear
+    /// Whether the output matrix is the embedding.
+    pub tied: bool
+    /// How fast each pair of a head turns, in radians per position: in most layers, then in windowed ones.
+    speeds: [Vec<f64>; 2]
+    /// Tensors in the file that this engine has no use for.
+    pub unused: u64
+}
+
+/// Looks a tensor up and counts it.
+priv fn slot(mut found: u64, g: gguf_runner.gguf.Gguf, data: [u8], name: str, rows: u64, cols: u64) -> gguf_runner.quant.Slot fails { gguf_runner.gguf.Error } {
+    let s = g.slot(data, name, rows, cols)?
+    found += 1
+    s
+}
+
+/// The tensor's values, or none if the file doesn't have it and needn't.
+priv fn floats(mut found: u64, g: gguf_runner.gguf.Gguf, data: [u8], name: str, n: u64, needed: bool) -> Vec<f32> fails { gguf_runner.gguf.Error } {
+    if !needed && g.tensor(data, name).is_none() { return [] }
+    let v = g.floats(data, name, n)?
+    found += 1
+    v
+}
+
+priv fn linear(mut found: u64, g: gguf_runner.gguf.Gguf, data: [u8], name: str, rows: u64, cols: u64) -> Linear fails { gguf_runner.gguf.Error } {
+    Linear { w: slot(mut found, g, data, "$name.weight", rows, cols)?, bias: floats(mut found, g, data, "$name.bias", rows, false)? }
+}
+
+/// Finds and checks every tensor. The big ones stay in the file; only the small vectors are copied.
+pub fn Model.load(g: gguf_runner.gguf.Gguf, data: [u8]) -> Model from { data } fails { gguf_runner.gguf.Error } {
+    let c = g.config(data)?
+    let found: u64 = 0
+    let layers: Vec<Layer> = Vec.with_capacity(c.layers)
+    let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
+    // Without one of these the model would still run, and say nonsense.
+    let normed_heads = c.arch is .Qwen3 | .Gemma3
+    let normed_sums = c.arch is .Gemma2 | .Gemma3
+    for l in 0..c.layers {
+        let p = "blk.$l"
+        layers.push(Layer {
+            attn_norm: floats(mut found, g, data, "$p.attn_norm.weight", c.dim, true)?
+            q: linear(mut found, g, data, "$p.attn_q", q, c.dim)?
+            k: linear(mut found, g, data, "$p.attn_k", kv, c.dim)?
+            v: linear(mut found, g, data, "$p.attn_v", kv, c.dim)?
+            o: linear(mut found, g, data, "$p.attn_output", c.dim, q)?
+            q_norm: floats(mut found, g, data, "$p.attn_q_norm.weight", c.head_dim, normed_heads)?
+            k_norm: floats(mut found, g, data, "$p.attn_k_norm.weight", c.head_dim, normed_heads)?
+            attn_post: floats(mut found, g, data, "$p.post_attention_norm.weight", c.dim, normed_sums)?
+            ffn_post: floats(mut found, g, data, "$p.post_ffw_norm.weight", c.dim, normed_sums)?
+            ffn_norm: floats(mut found, g, data, "$p.ffn_norm.weight", c.dim, true)?
+            gate: linear(mut found, g, data, "$p.ffn_gate", c.hidden, c.dim)?
+            up: linear(mut found, g, data, "$p.ffn_up", c.hidden, c.dim)?
+            down: linear(mut found, g, data, "$p.ffn_down", c.dim, c.hidden)?
+        })
+    }
+    let embedding = slot(mut found, g, data, "token_embd.weight", c.vocab, c.dim)?
+    let tied = g.tensor(data, "output.weight").is_none()
+    let head = if tied { Linear { w: embedding, bias: [] } } else { linear(mut found, g, data, "output", c.vocab, c.dim)? }
+    let norm = floats(mut found, g, data, "output_norm.weight", c.dim, true)?
+    // Llama 3.1 and later say by a tensor how much slower each pair turns.
+    let slower = floats(mut found, g, data, "rope_freqs.weight", c.rope_dims / 2, false)?
+    let global = Vec.from_fn(c.rope_dims / 2) { i => speed(c, c.rope_base, i) * c.rope_scale / (if slower.is_empty() { 1.0 } else { slower[i].to_f64() }) }
+    let local = Vec.from_fn(c.rope_dims / 2) { i => if c.local_base == c.rope_base { global[i] } else { speed(c, c.local_base, i) } }
+    let unused = g.tensor_count() - found
+    Model { file: data, embedding, layers: move layers, norm: move norm, head: move head, tied, speeds: [move global, move local], unused, config: move c }
+}
+
+priv fn speed(c: gguf_runner.gguf.Config, base: f64, i: u64) -> f64 { std.f64.exp(-std.f64.ln(base) * (2 * i).to_f64() / c.rope_dims.to_f64()) }
+
+/// Every group of matrices that [[LinearBackend.mul]] is asked for, in the order of a pass.
+pub fn Model.groups(m: Model) -> Vec<Vec<gguf_runner.quant.Slot>> {
+    let out: Vec<Vec<gguf_runner.quant.Slot>> = []
+    for l in m.layers {
+        out.push([l.q.w, l.k.w, l.v.w])
+        out.push([l.o.w])
+        out.push([l.gate.w, l.up.w])
+        out.push([l.down.w])
+    }
+    out.push([m.head.w])
+    out
+}
+
+/// A group's matrices.
+pub fn Model.weights(m: Model, slots: [gguf_runner.quant.Slot]) -> Vec<gguf_runner.quant.Weight> from { m } {
+    let ws: Vec<gguf_runner.quant.Weight> = []
+    for s in slots { ws.push(s.weight(m.file)) }
+    ws
+}
+
+/// Bytes of matrices that one decoded token reads.
+pub fn Model.bytes_per_token(m: Model) -> u64 {
+    let n: u64 = 0
+    for g in m.groups() { for s in g { n += s.len } }
+    n
+}
+
+// --- State -------------------------------------------------------------------------------------
+
+pub struct State {
+    /// Tokens already taken in.
+    pub pos: u64
+    pub context: u64
+    pub format: gguf_runner.kv.Format
+    /// The last token's logits.
+    pub logits: Vec<f32>
+    batch: u64
+    /// One per layer. A windowed layer's holds only its window.
+    caches: Vec<gguf_runner.kv.Cache>
+    /// The batch's own keys and values, until attention has read them.
+    stage: gguf_runner.kv.Cache
+    /// Cosines, then sines, of each token's angles, for [[Model.speeds]].
+    turns: [Vec<f32>; 2]
+    x: Vec<f32>
+    h: Vec<f32>
+    /// Outputs of a group of matrices.
+    wide: Vec<f32>
+    mixed: Vec<f32>
+    delta: Vec<f32>
+    parts: gguf_runner.kv.Parts
+    scratch: gguf_runner.quant.Scratch
+}
+
+/// Bytes a [[State]] takes.
+@derive(Copy)
+pub struct Sizes {
+    pub cache: u64
+    pub buffers: u64
+}
+
+pub fn Sizes.total(s: Sizes) -> u64 { s.cache + s.buffers }
+
+/// Slots in layer `l`'s cache.
+priv fn slots(c: gguf_runner.gguf.Config, l: u64, context: u64) -> u64 { if c.is_local(l) { std.num.min(c.window, context) } else { context } }
+
+/// The most rows of any group of matrices but the last, and the most columns of any.
+priv fn extent(c: gguf_runner.gguf.Config) -> (u64, u64) {
+    let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
+    (std.num.max(std.num.max(q + 2 * kv, 2 * c.hidden), c.dim), std.num.max(std.num.max(q, c.hidden), c.dim))
+}
+
+/// What [[State.new]] would allocate.
+pub fn sizes(c: gguf_runner.gguf.Config, context: u64, batch: u64, format: gguf_runner.kv.Format) -> Sizes {
+    let cache: u64 = 0
+    for l in 0..c.layers { cache += gguf_runner.kv.cache_size(format, c.kv_heads, slots(c, l, context), c.head_dim) }
+    let (rows, cols) = extent(c)
+    let floats = c.vocab + batch * (3 * c.dim + 2 * rows + cols + 2 * c.rope_dims)
+    let stage = gguf_runner.kv.cache_size(format, c.kv_heads, batch, c.head_dim)
+    // Two quantized copies of an input, with their scales and sums.
+    Sizes { cache, buffers: 4 * floats + stage + gguf_runner.kv.parts_size(batch, c.heads, c.kv_heads, c.head_dim) + batch * (cols + 256) * 5 / 2 }
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+/// Room for `context` tokens, taken in up to `batch` at a time.
+pub fn State.new(m: Model, context: u64, batch: u64, format: gguf_runner.kv.Format) -> State requires context > 0 && batch > 0 {
+    let c = m.config
+    let (rows, cols) = extent(c)
+    State {
+        pos: 0
+        context
+        format
+        logits: zeros(c.vocab)
+        batch
+        caches: Vec.from_fn(c.layers) { l => gguf_runner.kv.Cache.new(format, c.kv_heads, slots(c, l, context), c.head_dim) }
+        stage: gguf_runner.kv.Cache.new(format, c.kv_heads, batch, c.head_dim)
+        turns: [zeros(batch * c.rope_dims), zeros(batch * c.rope_dims)]
+        x: zeros(batch * c.dim)
+        h: zeros(batch * c.dim)
+        wide: zeros(batch * rows)
+        mixed: zeros(batch * cols)
+        delta: zeros(batch * c.dim)
+        parts: gguf_runner.kv.Parts.new(batch, c.heads, c.kv_heads, c.head_dim)
+        scratch: gguf_runner.quant.Scratch.new(batch, cols, rows)
+    }
+}
+
+/// Forgets the conversation, and keeps the memory.
+pub fn State.clear(mut s: State) { s.pos = 0 }
+
+/// Tokens there is still room for.
+pub fn State.room(s: State) -> u64 { s.context - s.pos }
+
+/// Bytes of key/value cache.
+pub fn State.cache_size(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.caches { n += c.size() }
+    n
+}
+
+// --- Forward -----------------------------------------------------------------------------------
+
+/// Takes in `tokens` after whatever came before, and leaves the last one's logits in `s.logits`.
+pub fn forward(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    if tokens.len() > s.room() { fail Error.ContextFull { pos: s.pos, more: tokens.len() } }
+    for t in tokens { if t.to_u64() >= m.config.vocab { fail Error.BadToken { token: t } } }
+    let dim = m.config.dim
+    let done: u64 = 0
+    let n: u64 = 0
+    while done < tokens.len() {
+        n = std.num.min(tokens.len() - done, s.batch)
+        for t in 0..n {
+            m.embedding.weight(m.file).row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[done + t].to_u64())
+            if m.config.embed_scale != 1.0 { for i in t * dim..(t + 1) * dim { s.x[i] *= m.config.embed_scale } }
+        }
+        s.set_turns(m, n)
+        for l in 0..m.layers.len() {
+            attention(mut s, m, l, n)?
+            mlp(mut s, m, l, n)?
+        }
+        done += n
+        s.pos += n
+    }
+    if n == 0 { return }
+    let _ = std.slice.copy_from(mut s.h[0..dim], s.x[(n - 1) * dim..n * dim])
+    rms_scale(mut s.h[0..dim], m.norm, m.config.norm_eps)
+    LinearBackend.mul(mut s.logits, [m.head.w.weight(m.file)], s.h[0..dim], 1, mut s.scratch)?
+    add_bias(mut s.logits, m.head.bias)
+}
+
+/// Works out how far each pair of a head turns at the next `n` positions.
+priv fn State.set_turns(mut s: State, m: Model, n: u64) {
+    let half = m.config.rope_dims / 2
+    for which in 0..(if m.config.local_base == m.config.rope_base { 1u64 } else { 2 }) {
+        for t in 0..n {
+            for i in 0..half {
+                let (sin, cos) = std.f64.sin_cos((s.pos + t).to_f64() * m.speeds[which][i])
+                s.turns[which][2 * t * half + i] = cos.to_f32()
+                s.turns[which][(2 * t + 1) * half + i] = sin.to_f32()
+            }
+        }
+    }
+}
+
+/// `h = norm(x)` for each of the `n` tokens.
+priv fn State.normalize(mut s: State, m: Model, norm: Vec<f32>, n: u64) {
+    let dim = m.config.dim
+    let _ = std.slice.copy_from(mut s.h[0..n * dim], s.x[0..n * dim])
+    for t in 0..n { rms_scale(mut s.h[t * dim..(t + 1) * dim], norm, m.config.norm_eps) }
+}
+
+/// `x += norm(delta + bias)`, with whichever of the two there is.
+priv fn State.settle(mut s: State, m: Model, bias: Vec<f32>, norm: Vec<f32>, n: u64) {
+    let dim = m.config.dim
+    for t in 0..n {
+        let (from, to) = (t * dim, (t + 1) * dim)
+        add_bias(mut s.delta[from..to], bias)
+        if !norm.is_empty() { rms_scale(mut s.delta[from..to], norm, m.config.norm_eps) }
+        add(mut s.x[from..to], s.delta[from..to])
+    }
+}
+
+priv fn attention(mut s: State, m: Model, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let w = m.layers[l]
+    let d = c.head_dim
+    let (q, kv) = (c.heads * d, c.kv_heads * d)
+    s.normalize(m, w.attn_norm, n)
+    LinearBackend.mul(mut s.wide[0..n * (q + 2 * kv)], [w.q.w.weight(m.file), w.k.w.weight(m.file), w.v.w.weight(m.file)], s.h[0..n * c.dim], n, mut s.scratch)?
+    let local = c.is_local(l)
+    let which: u64 = if local && c.local_base != c.rope_base { 1 } else { 0 }
+    let split = c.arch.half_split()
+    for t in 0..n {
+        let turn = s.turns[which].view_of()[t * c.rope_dims..(t + 1) * c.rope_dims]
+        add_bias(mut s.wide[t * q..(t + 1) * q], w.q.bias)
+        for h in 0..c.heads {
+            let from = t * q + h * d
+            if !w.q_norm.is_empty() { rms_scale(mut s.wide[from..from + d], w.q_norm, c.norm_eps) }
+            rotate(mut s.wide[from..from + d], turn, split)
+        }
+        let (keys, values) = (n * q + t * kv, n * (q + kv) + t * kv)
+        add_bias(mut s.wide[keys..keys + kv], w.k.bias)
+        add_bias(mut s.wide[values..values + kv], w.v.bias)
+        for h in 0..c.kv_heads {
+            let (k, v) = (keys + h * d, values + h * d)
+            if !w.k_norm.is_empty() { rms_scale(mut s.wide[k..k + d], w.k_norm, c.norm_eps) }
+            rotate(mut s.wide[k..k + d], turn, split)
+            s.stage.put(h, t, s.wide[k..k + d], s.wide[v..v + d])
+        }
+    }
+    let rule = gguf_runner.kv.Rule { sharpness: c.sharpness, cap: c.score_cap, window: if local { c.window } else { std.u64.MAX } }
+    gguf_runner.kv.attend(mut s.mixed[0..n * q], mut s.parts, s.wide[0..n * q], c.heads, s.caches[l], s.stage, s.pos, rule)
+    s.caches[l].commit(s.stage, s.pos, n)
+    LinearBackend.mul(mut s.delta[0..n * c.dim], [w.o.w.weight(m.file)], s.mixed[0..n * q], n, mut s.scratch)?
+    s.settle(m, w.o.bias, w.attn_post, n)
+}
+
+priv fn mlp(mut s: State, m: Model, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let w = m.layers[l]
+    let all = n * c.hidden
+    s.normalize(m, w.ffn_norm, n)
+    LinearBackend.mul(mut s.wide[0..2 * all], [w.gate.w.weight(m.file), w.up.w.weight(m.file)], s.h[0..n * c.dim], n, mut s.scratch)?
+    for t in 0..n {
+        add_bias(mut s.wide[t * c.hidden..(t + 1) * c.hidden], w.gate.bias)
+        add_bias(mut s.wide[all + t * c.hidden..all + (t + 1) * c.hidden], w.up.bias)
+    }
+    let wide = s.wide.view_of()
+    let gelu = c.arch.is_gemma()
+    std.tasks.par_for_chunks_mut(mut s.mixed[0..all], if n < 4 { all } else { c.hidden }) { i, mut part =>
+        let at = i * c.hidden
+        gated(mut part, wide[at..at + part.len()], wide[all + at..all + at + part.len()], gelu)
+    }
+    LinearBackend.mul(mut s.delta[0..n * c.dim], [w.down.w.weight(m.file)], s.mixed[0..all], n, mut s.scratch)?
+    s.settle(m, w.down.bias, w.ffn_post, n)
+}
+
+// --- Vectors -----------------------------------------------------------------------------------
+
+/// `x *= w / sqrt(mean(x^2) + eps)`
+@overflow(wrap)
+priv fn rms_scale(mut x: [f32], w: [f32], eps: f32) requires x.len() == w.len() && x.len() > 0 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = std.simd.f32x8.load_slice(x, i)
+        sum = std.simd.f32x8.fma(v, v, sum)
+        i += 8
+    }
+    let total = gguf_runner.quant.sum8(sum)
+    while i < x.len() {
+        total += x[i] * x[i]
+        i += 1
+    }
+    let inv = 1.0 / std.f32.sqrt(total / x.len().to_f32() + eps)
+    for j in 0..x.len() { x[j] *= inv * w[j] }
+}
+
+@overflow(wrap)
+priv fn add(mut x: [f32], y: [f32]) requires x.len() == y.len() { for i in 0..x.len() { x[i] += y[i] } }
+
+/// An empty bias adds nothing.
+priv fn add_bias(mut x: [f32], b: Vec<f32>) { if !b.is_empty() { add(mut x, b) } }
+
+/// Turns each pair of a head by its angle. `turn` holds the cosines, then the sines. Pairs are elements `i` and
+/// `i + n / 2` if `split`, otherwise neighbours. What lies past the turning part stays.
+@overflow(wrap)
+priv fn rotate(mut x: [f32], turn: [f32], split: bool) requires turn.len() <= x.len() && turn.len() % 2 == 0 {
+    let half = turn.len() / 2
+    for i in 0..half {
+        let (a, b) = if split { (i, i + half) } else { (2 * i, 2 * i + 1) }
+        let (u, v, cos, sin) = (x[a], x[b], turn[i], turn[half + i])
+        x[a] = u * cos - v * sin
+        x[b] = u * sin + v * cos
+    }
+}
+
+/// `silu(gate) up`, or with `gelu`, its tanh form in place of `silu`.
+@overflow(wrap)
+priv fn gated(mut out: [f32], gate: [f32], up: [f32], gelu: bool) requires out.len() == gate.len() && out.len() == up.len() {
+    if gelu {
+        for i in 0..out.len() {
+            let x = gate[i]
+            // (1 + tanh(z)) / 2 is a sigmoid of 2 z.
+            out[i] = x * up[i] / (1.0 + gguf_runner.kv.exp(-1.595_769_1 * (x + 0.044_715 * x * x * x)))
+        }
+    } else {
+        for i in 0..out.len() { out[i] = gate[i] * up[i] / (1.0 + gguf_runner.kv.exp(-gate[i])) }
+    }
+}
+
+// --- The definition, for the checks ------------------------------------------------------------
+
+/// The last token's logits, computed the plain way: the whole sequence at once through every layer, in `f64`, with
+/// no caches, batches or tables. Only the attention's keys and values are rounded, to the 16 bits the cache holds.
+pub fn Model.reference(m: Model, tokens: [u32]) -> Vec<f64> {
+    let c = m.config
+    let x: Vec<Vec<f64>> = []
+    for t in tokens { x.push([v * c.embed_scale.to_f64() for v in m.embedding.weight(m.file).row_f64(t.to_u64())]) }
+    for l in 0..c.layers {
+        let w = m.layers[l]
+        let mixed = m.reference_attention(x, l)
+        for t in 0..x.len() {
+            let y = m.apply(w.o, mixed[t])
+            if !w.attn_post.is_empty() { y = normed(y, w.attn_post, c.norm_eps) }
+            for i in 0..c.dim { x[t][i] += y[i] }
+            let h = normed(x[t], w.ffn_norm, c.norm_eps)
+            let (gate, up) = (m.apply(w.gate, h), m.apply(w.up, h))
+            for i in 0..c.hidden {
+                let g = gate[i]
+                let bent = if c.arch.is_gemma() { 0.5 * g * (1.0 + std.f64.tanh(std.f64.sqrt(2.0 / std.f64.PI) * (g + 0.044715 * g * g * g))) } else { g / (1.0 + std.f64.exp(-g)) }
+                up[i] *= bent
+            }
+            let z = m.apply(w.down, up)
+            if !w.ffn_post.is_empty() { z = normed(z, w.ffn_post, c.norm_eps) }
+            for i in 0..c.dim { x[t][i] += z[i] }
+        }
+    }
+    m.apply(m.head, normed(x[x.len() - 1], m.norm, c.norm_eps))
+}
+
+priv fn Model.reference_attention(m: Model, x: Vec<Vec<f64>>, l: u64) -> Vec<Vec<f64>> {
+    let c = m.config
+    let w = m.layers[l]
+    let d = c.head_dim
+    let (q, k, v): (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>) = ([], [], [])
+    for t in 0..x.len() {
+        let h = normed(x[t], w.attn_norm, c.norm_eps)
+        q.push(m.placed(m.apply(w.q, h), w.q_norm, l, t))
+        k.push([e.to_f32().to_f16().to_f32().to_f64() for e in m.placed(m.apply(w.k, h), w.k_norm, l, t)])
+        v.push([e.to_f32().to_f16().to_f32().to_f64() for e in m.apply(w.v, h)])
+    }
+    let out: Vec<Vec<f64>> = []
+    for t in 0..x.len() {
+        let row: Vec<f64> = Vec.filled(c.heads * d, 0.0)
+        for h in 0..c.heads {
+            let from = h / (c.heads / c.kv_heads) * d
+            let first = if c.is_local(l) && t + 1 > c.window { t + 1 - c.window } else { 0 }
+            let sum: f64 = 0.0
+            for p in first..t + 1 {
+                let dot: f64 = 0.0
+                for i in 0..d { dot += q[t][h * d + i] * k[p][from + i] }
+                dot *= c.sharpness.to_f64()
+                if c.score_cap > 0.0 { dot = c.score_cap.to_f64() * std.f64.tanh(dot / c.score_cap.to_f64()) }
+                let e = std.f64.exp(dot)
+                sum += e
+                for i in 0..d { row[h * d + i] += e * v[p][from + i] }
+            }
+            for i in 0..d { row[h * d + i] /= sum }
+        }
+        out.push(move row)
+    }
+    out
+}
+
+/// Queries or keys, normalized by head if there is a norm and turned to position `t`.
+priv fn Model.placed(m: Model, x: Vec<f64>, norm: Vec<f32>, l: u64, t: u64) -> Vec<f64> {
+    let c = m.config
+    let (d, half) = (c.head_dim, c.rope_dims / 2)
+    let out: Vec<f64> = []
+    for h in 0..x.len() / d {
+        let e = Vec.from_fn(d) { i => x[h * d + i] }
+        if !norm.is_empty() { e = normed(e, norm, c.norm_eps) }
+        let y = e.clone()
+        for i in 0..half {
+            let angle = t.to_f64() * m.speeds[if c.is_local(l) { 1 } else { 0 }][i]
+            let (a, b) = if c.arch.half_split() { (i, i + half) } else { (2 * i, 2 * i + 1) }
+            y[a] = e[a] * std.f64.cos(angle) - e[b] * std.f64.sin(angle)
+            y[b] = e[a] * std.f64.sin(angle) + e[b] * std.f64.cos(angle)
+        }
+        for v in y { out.push(v) }
+    }
+    out
+}
+
+/// `w x + bias`
+priv fn Model.apply(m: Model, w: Linear, x: Vec<f64>) -> Vec<f64> {
+    let a = w.w.weight(m.file)
+    Vec.from_fn(a.rows) { r =>
+        let row = a.row_f64(r)
+        let s: f64 = if w.bias.is_empty() { 0.0 } else { w.bias[r].to_f64() }
+        for i in 0..x.len() { s += row[i] * x[i] }
+        s
+    }
+}
+
+priv fn normed(x: Vec<f64>, w: Vec<f32>, eps: f32) -> Vec<f64> {
+    let sum: f64 = 0.0
+    for v in x { sum += v * v }
+    let inv = 1.0 / std.f64.sqrt(sum / x.len().to_f64() + eps.to_f64())
+    Vec.from_fn(x.len()) { i => x[i] * inv * w[i].to_f64() }
+}
+
+// --- Tiny models -------------------------------------------------------------------------------
+
+/// The shape and the formats of a [[tiny_file]].
+@derive(Copy)
+pub struct Tiny {
+    pub arch: gguf_runner.gguf.Arch
+    /// Most matrices, and the ones that `Q4_K_M` files keep finer: values, the MLP's last, the output.
+    pub coarse: gguf_runner.quant.Form
+    pub fine: gguf_runner.quant.Form
+    pub heads: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub qkv_bias: bool = false
+    pub tied: bool = false
+    pub rope_freqs: bool = false
+    pub window: u64 = 0
+}
+
+pub const TINY_DIM: u64 = 256
+pub const TINY_HIDDEN: u64 = 512
+pub const TINY_VOCAB: u64 = 288
+const TINY_LAYERS: u64 = 3
+
+/// Qwen 3: heads wider than their share of the width, and norms over queries and keys.
+pub fn tiny_qwen3() -> Tiny { Tiny { arch: .Qwen3, coarse: .Q4_K, fine: .Q6_K, heads: 4, kv_heads: 2, head_dim: 128 } }
+/// Qwen 2.5: biases, and the embedding as its output matrix.
+pub fn tiny_qwen2() -> Tiny { Tiny { arch: .Qwen2, coarse: .Q4_K, fine: .Q4_K, heads: 4, kv_heads: 2, head_dim: 64, qkv_bias: true, tied: true } }
+/// Llama 3.1: neighbours turn together, some of them slower.
+pub fn tiny_llama() -> Tiny { Tiny { arch: .Llama, coarse: .Q4_0, fine: .Q8_0, heads: 4, kv_heads: 1, head_dim: 64, rope_freqs: true } }
+pub fn tiny_mistral() -> Tiny { Tiny { arch: .Mistral, coarse: .Q5_K, fine: .Q6_K, heads: 4, kv_heads: 4, head_dim: 64, window: 5 } }
+pub fn tiny_gemma() -> Tiny { Tiny { arch: .Gemma, coarse: .Q8_0, fine: .Q8_0, heads: 2, kv_heads: 1, head_dim: 128, tied: true } }
+pub fn tiny_gemma2() -> Tiny { Tiny { arch: .Gemma2, coarse: .Q4_K, fine: .Q6_K, heads: 4, kv_heads: 2, head_dim: 64, tied: true, window: 4 } }
+pub fn tiny_gemma3() -> Tiny { Tiny { arch: .Gemma3, coarse: .Q8_0, fine: .Q8_0, heads: 4, kv_heads: 1, head_dim: 64, tied: true, window: 4 } }
+
+struct Filler {
+    file: gguf_runner.gguf.Builder
+    seed: u64
+}
+
+priv fn Filler.put(mut b: Filler, name: str, f: gguf_runner.quant.Form, rows: u64, cols: u64, size: f32) {
+    let bytes = gguf_runner.quant.random_matrix(f, rows, cols, size, mut b.seed)
+    if rows == 1 { b.file.tensor(name, [cols], f.code(), bytes) } else { b.file.tensor(name, [cols, rows], f.code(), bytes) }
+}
+
+/// Values between half of `size` and `size`, as norms' weights are never near zero.
+priv fn Filler.norm(mut b: Filler, name: str, n: u64, size: f32) {
+    let bytes: Vec<u8> = []
+    for v in gguf_runner.quant.random_floats(mut b.seed, n, size / 4.0) { bytes.push_u32_le((v + size * 0.75).to_bits()) }
+    b.file.tensor(name, [n], 0, bytes)
+}
+
+/// A whole GGUF file, vocabulary included, with random weights. Its three layers have the structure and the tensor
+/// names of the real models.
+pub fn tiny_file(t: Tiny) -> Vec<u8> {
+    let b = Filler { file: gguf_runner.gguf.Builder.new(3), seed: 77 }
+    let p = t.arch.name()
+    b.file.string("general.architecture", p)
+    b.file.string("general.name", "tiny $p")
+    for (key, n) in [
+        ("block_count", TINY_LAYERS), ("embedding_length", TINY_DIM), ("feed_forward_length", TINY_HIDDEN), ("context_length", 512), ("attention.head_count", t.heads),
+        ("attention.head_count_kv", t.kv_heads), ("attention.key_length", t.head_dim), ("attention.value_length", t.head_dim), ("rope.dimension_count", t.head_dim),
+    ] { b.file.uint32("$p.$key", n.to_u32()) }
+    if t.window > 0 { b.file.uint32("$p.attention.sliding_window", t.window.to_u32()) }
+    b.file.float32("$p.attention.layer_norm_rms_epsilon", 0.00001)
+    b.file.float32("$p.rope.freq_base", if t.arch.half_split() { 1000000.0 } else { 10000.0 })
+    gguf_runner.tokenizer.write_bpe(mut b.file, if t.arch.half_split() { "qwen2" } else { "llama-bpe" }, ["<|im_start|>", "<|im_end|>"])
+    b.file.uint32("tokenizer.ggml.eos_token_id", 1)
+    let (q, kv) = (t.heads * t.head_dim, t.kv_heads * t.head_dim)
+    // A row of the embedding has a mean square of about 1 in each family, after Gemma's own scaling.
+    b.put("token_embd.weight", t.coarse, TINY_VOCAB, TINY_DIM, if t.arch.is_gemma() { 0.1 } else { 1.0 })
+    if !t.tied { b.put("output.weight", t.fine, TINY_VOCAB, TINY_DIM, 0.3) }
+    b.norm("output_norm.weight", TINY_DIM, 1.5)
+    if t.rope_freqs {
+        let bytes: Vec<u8> = []
+        for i in 0..t.head_dim / 2 { bytes.push_u32_le((if i < t.head_dim / 4 { 1.0f32 } else { 8.0 }).to_bits()) }
+        b.file.tensor("rope_freqs.weight", [t.head_dim / 2], 0, bytes)
+    }
+    for l in 0..TINY_LAYERS {
+        b.norm("blk.$l.attn_norm.weight", TINY_DIM, 1.5)
+        b.put("blk.$l.attn_q.weight", t.coarse, q, TINY_DIM, 0.2)
+        b.put("blk.$l.attn_k.weight", t.coarse, kv, TINY_DIM, 0.2)
+        b.put("blk.$l.attn_v.weight", t.fine, kv, TINY_DIM, 0.2)
+        b.put("blk.$l.attn_output.weight", t.coarse, TINY_DIM, q, 0.1)
+        if t.qkv_bias {
+            b.put("blk.$l.attn_q.bias", .F32, 1, q, 0.5)
+            b.put("blk.$l.attn_k.bias", .F32, 1, kv, 0.5)
+            b.put("blk.$l.attn_v.bias", .F32, 1, kv, 0.5)
+        }
+        if t.arch is .Qwen3 | .Gemma3 {
+            b.norm("blk.$l.attn_q_norm.weight", t.head_dim, 1.5)
+            b.norm("blk.$l.attn_k_norm.weight", t.head_dim, 1.5)
+        }
+        if t.arch is .Gemma2 | .Gemma3 {
+            b.norm("blk.$l.post_attention_norm.weight", TINY_DIM, 1.0)
+            b.norm("blk.$l.post_ffw_norm.weight", TINY_DIM, 1.0)
+        }
+        b.norm("blk.$l.ffn_norm.weight", TINY_DIM, 1.5)
+        b.put("blk.$l.ffn_gate.weight", t.coarse, TINY_HIDDEN, TINY_DIM, 0.2)
+        b.put("blk.$l.ffn_up.weight", t.coarse, TINY_HIDDEN, TINY_DIM, 0.2)
+        b.put("blk.$l.ffn_down.weight", t.fine, TINY_DIM, TINY_HIDDEN, 0.1)
+    }
+    b.file.finish()
+}
+
+/// The logits after `tokens`, fed `step` at a time with room for `batch`.
+pub fn Model.run(m: Model, tokens: [u32], batch: u64, step: u64, format: gguf_runner.kv.Format) -> Vec<f32> needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let s = State.new(m, 32, batch, format)
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(step, tokens.len() - at)
+        forward(mut s, m, tokens[at..at + n])?
+        at += n
+    }
+    s.logits.clone()
+}
+
+/// The largest difference, relative to the largest value.
+pub fn spread(a: [f32], b: [f32]) -> f64 requires a.len() == b.len() {
+    let peak: f64 = 0.0
+    let worst: f64 = 0.0
+    for i in 0..a.len() {
+        peak = std.num.max(peak, a[i].to_f64().abs())
+        worst = std.num.max(worst, (a[i] - b[i]).to_f64().abs())
+    }
+    worst / peak
+}
+
+pub const TOKENS: [u32; 11] = [1, 5, 9, 47, 2, 2, 230, 141, 17, 8, 0]
+
+/// What [[errors]] found. All are relative to the largest logit.
+@derive(Copy)
+pub struct Errors {
+    /// With exact products: whether the engine's structure is the definition's.
+    pub structure: f64
+    /// With the SIMD kernels, whose activations have 8 bits: the worse of tokens one at a time and all at once.
+    pub kernels: f64
+    /// Tokens one at a time against by threes, with exact products. (With 8-bit activations the least difference in
+    /// rounding can tip a code over to the next one, and models this small and random magnify that to a percent.)
+    pub batching: f64
+    /// An 8-bit cache against the 16-bit one.
+    pub q8_cache: f64
+}
+
+/// The most that is fine.
+pub fn Errors.ok(e: Errors) -> bool { e.structure < 1.0e-4 && e.kernels < 0.05 && e.batching < 2.0e-5 && e.q8_cache < 0.05 }
+
+/// Compares a tiny model's logits with [[Model.reference]].
+pub fn errors(t: Tiny) -> Errors needs { std.tasks.Tasks } fails { gguf_runner.gguf.Error, Error, BackendError } {
+    let d = tiny_file(t)
+    let m = Model.load(gguf_runner.gguf.parse(d)?, d)?
+    let want = [v.to_f32() for v in m.reference(TOKENS)]
+    let (exact, batching) = provide { LinearBackend.Reference } {
+        let four = m.run(TOKENS, 4, 4, .F16)?
+        let apart = spread(four, m.run(TOKENS, 1, 1, .F16)?)
+        (four, std.num.max(apart, spread(four, m.run(TOKENS, 5, 3, .F16)?)))
+    }
+    provide { LinearBackend.CpuPool } {
+        let one = m.run(TOKENS, 1, 1, .F16)?
+        let all = m.run(TOKENS, 11, 11, .F16)?
+        Errors { structure: spread(want, exact), kernels: std.num.max(spread(want, one), spread(want, all)), batching, q8_cache: spread(all, m.run(TOKENS, 11, 11, .Q8)?) }
+    }
+}
+
+/// Heap allocations in the passes over two prompts and eight decoded tokens. Must be 0.
+pub fn Model.allocations(m: Model, format: gguf_runner.kv.Format) -> u64 needs { std.tasks.Tasks, LinearBackend } fails { Error, BackendError } {
+    let s = State.new(m, 64, 8, format)
+    let before = std.perf.heap_allocs()
+    for _ in 0..2u64 { forward(mut s, m, TOKENS)? }
+    for t in 0..8u32 { forward(mut s, m, [t])? }
+    std.perf.heap_allocs() - before
+}
+
+/// [[Model.allocations]] of a tiny model.
+pub fn count_allocations(t: Tiny, format: gguf_runner.kv.Format) -> u64 needs { std.tasks.Tasks, LinearBackend } fails { gguf_runner.gguf.Error, Error, BackendError } {
+    let d = tiny_file(t)
+    Model.load(gguf_runner.gguf.parse(d)?, d)?.allocations(format)?
+}

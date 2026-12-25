@@ -1,0 +1,368 @@
+/// `blood_infer.exe`: one command line and one OpenAI-compatible server for every model this repository
+/// can run. It finds the models, starts the right engine for each, and passes its words on as they come.
+namespace blood_infer
+
+const USAGE: str = "usage: blood_infer.exe list [--models-dir DIR]
+       blood_infer.exe run --model ID|PATH --prompt TEXT [engine options]
+       blood_infer.exe serve [--host 127.0.0.1] [--port 8080] [--default-model ID] [--warm] [--ui-dir DIR]
+                             [engine options]
+       blood_infer.exe --self-test
+
+list shows the models, which engine runs each, and what is ready to run them.
+run writes the reply to stdout as it is made, and the engine's notes to stderr.
+serve shows the chat page at GET /, and answers GET /health, GET /v1/models,
+POST /v1/chat/completions and POST /v1/completions.
+Ctrl+C stops it, along with any engine it started.
+
+Engine options: --max-tokens N, --temp T, --top-p P, --top-k K, --seed N, --backend cpu|gpu|hybrid|tri,
+--ctx N, --kv-quant f16|q8, --fp16, --loops 1..4, --speculate, --no-think, --strength low|medium|high|xhigh.
+For run, an option that the model's engine doesn't have is an error. For serve they are defaults, which
+requests can override and engines without the option ignore.
+
+--models-dir DIR is where models are looked for. The default is the repository's own models directory.
+--warm keeps an engine with a chat mode loaded between requests, so that a conversation goes on from its
+cache. Only one engine is ever loaded: another model, or a request it can't serve, replaces it. Such an engine
+reads messages of one line, so a message with line breaks starts a new engine. The model's own replies may have
+them; if they have to be read again, the breaks become spaces.
+--ui-dir DIR is where the chat page's index.html is. The default is the repository's web_ui directory. Without
+the page, GET / answers as GET /health does.
+--no-memory-check starts engines even if memory looks too short.
+"
+
+@derive(Show)
+struct BadUsage { why: str }
+
+/// Something that went wrong outside the command line.
+struct Failure { why: str }
+
+@derive(Copy, Eq)
+enum Command { List, Run, Serve, SelfTest }
+
+struct Options {
+    command: Command
+    models_dir: str = ""
+    ui_dir: str = ""
+    model: str = ""
+    prompt: str = ""
+    host: str = "127.0.0.1"
+    port: u16 = 8080
+    warm: bool = false
+    check_memory: bool = true
+    params: blood_infer.openai.Params = blood_infer.openai.Params {}
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    if args.is_empty() { fail BadUsage { why: "nothing to do" } }
+    let command: Command = match args[0] {
+        "list" => .List
+        "run" => .Run
+        "serve" => .Serve
+        "--self-test" | "self-test" => .SelfTest
+        _ => fail BadUsage { why: "unknown command '${args[0]}'" }
+    }
+    let o = Options { command }
+    let i: u64 = 1
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        let flag = true
+        match name {
+            "--warm" => { o.warm = true }
+            "--no-memory-check" => { o.check_memory = false }
+            "--speculate" => { o.params.speculate = true }
+            "--fp16" => { o.params.fp16 = .Some(true) }
+            "--no-think" => { o.params.no_think = true }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--models-dir" => { o.models_dir = slashed(value) }
+            "--ui-dir" => { o.ui_dir = slashed(value) }
+            "--model" | "--default-model" => { o.model = slashed(value) }
+            "--prompt" => { o.prompt = value.clone() }
+            "--host" => { o.host = value.clone() }
+            "--port" => {
+                let n = parse_count(value)?
+                if n > 65535 { fail BadUsage { why: "ports end at 65535" } }
+                o.port = n.to_u16()
+            }
+            "--max-tokens" => { o.params.max_tokens = .Some(parse_count(value)?) }
+            "--ctx" => { o.params.ctx = .Some(parse_count(value)?) }
+            "--loops" => { o.params.loops = .Some(parse_count(value)?) }
+            "--top-k" => { o.params.top_k = .Some(parse_count(value)?) }
+            "--seed" => { o.params.seed = .Some(parse_count(value)?) }
+            "--temp" => { o.params.temperature = .Some(parse_real(value, 100.0)?) }
+            "--top-p" => { o.params.top_p = .Some(parse_real(value, 1.0)?) }
+            "--backend" => { o.params.backend = choice(name, value, blood_infer.openai.BACKENDS)? }
+            "--kv-quant" => { o.params.kv_quant = choice(name, value, blood_infer.openai.KV_QUANTS)? }
+            "--strength" => { o.params.effort = choice(name, value, ["low", "medium", "high", "xhigh"])? }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    if command == .Run && (o.model.is_empty() || o.prompt.is_empty()) { fail BadUsage { why: "run needs --model and --prompt" } }
+    if o.params.max_tokens == .Some(0) { fail BadUsage { why: "--max-tokens starts at 1" } }
+    o
+}
+
+priv fn parse_count(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } } }
+
+/// A number from 0 to `most`.
+priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
+    let x = std.num.parse_f64(text) catch { _ => fail BadUsage { why: "bad number '$text'" } }
+    if !(x >= 0.0 && x <= most) { fail BadUsage { why: "'$text' isn't between 0 and $most" } }
+    x
+}
+
+priv fn choice(name: str, value: str, choices: [str]) -> str fails { BadUsage } {
+    for c in choices { if c == value { return value.clone() } }
+    fail BadUsage { why: "$name can't be '$value'" }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks, blood_infer.win32_proc.Kernel32, blood_infer.win32_net.Winsock } {
+        try {
+            if !args.is_empty() && args[0] == "--mock-engine" { return blood_infer.mock.run(args.slice(1, args.len()))? }
+            let o = parse_args(args)?
+            let exe = slashed(std.sys.Process.self_path()?)
+            let home = std.path.parent(exe) ?? "."
+            match o.command {
+                .SelfTest => blood_infer.selftest.run(exe, blood_infer.registry.find_page(homes(home)) ?? "")?
+                .List => list(o, home)?
+                .Run => {
+                    share_dsp(home)
+                    run(o, home)?
+                }
+                .Serve => {
+                    share_dsp(home)
+                    serve(o, home)?
+                }
+            }
+        } catch {
+            BadUsage { why } => {
+                std.sys.Stdio.eprintln("blood_infer: $why\n$USAGE")
+                2
+            }
+            Failure { why } => report(why)
+            blood_infer.openai.Refusal { why, .. } => report(why)
+            blood_infer.win32_proc.Error { op, code } => report("$op failed with $code")
+            blood_infer.win32_net.Error { op, code } => report("$op failed with $code")
+            std.sys.IoError { path, kind } => report("$path: $kind")
+        }
+    }
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood_infer: $what")
+    1
+}
+
+/// A Windows path with the slashes that `std.path` splits at. Windows takes either kind.
+priv fn slashed(path: str) -> str { path.replace("\\", "/") }
+
+/// Where engines and the chat page are looked for: from this program's directory, then from the current one.
+priv fn homes(home: str) -> Vec<str> { [home.clone(), "."] }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The NPU's libraries, for its vector units and its matrix unit, and where each is built.
+const DSP: [(str, str); 2] = [("libblood_htp_v73.so", "../dsp/build"), ("libblood_hmx_v73.so", "../dsp_hmx/build")]
+
+/// The directories of the NPU code that has been built.
+priv fn dsp_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (_, place) in DSP {
+        let dir = std.path.normalize(std.path.join(home, place))
+        if exists(dir) { out.push(dir) }
+    }
+    out
+}
+
+/// Tells the engines where the NPU code is. A path the user has set comes first.
+priv fn share_dsp(home: str) needs { std.sys.Fs, std.sys.Env, blood_infer.win32_proc.Kernel32 } {
+    let dirs = dsp_dirs(home)
+    if dirs.is_empty() { return }
+    // The NPU driver joins these to file names itself, so it gets Windows' own kind of path.
+    let ours = std.text.join(dirs, ";").replace("/", "\\")
+    let set = std.sys.Env.var("ADSP_LIBRARY_PATH") ?? ""
+    // Without it only the NPU is out of reach, and the engine says so.
+    let _ = try blood_infer.win32_proc.set_env("ADSP_LIBRARY_PATH", if set.is_empty() { ours } else { "$set;$ours" })
+}
+
+priv fn models_dir(o: Options, home: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if !o.models_dir.is_empty() {
+        if !exists(o.models_dir) { fail Failure { why: "there is no directory ${o.models_dir}" } }
+        return o.models_dir.clone()
+    }
+    let .Some(dir) = blood_infer.registry.default_dir(home) else { fail Failure { why: "no models directory found; give --models-dir" } }
+    dir
+}
+
+// --- list --------------------------------------------------------------------------------------
+
+priv fn list(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError, Failure } {
+    let dir = models_dir(o, home)?
+    let models = blood_infer.registry.discover(dir, homes(home))?
+    let out = "Models in $dir\n\n"
+    let rows: Vec<Vec<str>> = [["ID", "ENGINE", "FAMILY", "QUANT", "SIZE", "CAN DO"]]
+    for m in models {
+        let size = "${std.text.fmt_f64_fixed(m.size.to_f64() / 1.0e9, 2)} GB"
+        let engine = if m.engine.is_some() { m.kind.name() } else { "${m.kind.name()} (none)" }
+        rows.push([m.id.clone(), engine, m.family.clone(), m.quant.clone(), size, m.abilities()])
+    }
+    let widths = std.text.column_widths(rows)
+    for r in rows { std.text.push_row(mut out, r, widths) }
+    if models.is_empty() { out.push("(none)\n") }
+
+    out.push("\nReady\n")
+    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf] {
+        let name = kind.program()
+        let found = blood_infer.registry.locate(homes(home), name)
+        out.push(line("$name.exe", if found is .Some(e) { .Some(e.exe.clone()) } else { .None }))
+    }
+    let windows = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    let vulkan = std.path.join(windows, "System32/vulkan-1.dll")
+    out.push(line("GPU (Vulkan loader)", if exists(vulkan) { .Some(std.path.normalize(vulkan)) } else { .None }))
+    for (name, place) in DSP {
+        let skel = std.path.normalize(std.path.join(std.path.join(home, place), name))
+        out.push(line("NPU ($name)", if exists(skel) { .Some(skel) } else { .None }))
+    }
+    let mem = blood_infer.win32_proc.memory()
+    out.push("\nMemory: ${std.text.fmt_f64_fixed(mem.available().to_f64() / 1.0e9, 1)} GB free of ${std.text.fmt_f64_fixed(mem.total.to_f64() / 1.0e9, 1)} GB\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+priv fn line(what: str, path: Option<str>) -> str {
+    let s = if path.is_some() { "  yes  " } else { "  no   " }
+    std.text.push_pad_end(mut s, what, 27, std.text.Char(32))
+    s.push(path ?? "")
+    "${s.trim_end()}\n"
+}
+
+// --- run ---------------------------------------------------------------------------------------
+
+priv fn run(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, blood_infer.win32_proc.Kernel32 }
+    fails { std.sys.IoError, Failure, blood_infer.openai.Refusal, blood_infer.win32_proc.Error }
+{
+    let m = choose(o, home)?
+    let .Some(engine) = m.engine else { fail Failure { why: "${m.id} needs ${m.kind.program()}.exe, which was not found" } }
+    let usage = blood_infer.runner.usage_of(engine)?
+    if !blood_infer.runner.takes_prompts(usage) { fail Failure { why: "${engine.exe} has no --prompt option yet" } }
+    let args = blood_infer.runner.arguments(m, usage, o.params, blood_infer.openai.Params {})?
+    if o.params.no_think && !args.contains("--no-think") { std.sys.Stdio.eprintln("blood_infer: ${m.kind.name()} has no --no-think; ignoring it") }
+    let free = blood_infer.win32_proc.memory().available()
+    if o.check_memory && free > 0 && free < m.size {
+        fail Failure { why: "${m.id} is ${m.size / 1_000_000} MB and only ${free / 1_000_000} MB of memory is free; --no-memory-check tries anyway" }
+    }
+    args.push("--prompt")
+    args.push(o.prompt.clone())
+    let w = blood_infer.runner.Worker.start(engine, args, false) catch {
+        e => {
+            if e.code == 206 { fail Failure { why: "the prompt is too long for a Windows command line" } }
+            fail e
+        }
+    }
+    let done = try pass_on(mut w)
+    let code = if done.is_ok() { w.exit_code() } else { 1 }
+    w.end()
+    done?
+    std.num.min(code, 255).to_u8()
+}
+
+/// The model by id, or by path.
+priv fn choose(o: Options, home: str) -> blood_infer.registry.Model needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    if blood_infer.registry.at_path(o.model, homes(home)) is .Some(m) { return m.clone() }
+    let dir = models_dir(o, home)?
+    let models = blood_infer.registry.discover(dir, homes(home))?
+    let .Some(i) = blood_infer.registry.find(models, o.model) else { fail Failure { why: "there is no model '${o.model}' in $dir; try: blood_infer.exe list" } }
+    models[i].clone()
+}
+
+/// Copies the engine's stdout and stderr to this program's, as they come.
+priv fn pass_on(mut w: blood_infer.runner.Worker) needs { std.sys.Stdio, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        out.clear()
+        let step = w.step(mut out)
+        if !out.is_empty() { std.sys.Stdio.write_out(out)? }
+        if !w.notes.is_empty() {
+            std.sys.Stdio.write_err_bytes(w.notes)?
+            w.notes.clear()
+        }
+        if step == .Done { return }
+        if step == .Idle { blood_infer.win32_proc.sleep_ms(1) }
+    }
+}
+
+// --- serve -------------------------------------------------------------------------------------
+
+/// Tokens to generate for requests that don't say.
+const DEFAULT_TOKENS: u64 = 512
+
+priv fn serve(o: Options, home: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, blood_infer.win32_proc.Kernel32, blood_infer.win32_net.Winsock }
+    fails { std.sys.IoError, Failure, blood_infer.win32_net.Error }
+{
+    let .Some(ip) = blood_infer.win32_net.parse_host(o.host) else { fail Failure { why: "'${o.host}' isn't an IPv4 address" } }
+    let dir = models_dir(o, home)?
+    let models = blood_infer.registry.discover(dir, homes(home))?
+    let page = blood_infer.registry.find_page(homes(home)) ?? ""
+    if !o.ui_dir.is_empty() {
+        page = std.path.join(o.ui_dir, "index.html")
+        if !exists(page) { fail Failure { why: "there is no $page" } }
+    }
+    let preset: Option<u64> = .None
+    if !o.model.is_empty() {
+        preset = blood_infer.registry.find(models, o.model)
+        if preset.is_none() { fail Failure { why: "there is no model '${o.model}' in $dir" } }
+    } else {
+        // The smallest that can run starts soonest.
+        for i in 0..models.len() {
+            if models[i].engine.is_none() { continue }
+            if preset is .Some(j) && models[j].size <= models[i].size { continue }
+            preset = .Some(i)
+        }
+    }
+    let d = o.params.clone()
+    if d.max_tokens.is_none() { d.max_tokens = .Some(DEFAULT_TOKENS) }
+    let started = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let app = blood_infer.server.App { models: move models, default_model: preset, defaults: move d, warm: o.warm, check_memory: o.check_memory, started, page }
+
+    let session = blood_infer.win32_net.Session.open()?
+    defer blood_infer.win32_net.Session.close(move session)
+    let l = blood_infer.win32_net.TcpListener.bind(ip, o.port) catch {
+        e => {
+            if e.code == blood_infer.win32_net.ADDRESS_IN_USE || e.code == 10013 { fail Failure { why: "port ${o.port} is taken" } }
+            fail e
+        }
+    }
+    defer blood_infer.win32_net.TcpListener.close(move l)
+    // Watched before the address is announced, so that whoever reads it can already stop the server.
+    let signals = std.sys.Signals.open([.Int, .Term, .Quit, .Hup])?
+    defer std.sys.Signals.close(move signals)?
+    std.sys.Stdio.eprintln("listening on http://${o.host}:${l.port()} with ${app.models.len()} models")
+    for m in app.models { std.sys.Stdio.eprintln("  ${m.id}: ${if m.engine.is_some() { m.kind.name() } else { "no engine" }}") }
+    if app.default_model is .Some(i) { std.sys.Stdio.eprintln("default model: ${app.models[i].id}. Ctrl+C stops") }
+    if !app.page.is_empty() { std.sys.Stdio.eprintln("chat page: http://${o.host}:${l.port()}/ from ${app.page}") }
+    if ip & 0xff != 127 { std.sys.Stdio.eprintln("warning: anyone who can reach this address can use the models; there is no password") }
+
+    let live = blood_infer.server.Live.new()
+    let slot = blood_infer.server.new_slot()
+    let board = blood_infer.server.new_board()
+    let door = l.acceptor()
+    scope {
+        let threads: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..blood_infer.server.THREADS { threads.push_linear(fork { blood_infer.server.work(app, door, slot, board, live) }) }
+        while (std.sys.Signals.wait(signals, .Some(200_000_000)) ?? .None).is_none() {}
+        std.sys.Stdio.eprintln("stopping")
+        live.stop()
+        for t in move threads { t.join_ok() }
+    }
+    blood_infer.server.close(move slot, move board)
+    std.sys.Stdio.eprintln("stopped")
+    0
+}

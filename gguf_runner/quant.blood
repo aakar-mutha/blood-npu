@@ -1,0 +1,942 @@
+/// Matrix-vector products over GGUF's own row formats, read straight from the mapped file.
+///
+/// Activations are quantized on the fly to `i8` and meet the weights in `SDOT`. The K-quants take them as
+/// ggml's `Q8_K`, 256 values to a scale with the sums of every 16, so that a whole block stays in integers;
+/// the older formats take 32 values to a scale, as `Q8_0`. A batch reads each row of weights once for four
+/// activations, so a prompt costs far fewer trips to memory than its tokens would one by one.
+namespace gguf_runner.quant
+
+/// Values of one `Q8_0`-style block, and of one K-quant block.
+pub const BLOCK: u64 = 32
+pub const K_BLOCK: u64 = 256
+
+/// Bytes of a block.
+///
+/// `Q8_0`: an `f16` scale, then 32 `i8`.
+const Q8: u64 = 34
+/// `Q4_0`: an `f16` scale, then elements `j` and `j + 16` in the low and high halves of byte `j`, plus 8.
+const Q4: u64 = 18
+/// `Q4_1`: an `f16` scale and an `f16` minimum, then the codes.
+const Q4M: u64 = 20
+/// `Q5_0`: a scale, 32 fifth bits, then the low four as in `Q4_0`, plus 16. `Q5_1` has a minimum instead.
+const Q5: u64 = 22
+const Q5M: u64 = 24
+/// `Q4_K`: `f16` scales for the scales and for the minimums, eight 6-bit scales and eight 6-bit minimums
+/// packed in 12 bytes, then 128 bytes of codes from 0 to 15.
+const K4: u64 = 144
+/// `Q5_K`: the same with 32 bytes of fifth bits before the codes.
+const K5: u64 = 176
+/// `Q6_K`: 128 bytes of low halves, 64 of top bit pairs, sixteen `i8` scales, an `f16` scale for them.
+const K6: u64 = 210
+
+@derive(Copy, Eq, Show)
+pub enum Form { F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K }
+
+pub const FORMS: [Form; 11] = [.F32, .F16, .BF16, .Q8_0, .Q4_0, .Q4_1, .Q5_0, .Q5_1, .Q4_K, .Q5_K, .Q6_K]
+
+/// Values per block, which a row's width must be a multiple of.
+pub fn Form.block(f: Form) -> u64 {
+    match f {
+        .F32 | .F16 | .BF16 => 1
+        .Q8_0 | .Q4_0 | .Q4_1 | .Q5_0 | .Q5_1 => BLOCK
+        .Q4_K | .Q5_K | .Q6_K => K_BLOCK
+    }
+}
+
+/// Bytes per block.
+pub fn Form.block_bytes(f: Form) -> u64 {
+    match f {
+        .F32 => 4
+        .F16 | .BF16 => 2
+        .Q8_0 => Q8
+        .Q4_0 => Q4
+        .Q4_1 => Q4M
+        .Q5_0 => Q5
+        .Q5_1 => Q5M
+        .Q4_K => K4
+        .Q5_K => K5
+        .Q6_K => K6
+    }
+}
+
+pub fn Form.row_bytes(f: Form, cols: u64) -> u64 { cols / f.block() * f.block_bytes() }
+
+/// ggml's code for the type.
+pub fn Form.code(f: Form) -> u32 {
+    match f {
+        .F32 => 0
+        .F16 => 1
+        .Q4_0 => 2
+        .Q4_1 => 3
+        .Q5_0 => 6
+        .Q5_1 => 7
+        .Q8_0 => 8
+        .Q4_K => 12
+        .Q5_K => 13
+        .Q6_K => 14
+        .BF16 => 30
+    }
+}
+
+pub fn Form.name(f: Form) -> str { gguf_runner.gguf.bare("$f") }
+
+/// Whether the format multiplies `Q8_K` activations.
+pub fn Form.is_k(f: Form) -> bool { f.block() == K_BLOCK }
+
+/// Whether the format multiplies activations with a scale per 32.
+priv fn Form.is_small(f: Form) -> bool { f.block() == BLOCK }
+
+/// Where a matrix lies in the file, checked to fit.
+@derive(Copy)
+pub struct Slot {
+    pub form: Form
+    pub rows: u64
+    pub cols: u64
+    pub at: u64
+    pub len: u64
+}
+
+pub fn Slot.weight(s: Slot, data: [u8]) -> Weight from { data } {
+    Weight { form: s.form, rows: s.rows, cols: s.cols, data: data[s.at..s.at + s.len] }
+}
+
+/// A matrix in the file, row after row.
+@derive(Copy)
+pub struct Weight {
+    pub form: Form
+    pub rows: u64
+    pub cols: u64
+    pub data: [u8]
+}
+
+/// The matrix's shape, as if a file held nothing else.
+pub fn Weight.slot(w: Weight) -> Slot { Slot { form: w.form, rows: w.rows, cols: w.cols, at: 0, len: w.data.len() } }
+
+pub fn Weight.row(w: Weight, r: u64) -> [u8] {
+    let n = w.form.row_bytes(w.cols)
+    w.data[r * n..(r + 1) * n]
+}
+
+// A large program is compiled in units, and a helper that lands in another unit than its caller stays a call even with
+// `@inline(always)`. Inside a block's loop that costs up to half the speed, so what runs there leans on as few
+// helpers as it can. Building with `--lto thin` inlines the rest.
+
+@inline(always) @overflow(wrap)
+priv fn half_at(b: [u8], at: u64) -> f32 { std.f16.from_bits(b[at].to_u16() | (b[at + 1].to_u16() << 8)).to_f32() }
+
+// --- Decoding ----------------------------------------------------------------------------------
+
+/// Scale and minimum of sub-block `j` of a `Q4_K` or `Q5_K` block, 6 bits each, as ggml's quantizer packs
+/// them: the first four take the low bits of bytes 0 to 3 and 4 to 7, and the last four borrow the top bits.
+@overflow(wrap)
+priv fn k_scale(b: [u8], j: u64) -> (u32, u32) {
+    let s = b[4..16]
+    if j < 4 { return ((s[j] & 63).to_u32(), (s[j + 4] & 63).to_u32()) }
+    ((s[j + 4] & 15).to_u32() | ((s[j - 4] >> 6).to_u32() << 4), (s[j + 4] >> 4).to_u32() | ((s[j] >> 6).to_u32() << 4))
+}
+
+/// Element `e` of a block's code, before scales. This is the format's definition, one element at a time; the
+/// kernels below are checked against it.
+@overflow(wrap)
+pub fn code_at(f: Form, b: [u8], e: u64) -> i32 {
+    match f {
+        .Q8_0 => b[2 + e].to_i8().to_i32()
+        .Q4_0 => nibble(b[2 + e % 16], e / 16) - 8
+        .Q4_1 => nibble(b[4 + e % 16], e / 16)
+        .Q5_0 => (nibble(b[6 + e % 16], e / 16) | bit(b[2 + e / 8], e % 8)) - 16
+        .Q5_1 => nibble(b[8 + e % 16], e / 16) | bit(b[4 + e / 8], e % 8)
+        .Q4_K => nibble(b[16 + e / 64 * 32 + e % 32], e / 32 % 2)
+        .Q5_K => nibble(b[48 + e / 64 * 32 + e % 32], e / 32 % 2) | bit(b[16 + e % 32], e / 32)
+        .Q6_K => (nibble(b[e / 128 * 64 + e % 64], e / 64 % 2) | ((b[128 + e / 128 * 32 + e % 32] >> (e / 32 % 4 * 2).to_u8()).to_i32() & 3) << 4) - 32
+        .F32 | .F16 | .BF16 => 0
+    }
+}
+
+@overflow(wrap)
+priv fn nibble(x: u8, high: u64) -> i32 { if high == 0 { (x & 15).to_i32() } else { (x >> 4).to_i32() } }
+
+/// Bit `n` of `x`, worth 16.
+@overflow(wrap)
+priv fn bit(x: u8, n: u64) -> i32 { ((x >> n.to_u8()) & 1).to_i32() << 4 }
+
+/// The factor and the offset of element `e`'s code.
+priv fn scale_of(f: Form, b: [u8], e: u64) -> (f32, f32) {
+    match f {
+        .Q8_0 | .Q4_0 | .Q5_0 => (half_at(b, 0), 0.0)
+        .Q4_1 | .Q5_1 => (half_at(b, 0), half_at(b, 2))
+        .Q4_K | .Q5_K => {
+            let (s, m) = k_scale(b, e / 32)
+            (half_at(b, 0) * s.to_f32(), 0.0 - half_at(b, 2) * m.to_f32())
+        }
+        .Q6_K => (half_at(b, 208) * b[192 + e / 16].to_i8().to_f32(), 0.0)
+        .F32 | .F16 | .BF16 => (1.0, 0.0)
+    }
+}
+
+@inline(always)
+priv fn float_at(f: Form, row: [u8], i: u64) -> f32 {
+    match f {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, 4 * i))
+        .F16 => half_at(row, 2 * i)
+        _ => std.f32.from_bits(std.bytes.load_u16_le(row, 2 * i).to_u32() << 16)
+    }
+}
+
+/// Writes row `r` as floats.
+@overflow(wrap)
+pub fn Weight.row_floats(w: Weight, mut out: [f32], r: u64) requires out.len() == w.cols {
+    let b = w.row(r)
+    let (n, size) = (w.form.block(), w.form.block_bytes())
+    if n == 1 {
+        for i in 0..out.len() { out[i] = float_at(w.form, b, i) }
+        return
+    }
+    for i in 0..out.len() / n {
+        let k = b[i * size..(i + 1) * size]
+        for from in 0..n / 16 {
+            // No format's scale changes within 16 values.
+            let (scale, base) = scale_of(w.form, k, from * 16)
+            for e in from * 16..from * 16 + 16 { out[i * n + e] = code_at(w.form, k, e).to_f32() * scale + base }
+        }
+    }
+}
+
+// --- Activations -------------------------------------------------------------------------------
+
+/// One quantized vector, and the vector itself for the float formats.
+@derive(Copy)
+pub struct Act {
+    pub x: [f32]
+    /// `i8` values with a scale per 32, and the sum of each 32.
+    pub q: [u8]
+    pub scale: [f32]
+    pub sum: [i32]
+    /// `Q8_K`: `i8` values with a scale per 256, and the sum of each 16.
+    pub kq: [u8]
+    pub kd: [f32]
+    pub bsums: [i16]
+}
+
+/// Owned storage for the quantized part of an [[Act]].
+pub struct ActBuf {
+    q: Vec<u8>
+    scale: Vec<f32>
+    sum: Vec<i32>
+    kq: Vec<u8>
+    kd: Vec<f32>
+    bsums: Vec<i16>
+}
+
+/// Room for `cols` values.
+pub fn ActBuf.new(cols: u64) -> ActBuf {
+    let (small, big) = ((cols + BLOCK - 1) / BLOCK, (cols + K_BLOCK - 1) / K_BLOCK)
+    ActBuf {
+        q: Vec.zeroed_u8(small * BLOCK)
+        scale: Vec.filled(small, 0.0)
+        sum: Vec.filled(small, 0)
+        kq: Vec.zeroed_u8(big * K_BLOCK)
+        kd: Vec.filled(big, 0.0)
+        bsums: Vec.filled(big * 16, 0)
+    }
+}
+
+/// Quantizes `x` for the formats that need it: with a scale per 32, per 256, or both. A tail shorter than a
+/// block is left out, since no matrix of such a width has a format that would read it.
+@overflow(wrap)
+pub fn ActBuf.fill(mut a: ActBuf, x: [f32], small: bool, big: bool) {
+    if small {
+        for b in 0..x.len() / BLOCK {
+            let src = x[b * BLOCK..(b + 1) * BLOCK]
+            let (scale, inv) = scale_for(peak_abs(src))
+            a.scale[b] = scale
+            a.sum[b] = quantize(mut a.q[b * BLOCK..(b + 1) * BLOCK], src, inv)
+        }
+    }
+    if big {
+        for b in 0..x.len() / K_BLOCK {
+            let at = b * K_BLOCK
+            a.kd[b] = fill_k(mut a.kq[at..at + K_BLOCK], mut a.bsums[b * 16..b * 16 + 16], x[at..at + K_BLOCK])
+        }
+    }
+}
+
+/// One `Q8_K` block: writes the values and the sums, and returns the scale.
+@overflow(wrap)
+priv fn fill_k(mut q: [u8], mut bsums: [i16], x: [f32]) -> f32 requires q.len() == 256 && bsums.len() == 16 && x.len() == 256 {
+    let peak: f32 = 0.0
+    for i in 0..8u64 { peak = std.f32.max(peak, peak_abs(x[i * 32..i * 32 + 32])) }
+    let (scale, inv) = scale_for(peak)
+    for i in 0..8u64 { let _ = quantize(mut q[i * 32..i * 32 + 32], x[i * 32..i * 32 + 32], inv) }
+    for i in 0..16u64 {
+        let s: i32 = 0
+        for j in 0..16u64 { s += q[i * 16 + j].to_i8().to_i32() }
+        bsums[i] = s.to_i16()
+    }
+    scale
+}
+
+/// The scale that takes `peak` to 127, and its inverse. A block of zeros, or one too small to divide by,
+/// quantizes to zero.
+@inline(always)
+priv fn scale_for(peak: f32) -> (f32, f32) { if peak > 1.0e-30 { (peak / 127.0, 127.0 / peak) } else { (0.0, 0.0) } }
+
+pub fn ActBuf.act(a: ActBuf, x: [f32]) -> Act {
+    let (small, big) = (x.len() / BLOCK, x.len() / K_BLOCK)
+    Act {
+        x
+        q: a.q.view_of()[0..small * BLOCK]
+        scale: a.scale.view_of()[0..small]
+        sum: a.sum.view_of()[0..small]
+        kq: a.kq.view_of()[0..big * K_BLOCK]
+        kd: a.kd.view_of()[0..big]
+        bsums: a.bsums.view_of()[0..big * 16]
+    }
+}
+
+/// Rounds to nearest, ties to even, and returns the sum. For `|x| <= 127`, adding 1.5 * 2^23 leaves the
+/// integer in the low mantissa bits.
+@inline @overflow(wrap)
+priv fn quantize(mut q: [u8], x: [f32], inv: f32) -> i32 requires q.len() == 32 && x.len() == 32 {
+    for i in 0..32u64 { q[i] = (x[i] * inv + 12_582_912.0).to_bits().to_u8() }
+    let s: i32 = 0
+    for i in 0..32u64 { s += q[i].to_i8().to_i32() }
+    s
+}
+
+@inline @overflow(wrap)
+priv fn peak_abs(x: [f32]) -> f32 requires x.len() == 32 {
+    let m = std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, 0))
+    let i: u64 = 8
+    while i < 32 {
+        m = std.simd.f32x8.max(m, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i)))
+        i += 8
+    }
+    std.simd.f32x8.reduce_max(m)
+}
+
+// --- Row kernels -------------------------------------------------------------------------------
+//
+// Each format unpacks a stretch of codes into four or two registers once, and then every activation meets
+// them. A batch adds in the same order as a single vector, so both give the very same bits.
+
+/// The lanes added in pairs. `reduce_add` adds them strictly one after another, which costs several times the latency.
+@inline(always)
+pub fn sum4(v: simd<f32, 4>) -> f32 {
+    let a = v.to_array()
+    (a[0] + a[1]) + (a[2] + a[3])
+}
+
+@inline(always)
+pub fn sum8(v: simd<f32, 8>) -> f32 {
+    let a = v.to_array()
+    ((a[0] + a[4]) + (a[1] + a[5])) + ((a[2] + a[6]) + (a[3] + a[7]))
+}
+
+/// 32 codes of a small block, with its factor and offset.
+@derive(Copy)
+priv struct Small {
+    lo: simd<i8, 16>
+    hi: simd<i8, 16>
+    scale: f32
+    base: f32
+}
+
+// Unpacking a block. Codes with an implied offset stay unsigned, and the offset joins the minimum.
+
+@inline(always) @overflow(wrap)
+priv fn small8(b: [u8]) -> Small { Small { lo: std.simd.i8x16.load(b, 2), hi: std.simd.i8x16.load(b, 18), scale: half_at(b, 0), base: 0.0 } }
+
+/// `Q4_0`, or `Q4_1` if it `has_min`.
+@inline(always) @overflow(wrap)
+priv fn small4(b: [u8], has_min: bool) -> Small {
+    let two = std.simd.i8x16.load(b, if has_min { 4 } else { 2 })
+    let low = std.simd.i8x16.splat(15)
+    let scale = half_at(b, 0)
+    Small { lo: two & low, hi: (two >> std.simd.i8x16.splat(4)) & low, scale, base: if has_min { half_at(b, 2) } else { -8.0 * scale } }
+}
+
+/// `Q5_0`, or `Q5_1` if it `has_min`.
+@inline(always) @overflow(wrap)
+priv fn small5(b: [u8], has_min: bool) -> Small {
+    let at: u64 = if has_min { 4 } else { 2 }
+    let two = std.simd.i8x16.load(b, at + 4)
+    let (low, four, one) = (std.simd.i8x16.splat(15), std.simd.i8x16.splat(4), std.simd.i8x16.splat(1))
+    // The fifth bits, each as 16 or 0 in a lane of its own.
+    let by = std.simd.i8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7])
+    let (x, y, z, w) = (b[at].to_i8(), b[at + 1].to_i8(), b[at + 2].to_i8(), b[at + 3].to_i8())
+    let first = std.simd.i8x16.from_array([x, x, x, x, x, x, x, x, y, y, y, y, y, y, y, y])
+    let last = std.simd.i8x16.from_array([z, z, z, z, z, z, z, z, w, w, w, w, w, w, w, w])
+    let scale = half_at(b, 0)
+    Small { lo: (two & low) | (((first >> by) & one) << four), hi: ((two >> four) & low) | (((last >> by) & one) << four), scale, base: if has_min { half_at(b, 2) } else { -16.0 * scale } }
+}
+
+@inline(always) @overflow(wrap)
+priv fn small_step(acc: simd<f32, 4>, w: Small, a: Act, i: u64) -> simd<f32, 4> {
+    let q = a.q[i * BLOCK..i * BLOCK + BLOCK]
+    let s = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), w.lo, std.simd.i8x16.load(q, 0))
+    std.simd.f32x4.fma(std.simd.i8x16.sdot(s, w.hi, std.simd.i8x16.load(q, 16)).to_f32(), std.simd.f32x4.splat(w.scale * a.scale[i]), acc)
+}
+
+/// What the block's offset adds.
+@inline(always) @overflow(wrap)
+priv fn small_base(f: Form, acc: f32, w: Small, a: Act, i: u64) -> f32 {
+    if f == .Q8_0 { acc } else { std.f32.fma(a.sum[i].to_f32(), w.base * a.scale[i], acc) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn small_dot(f: Form, row: [u8], a: Act) -> f32 {
+    let size = f.block_bytes()
+    let s = std.simd.f32x4.splat(0.0)
+    let m: f32 = 0.0
+    for i in 0..a.scale.len() {
+        let k = row[i * size..i * size + size]
+        let w = match f { .Q8_0 => small8(k), .Q4_0 => small4(k, false), .Q4_1 => small4(k, true), .Q5_0 => small5(k, false), _ => small5(k, true) }
+        s = small_step(s, w, a, i)
+        m = small_base(f, m, w, a, i)
+    }
+    sum4(s) + m
+}
+
+@inline(always) @overflow(wrap)
+priv fn small_dot_x4(f: Form, mut out: [f32], row: [u8], a: Act, b: Act, c: Act, d: Act) requires out.len() == 4 {
+    let size = f.block_bytes()
+    let s0 = std.simd.f32x4.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let m: [f32; 4] = [0.0; 4]
+    for i in 0..a.scale.len() {
+        let k = row[i * size..i * size + size]
+        let w = match f { .Q8_0 => small8(k), .Q4_0 => small4(k, false), .Q4_1 => small4(k, true), .Q5_0 => small5(k, false), _ => small5(k, true) }
+        s0 = small_step(s0, w, a, i)
+        s1 = small_step(s1, w, b, i)
+        s2 = small_step(s2, w, c, i)
+        s3 = small_step(s3, w, d, i)
+        m[0] = small_base(f, m[0], w, a, i)
+        m[1] = small_base(f, m[1], w, b, i)
+        m[2] = small_base(f, m[2], w, c, i)
+        m[3] = small_base(f, m[3], w, d, i)
+    }
+    out[0] = sum4(s0) + m[0]
+    out[1] = sum4(s1) + m[1]
+    out[2] = sum4(s2) + m[2]
+    out[3] = sum4(s3) + m[3]
+}
+
+/// 64 codes of a K-quant block and the integer scale of each 16.
+@derive(Copy)
+priv struct Quarter {
+    c0: simd<i8, 16>
+    c1: simd<i8, 16>
+    c2: simd<i8, 16>
+    c3: simd<i8, 16>
+}
+
+/// The scales and the minimums of a `Q4_K` or `Q5_K` block, a byte each. See [[k_scale]].
+@inline(always) @overflow(wrap)
+pub fn k_scales(b: [u8]) -> (u64, u64) {
+    let (x, y, z) = (std.bytes.load_u32_le(b, 4), std.bytes.load_u32_le(b, 8), std.bytes.load_u32_le(b, 12))
+    let scales = (x & 0x3f3f_3f3f).to_u64() | ((z & 0x0f0f_0f0f) | (((x >> 6) & 0x0303_0303) << 4)).to_u64() << 32
+    let mins = (y & 0x3f3f_3f3f).to_u64() | (((z >> 4) & 0x0f0f_0f0f) | (((y >> 6) & 0x0303_0303) << 4)).to_u64() << 32
+    (scales, mins)
+}
+
+/// Codes `64 * p..` of a `Q4_K` block.
+@inline(always) @overflow(wrap)
+priv fn k4_codes(b: [u8], p: u64) -> Quarter {
+    let (low, four) = (std.simd.i8x16.splat(15), std.simd.i8x16.splat(4))
+    let (x, y) = (std.simd.i8x16.load(b, 16 + p * 32), std.simd.i8x16.load(b, 32 + p * 32))
+    Quarter { c0: x & low, c1: y & low, c2: (x >> four) & low, c3: (y >> four) & low }
+}
+
+@inline(always) @overflow(wrap)
+priv fn k5_codes(b: [u8], p: u64) -> Quarter {
+    let (low, four) = (std.simd.i8x16.splat(15), std.simd.i8x16.splat(4))
+    let (x, y) = (std.simd.i8x16.load(b, 48 + p * 32), std.simd.i8x16.load(b, 64 + p * 32))
+    let (h, k) = (std.simd.i8x16.load(b, 16), std.simd.i8x16.load(b, 32))
+    let one = std.simd.i8x16.splat(1)
+    let (by, next) = (std.simd.i8x16.splat((2 * p).to_i8()), std.simd.i8x16.splat((2 * p + 1).to_i8()))
+    Quarter {
+        c0: (x & low) | (((h >> by) & one) << four)
+        c1: (y & low) | (((k >> by) & one) << four)
+        c2: ((x >> four) & low) | (((h >> next) & one) << four)
+        c3: ((y >> four) & low) | (((k >> next) & one) << four)
+    }
+}
+
+/// With the 32 that `Q6_K` codes are above their value taken off.
+@inline(always) @overflow(wrap)
+priv fn k6_codes(b: [u8], p: u64) -> Quarter {
+    let (low, four) = (std.simd.i8x16.splat(15), std.simd.i8x16.splat(4))
+    let at = p / 2 * 64
+    let half = std.simd.i8x16.splat((p % 2 * 4).to_i8())
+    let (x0, x1) = (std.simd.i8x16.load(b, at) >> half, std.simd.i8x16.load(b, at + 16) >> half)
+    let (x2, x3) = (std.simd.i8x16.load(b, at + 32) >> half, std.simd.i8x16.load(b, at + 48) >> half)
+    let (h, k) = (std.simd.i8x16.load(b, 128 + p / 2 * 32) >> half, std.simd.i8x16.load(b, 144 + p / 2 * 32) >> half)
+    let (three, two, mid) = (std.simd.i8x16.splat(3), std.simd.i8x16.splat(2), std.simd.i8x16.splat(32))
+    Quarter {
+        c0: ((x0 & low) | ((h & three) << four)) - mid
+        c1: ((x1 & low) | ((k & three) << four)) - mid
+        c2: ((x2 & low) | (((h >> two) & three) << four)) - mid
+        c3: ((x3 & low) | (((k >> two) & three) << four)) - mid
+    }
+}
+
+/// Adds 64 products times their integer scales. The largest sum of a block, 63 * 127 * 32 * 256, fits.
+@inline(always) @overflow(wrap)
+priv fn k_step(f: Form, sum: simd<i32, 4>, w: Quarter, b: [u8], scales: u64, q: [u8], p: u64) -> simd<i32, 4> {
+    let zero = std.simd.i32x4.splat(0)
+    let at = p * 64
+    if f == .Q6_K {
+        let s0 = std.simd.i8x16.sdot(zero, w.c0, std.simd.i8x16.load(q, at)) * std.simd.i32x4.splat(b[192 + p * 4].to_i8().to_i32())
+        let s1 = std.simd.i8x16.sdot(zero, w.c1, std.simd.i8x16.load(q, at + 16)) * std.simd.i32x4.splat(b[193 + p * 4].to_i8().to_i32())
+        let s2 = std.simd.i8x16.sdot(zero, w.c2, std.simd.i8x16.load(q, at + 32)) * std.simd.i32x4.splat(b[194 + p * 4].to_i8().to_i32())
+        let s3 = std.simd.i8x16.sdot(zero, w.c3, std.simd.i8x16.load(q, at + 48)) * std.simd.i32x4.splat(b[195 + p * 4].to_i8().to_i32())
+        return sum + ((s0 + s1) + (s2 + s3))
+    }
+    let s = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, w.c0, std.simd.i8x16.load(q, at)), w.c1, std.simd.i8x16.load(q, at + 16))
+    let t = std.simd.i8x16.sdot(std.simd.i8x16.sdot(zero, w.c2, std.simd.i8x16.load(q, at + 32)), w.c3, std.simd.i8x16.load(q, at + 48))
+    let k0 = std.simd.i32x4.splat(((scales >> (16 * p)) & 255).to_i32())
+    let k1 = std.simd.i32x4.splat(((scales >> (16 * p + 8)) & 255).to_i32())
+    sum + (s * k0 + t * k1)
+}
+
+/// The eight minimums times the sums of the 32 activations each covers.
+@inline(always) @overflow(wrap)
+priv fn k_least(mins: u64, bsums: [i16]) -> i32 requires bsums.len() == 16 {
+    let s: i32 = 0
+    for j in 0..8u64 { s += ((mins >> (8 * j)) & 255).to_i32() * (bsums[2 * j].to_i32() + bsums[2 * j + 1].to_i32()) }
+    s
+}
+
+@inline(always)
+priv fn k_factor(f: Form, b: [u8]) -> f32 { half_at(b, if f == .Q6_K { 208 } else { 0 }) }
+
+@inline(always) @overflow(wrap)
+priv fn k_dot(f: Form, row: [u8], a: Act) -> f32 {
+    let size = f.block_bytes()
+    let acc = std.simd.f32x4.splat(0.0)
+    let less: f32 = 0.0
+    for i in 0..a.kd.len() {
+        let b = row[i * size..i * size + size]
+        let q = a.kq[i * K_BLOCK..(i + 1) * K_BLOCK]
+        let (scales, mins) = if f == .Q6_K { (0u64, 0u64) } else { k_scales(b) }
+        let s = std.simd.i32x4.splat(0)
+        for p in 0..4u64 {
+            let codes = match f { .Q4_K => k4_codes(b, p), .Q5_K => k5_codes(b, p), _ => k6_codes(b, p) }
+            s = k_step(f, s, codes, b, scales, q, p)
+        }
+        acc = std.simd.f32x4.fma(s.to_f32(), std.simd.f32x4.splat(k_factor(f, b) * a.kd[i]), acc)
+        if f != .Q6_K { less = std.f32.fma(k_least(mins, a.bsums[i * 16..i * 16 + 16]).to_f32(), half_at(b, 2) * a.kd[i], less) }
+    }
+    sum4(acc) - less
+}
+
+@inline(always) @overflow(wrap)
+priv fn k_dot_x4(f: Form, mut out: [f32], row: [u8], a: Act, b: Act, c: Act, d: Act) requires out.len() == 4 {
+    let size = f.block_bytes()
+    let f0 = std.simd.f32x4.splat(0.0)
+    let f1 = f0
+    let f2 = f0
+    let f3 = f0
+    let less: [f32; 4] = [0.0; 4]
+    for i in 0..a.kd.len() {
+        let w = row[i * size..i * size + size]
+        let at = i * K_BLOCK
+        let (qa, qb, qc, qd) = (a.kq[at..at + K_BLOCK], b.kq[at..at + K_BLOCK], c.kq[at..at + K_BLOCK], d.kq[at..at + K_BLOCK])
+        let (scales, mins) = if f == .Q6_K { (0u64, 0u64) } else { k_scales(w) }
+        let s0 = std.simd.i32x4.splat(0)
+        let s1 = s0
+        let s2 = s0
+        let s3 = s0
+        for p in 0..4u64 {
+            let codes = match f { .Q4_K => k4_codes(w, p), .Q5_K => k5_codes(w, p), _ => k6_codes(w, p) }
+            s0 = k_step(f, s0, codes, w, scales, qa, p)
+            s1 = k_step(f, s1, codes, w, scales, qb, p)
+            s2 = k_step(f, s2, codes, w, scales, qc, p)
+            s3 = k_step(f, s3, codes, w, scales, qd, p)
+        }
+        let scale = k_factor(f, w)
+        f0 = std.simd.f32x4.fma(s0.to_f32(), std.simd.f32x4.splat(scale * a.kd[i]), f0)
+        f1 = std.simd.f32x4.fma(s1.to_f32(), std.simd.f32x4.splat(scale * b.kd[i]), f1)
+        f2 = std.simd.f32x4.fma(s2.to_f32(), std.simd.f32x4.splat(scale * c.kd[i]), f2)
+        f3 = std.simd.f32x4.fma(s3.to_f32(), std.simd.f32x4.splat(scale * d.kd[i]), f3)
+        if f != .Q6_K {
+            let m = half_at(w, 2)
+            let g = i * 16
+            less[0] = std.f32.fma(k_least(mins, a.bsums[g..g + 16]).to_f32(), m * a.kd[i], less[0])
+            less[1] = std.f32.fma(k_least(mins, b.bsums[g..g + 16]).to_f32(), m * b.kd[i], less[1])
+            less[2] = std.f32.fma(k_least(mins, c.bsums[g..g + 16]).to_f32(), m * c.kd[i], less[2])
+            less[3] = std.f32.fma(k_least(mins, d.bsums[g..g + 16]).to_f32(), m * d.kd[i], less[3])
+        }
+    }
+    out[0] = sum4(f0) - less[0]
+    out[1] = sum4(f1) - less[1]
+    out[2] = sum4(f2) - less[2]
+    out[3] = sum4(f3) - less[3]
+}
+
+/// The float formats, against the unquantized vector.
+@inline(always) @overflow(wrap)
+priv fn dot_float(form: Form, row: [u8], x: [f32]) -> f32 {
+    let lanes: [f32; 8] = [0.0; 8]
+    let whole = x.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        for l in 0..8u64 { lanes[l] = std.f32.fma(float_at(form, row, i + l), x[i + l], lanes[l]) }
+        i += 8
+    }
+    let s: f32 = 0.0
+    for l in lanes { s += l }
+    while i < x.len() {
+        s = std.f32.fma(float_at(form, row, i), x[i], s)
+        i += 1
+    }
+    s
+}
+
+/// `w[r] . a`. Each arm compiles to a loop of its own.
+pub fn Weight.dot(w: Weight, r: u64, a: Act) -> f32 {
+    let row = w.row(r)
+    match w.form {
+        .Q8_0 => small_dot(.Q8_0, row, a)
+        .Q4_0 => small_dot(.Q4_0, row, a)
+        .Q4_1 => small_dot(.Q4_1, row, a)
+        .Q5_0 => small_dot(.Q5_0, row, a)
+        .Q5_1 => small_dot(.Q5_1, row, a)
+        .Q4_K => k_dot(.Q4_K, row, a)
+        .Q5_K => k_dot(.Q5_K, row, a)
+        .Q6_K => k_dot(.Q6_K, row, a)
+        .F32 => dot_float(.F32, row, a.x)
+        .F16 => dot_float(.F16, row, a.x)
+        .BF16 => dot_float(.BF16, row, a.x)
+    }
+}
+
+/// `w[r]` against four activations, for the quantized formats.
+priv fn Weight.dot_x4(w: Weight, mut out: [f32], r: u64, a: Act, b: Act, c: Act, d: Act) requires out.len() == 4 {
+    let row = w.row(r)
+    match w.form {
+        .Q8_0 => small_dot_x4(.Q8_0, mut out, row, a, b, c, d)
+        .Q4_0 => small_dot_x4(.Q4_0, mut out, row, a, b, c, d)
+        .Q4_1 => small_dot_x4(.Q4_1, mut out, row, a, b, c, d)
+        .Q5_0 => small_dot_x4(.Q5_0, mut out, row, a, b, c, d)
+        .Q5_1 => small_dot_x4(.Q5_1, mut out, row, a, b, c, d)
+        .Q4_K => k_dot_x4(.Q4_K, mut out, row, a, b, c, d)
+        .Q5_K => k_dot_x4(.Q5_K, mut out, row, a, b, c, d)
+        .Q6_K => k_dot_x4(.Q6_K, mut out, row, a, b, c, d)
+        .F32 | .F16 | .BF16 => {
+            out[0] = w.dot(r, a)
+            out[1] = w.dot(r, b)
+            out[2] = w.dot(r, c)
+            out[3] = w.dot(r, d)
+        }
+    }
+}
+
+/// Rows `first..` against each of `n` activations, into `out` as `[rows, n]`.
+@overflow(wrap)
+priv fn Weight.dots(w: Weight, mut out: [f32], first: u64, acts: [ActBuf], x: [f32], n: u64) {
+    let c = w.cols
+    for i in 0..out.len() / n {
+        let t: u64 = 0
+        while t + 4 <= n {
+            w.dot_x4(
+                mut out[i * n + t..i * n + t + 4],
+                first + i,
+                acts[t].act(x[t * c..(t + 1) * c]),
+                acts[t + 1].act(x[(t + 1) * c..(t + 2) * c]),
+                acts[t + 2].act(x[(t + 2) * c..(t + 3) * c]),
+                acts[t + 3].act(x[(t + 3) * c..(t + 4) * c]),
+            )
+            t += 4
+        }
+        while t < n {
+            out[i * n + t] = w.dot(first + i, acts[t].act(x[t * c..(t + 1) * c]))
+            t += 1
+        }
+    }
+}
+
+// --- Threaded products -------------------------------------------------------------------------
+
+/// Working memory for [[mul]], allocated once.
+pub struct Scratch {
+    pub acts: Vec<ActBuf>
+    rows: Vec<f32>
+    /// Where a device's copy of the activations is put together.
+    pub packed: Vec<u32>
+}
+
+/// Quantizes the `n` vectors in `x`, the way the formats of `ws` need them.
+@overflow(wrap)
+pub fn Scratch.quantize(mut s: Scratch, ws: [Weight], x: [f32], n: u64) needs { std.tasks.Tasks } {
+    let small = false
+    let big = false
+    for w in ws {
+        if w.rows == 0 { continue }
+        small = small || w.form.is_small()
+        big = big || w.form.is_k()
+    }
+    if !small && !big { return }
+    let cols = x.len() / n
+    std.tasks.par_for_chunks_mut(mut s.acts[0..n], if n < 4 { n } else { 1 }) { c, mut part =>
+        for i in 0..part.len() { part[i].fill(x[(c + i) * cols..(c + i + 1) * cols], small, big) }
+    }
+}
+
+/// Words between two activations of `cols` values in a device's copy: 19 for every 64 values (see
+/// [[gguf_runner.spirv.X_WORDS]]), padded to the 256 bytes that no device's binding offsets are coarser than.
+pub fn packed_words(cols: u64) -> u64 { ((cols + 63) / 64 * 19 + 63) / 64 * 64 }
+
+/// Room for `n` activations of `cols` values, against matrices with `rows` rows in all.
+pub fn Scratch.new(n: u64, cols: u64, rows: u64) -> Scratch {
+    Scratch { acts: Vec.from_fn(n) { _ => ActBuf.new(cols) }, rows: Vec.filled(n * rows, 0.0), packed: Vec.filled(n * packed_words(cols), 0) }
+}
+
+/// Chunks per worker. More than one lets fast threads take work from slow ones.
+const PAR_SPLIT: u64 = 4
+/// Bytes of weights below which waking the pool costs more than it saves.
+const PAR_MIN: u64 = 1 << 17
+
+/// Multiplies each matrix of `ws` by the same `n` vectors in `x`, on the task pool. The matrices
+/// share a column count. Their outputs follow one another in `out`, each as `[n, rows]`.
+@overflow(wrap)
+pub fn mul(mut out: [f32], ws: [Weight], x: [f32], n: u64, mut s: Scratch) needs { std.tasks.Tasks } requires n > 0 && ws.len() > 0 {
+    s.quantize(ws, x, n)
+    if n == 1 {
+        let (total, chunk) = shares(ws, 1)
+        let acts = s.acts.view_of()
+        std.tasks.par_for_chunks_mut(mut out[0..total], chunk) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, x, 1) }
+        return
+    }
+    s.fill(ws, x, n)
+    let from: u64 = 0
+    for w in ws {
+        s.place(mut out[from * n..(from + w.rows) * n], w.rows, 0, from, w.rows, n)
+        from += w.rows
+    }
+}
+
+/// The rows of `ws`, and how many of them make a task for `n` vectors.
+priv fn shares(ws: [Weight], n: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let total: u64 = 0
+    let bytes: u64 = 0
+    for w in ws {
+        total += w.rows
+        bytes += w.rows * w.form.row_bytes(w.cols)
+    }
+    (total, if bytes * n < PAR_MIN { total } else { std.num.max(total / (std.tasks.Tasks.width() * PAR_SPLIT), 1) })
+}
+
+/// Multiplies the matrices of `ws` by the `n` vectors in `x`, which [[Scratch.quantize]] has seen, into the scratch's
+/// own rows: a line of `n` results for each row, matrix after matrix. [[Scratch.place]] takes them out.
+@overflow(wrap)
+pub fn Scratch.fill(mut s: Scratch, ws: [Weight], x: [f32], n: u64) needs { std.tasks.Tasks } {
+    let (total, chunk) = shares(ws, n)
+    if total == 0 { return }
+    let acts = s.acts.view_of()
+    std.tasks.par_for_chunks_mut(mut s.rows[0..total * n], chunk * n) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, x, n) }
+}
+
+/// Moves `count` lines that [[Scratch.fill]] left, from line `at` on, to the outputs `first..` of each vector in `out`,
+/// which has `rows` for each.
+@overflow(wrap)
+pub fn Scratch.place(s: Scratch, mut out: [f32], rows: u64, first: u64, at: u64, count: u64, n: u64) needs { std.tasks.Tasks } requires out.len() == n * rows && first + count <= rows {
+    if count == 0 { return }
+    let src = s.rows.view_of()[at * n..(at + count) * n]
+    // A line holds one output of every vector, so a task takes several vectors to read more than one value of each.
+    let some = if n * count < 16384 { n } else { std.num.clamp(n / 16, 1, 16) }
+    std.tasks.par_for_chunks_mut(mut out, some * rows) { c, mut part =>
+        let vectors = part.len() / rows
+        for r in 0..count {
+            let line = src[r * n + c * some..r * n + c * some + vectors]
+            for i in 0..vectors { part[i * rows + first + r] = line[i] }
+        }
+    }
+}
+
+/// Rows `first..` of the matrices laid end to end, `n` values to a row.
+@overflow(wrap)
+priv fn fill_rows(mut out: [f32], ws: [Weight], first: u64, acts: [ActBuf], x: [f32], n: u64) {
+    let count = out.len() / n
+    let done: u64 = 0
+    let base: u64 = 0
+    for w in ws {
+        if done < count && first + done < base + w.rows {
+            let from = first + done - base
+            let take = std.num.min(w.rows - from, count - done)
+            w.dots(mut out[done * n..(done + take) * n], from, acts, x, n)
+            done += take
+        }
+        base += w.rows
+    }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// Row `r` in `f64`, element by element from the format's definition.
+pub fn Weight.row_f64(w: Weight, r: u64) -> Vec<f64> {
+    let b = w.row(r)
+    let (n, size) = (w.form.block(), w.form.block_bytes())
+    Vec.from_fn(w.cols) { i =>
+        if n == 1 {
+            float_at(w.form, b, i).to_f64()
+        } else {
+            let k = b[i / n * size..(i / n + 1) * size]
+            let e = i % n
+            let code = code_at(w.form, k, e).to_f64()
+            match w.form {
+                .Q4_1 | .Q5_1 => half_at(k, 0).to_f64() * code + half_at(k, 2).to_f64()
+                .Q4_K | .Q5_K => {
+                    let (s, m) = k_scale(k, e / 32)
+                    half_at(k, 0).to_f64() * s.to_f64() * code - half_at(k, 2).to_f64() * m.to_f64()
+                }
+                .Q6_K => half_at(k, 208).to_f64() * k[192 + e / 16].to_i8().to_f64() * code
+                _ => half_at(k, 0).to_f64() * code
+            }
+        }
+    }
+}
+
+/// `w[r] . x` in `f64`.
+pub fn Weight.dot_reference(w: Weight, r: u64, x: [f32]) -> f64 {
+    let row = w.row_f64(r)
+    let s: f64 = 0.0
+    for i in 0..x.len() { s += row[i] * x[i].to_f64() }
+    s
+}
+
+/// SplitMix64.
+@overflow(wrap)
+pub fn next_u64(mut s: u64) -> u64 {
+    s += 0x9e37_79b9_7f4a_7c15
+    let z = (s ^ (s >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Between -1 and 1.
+pub fn next_unit(mut s: u64) -> f32 { (next_u64(mut s) >> 40).to_f32() / 8388608.0 - 1.0 }
+
+/// `n` values between `-size` and `size`.
+pub fn random_floats(mut s: u64, n: u64, size: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(next_unit(mut s) * size) }
+    out
+}
+
+priv fn push_half(mut b: Vec<u8>, x: f32) { b.push_u16_le(x.to_f16().to_bits()) }
+
+/// `rows * cols` values near `size` in the given format. The quantized ones hold random codes under
+/// scales that differ from block to block, and minimums that center them.
+pub fn random_matrix(form: Form, rows: u64, cols: u64, size: f32, mut s: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(rows * form.row_bytes(cols))
+    for _ in 0..rows * cols / form.block() {
+        match form {
+            .F32 => out.push_u32_le((next_unit(mut s) * size).to_bits())
+            .F16 => push_half(mut out, next_unit(mut s) * size)
+            .BF16 => out.push_u16_le(((next_unit(mut s) * size).to_bits() >> 16).to_u16())
+            .Q8_0 => random_block(mut out, [size / 128.0], Q8 - 2, mut s)
+            .Q4_0 => random_block(mut out, [size / 8.0], Q4 - 2, mut s)
+            .Q4_1 => random_block(mut out, [size / 8.0, -size], Q4M - 4, mut s)
+            .Q5_0 => random_block(mut out, [size / 16.0], Q5 - 2, mut s)
+            .Q5_1 => random_block(mut out, [size / 16.0, -size], Q5M - 4, mut s)
+            .Q4_K => random_block(mut out, [size / 512.0, size / 64.0], K4 - 4, mut s)
+            .Q5_K => random_block(mut out, [size / 1024.0, size / 64.0], K5 - 4, mut s)
+            .Q6_K => {
+                for _ in 0..K6 - 2 { out.push((next_u64(mut s) >> 56).to_u8()) }
+                push_half(mut out, size / 2048.0 * (1.0 + 0.25 * next_unit(mut s)))
+            }
+        }
+    }
+    out
+}
+
+/// The scales, each times 0.75 to 1.25, then random codes.
+priv fn random_block(mut out: Vec<u8>, scales: [f32], codes: u64, mut s: u64) {
+    for x in scales { push_half(mut out, x * (1.0 + 0.25 * next_unit(mut s))) }
+    for _ in 0..codes { out.push((next_u64(mut s) >> 56).to_u8()) }
+}
+
+/// Error of [[mul]] against `f64`, relative to the products' size, over two matrices and `n` vectors.
+/// Float formats are exact to rounding; quantized ones carry the activations' 8 bits.
+pub fn mul_error(form: Form, rows: u64, cols: u64, n: u64) -> f64 needs { std.tasks.Tasks } {
+    let seed = 17 + rows + n
+    let a = random_matrix(form, rows, cols, 1.0, mut seed)
+    // Matrices that share an input may differ in format, as `Q4_K_M` files mix them.
+    let other: Form = if form.is_k() { .Q6_K } else { .Q8_0 }
+    let b = random_matrix(other, 7, cols, 1.0, mut seed)
+    let ws = [Weight { form, rows, cols, data: a.view_of() }, Weight { form: other, rows: 7, cols, data: b.view_of() }]
+    let x = random_floats(mut seed, n * cols, 3.0)
+    let out: Vec<f32> = Vec.filled((rows + 7) * n, 0.0)
+    let s = Scratch.new(n, cols, rows + 7)
+    mul(mut out, ws, x, n, mut s)
+    rms_error(out.view_of()[0..rows * n], ws[0..1], x, n)
+}
+
+/// The root-mean-square error of `out`, laid out as by [[mul]], against `f64`, relative to the right values.
+pub fn rms_error(out: [f32], ws: [Weight], x: [f32], n: u64) -> f64 {
+    let cols = x.len() / n
+    let base: u64 = 0
+    let off: f64 = 0.0
+    let size: f64 = 0.0
+    for w in ws {
+        for r in 0..w.rows {
+            let row = w.row_f64(r)
+            for t in 0..n {
+                let want: f64 = 0.0
+                for i in 0..cols { want += row[i] * x[t * cols + i].to_f64() }
+                let got = out[base + t * w.rows + r].to_f64()
+                off += (got - want) * (got - want)
+                size += want * want
+            }
+        }
+        base += w.rows * n
+    }
+    std.f64.sqrt(off / size)
+}
+
+/// What [[mul_error]] may reach: float rounding, or 8-bit activations.
+pub fn Form.tolerance(f: Form) -> f64 { if f.block() == 1 { 1.0e-5 } else { 0.01 } }
+
+/// How far the `SDOT` kernels stray from the rows' definition in `f64`, relative to the products' size, over
+/// nine rows, singly and four at a time. The reference sees the quantized activation, so its 8 bits cost
+/// nothing here: only float rounding is left.
+pub fn exact_error(form: Form) -> f64 {
+    let seed: u64 = 5
+    let cols: u64 = 1536
+    let m = random_matrix(form, 9, cols, 1.0, mut seed)
+    let w = Weight { form, rows: 9, cols, data: m.view_of() }
+    let bufs: Vec<ActBuf> = []
+    let seen: Vec<Vec<f32>> = []
+    for _ in 0..4u64 {
+        let buf = ActBuf.new(cols)
+        buf.fill(random_floats(mut seed, cols, 2.0), true, true)
+        seen.push(Vec.from_fn(cols) { i => if form.is_k() { buf.kq[i].to_i8().to_f32() * buf.kd[i / K_BLOCK] } else { buf.q[i].to_i8().to_f32() * buf.scale[i / BLOCK] } })
+        bufs.push(move buf)
+    }
+    let worst: f64 = 0.0
+    for r in 0..9u64 {
+        let four: [f32; 4] = [0.0; 4]
+        w.dot_x4(mut four, r, bufs[0].act(seen[0]), bufs[1].act(seen[1]), bufs[2].act(seen[2]), bufs[3].act(seen[3]))
+        let row = w.row_f64(r)
+        for t in 0..4u64 {
+            let want: f64 = 0.0
+            let size: f64 = 0.0
+            for i in 0..cols {
+                let p = row[i] * seen[t][i].to_f64()
+                want += p
+                size += p.abs()
+            }
+            let one = w.dot(r, bufs[t].act(seen[t]))
+            // A batch must give the same bits as a single vector.
+            if one.to_bits() != four[t].to_bits() { return std.f64.INFINITY }
+            worst = std.f64.max(worst, (one.to_f64() - want).abs() / size)
+        }
+    }
+    worst
+}
+
+/// What [[exact_error]] may reach.
+pub const EXACT: f64 = 1.0e-6

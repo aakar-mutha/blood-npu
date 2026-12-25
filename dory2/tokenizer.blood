@@ -377,6 +377,31 @@ pub fn Tokenizer.chat(k: Tokenizer, user: str, think: bool) -> Vec<u32> fails { 
     out
 }
 
+/// What goes between the reply to one message and the reply to the next, `user`. `ended` says whether the
+/// model ended the reply before it with its own end token, which must then have gone in already.
+pub fn Tokenizer.next_turn(k: Tokenizer, user: str, think: bool, ended: bool) -> Vec<u32> fails { Error } {
+    let out: Vec<u32> = []
+    let (start, end) = (k.need("<|im_start|>")?, k.need("<|im_end|>")?)
+    if !ended { out.push(end) }
+    k.encode(mut out, "\n")
+    out.push(start)
+    k.encode(mut out, "user\n$user")
+    out.push(end)
+    k.encode(mut out, "\n")
+    out.push(start)
+    k.encode(mut out, "assistant\n")
+    out.push(k.need("<think>")?)
+    if think { k.encode(mut out, "\n") } else { out.push(k.need("</think>")?) }
+    out
+}
+
+/// Every token at which the model means to stop.
+pub fn Tokenizer.stops(k: Tokenizer) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for id in 0..k.len().to_u32() { if k.is_stop(id) { out.push(id) } }
+    out
+}
+
 priv fn Tokenizer.need(k: Tokenizer, text: str) -> u32 fails { Error } {
     let .Some(id) = k.special_id(text) else { fail Error.BadToken { text: text.clone() } }
     id

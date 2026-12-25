@@ -1,0 +1,656 @@
+/// `gguf_runner.exe`: runs Llama, Qwen, Mistral and Gemma models from standard GGUF files, on the CPU, the Adreno GPU or
+/// the Hexagon NPU's matrix unit, with no runtime but Blood's own.
+///
+/// Build with `BLOOD_CPU=oryon-1`. Without it the compiler assumes no dot-product instruction, and the kernels are
+/// built around that one.
+namespace gguf_runner
+
+const USAGE: str = "usage: gguf_runner.exe --inspect FILE.gguf [--ctx N]
+       gguf_runner.exe --self-test
+       gguf_runner.exe --model FILE.gguf --prompt TEXT [--max-tokens N] [--raw] [--no-think]
+                       [--backend cpu|gpu|tri] [--ctx N] [--kv-quant f16|q8]
+                       [--temp T] [--top-p P] [--top-k K] [--seed N]
+                       [--tri-split CPU,NPU | CPU,GPU,NPU] [--dsp-dir DIR]
+       gguf_runner.exe --model FILE.gguf --chat [the options above, but no --prompt or --raw]
+       gguf_runner.exe --model FILE.gguf --score TEXT [--backend cpu|gpu|tri]
+       gguf_runner.exe --help
+
+Runs files of the architectures llama, mistral, qwen2, qwen3, gemma, gemma2 and gemma3 in the formats Q4_K, Q5_K, Q6_K,
+Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, F16, BF16 and F32, such as Q4_K_M, Q5_K_M and Q8_0 files.
+
+--prompt streams the reply to stdout; everything else goes to stderr. The chat format is the one the file asks for;
+--raw continues the text as it is.
+--chat answers one line of stdin at a time and keeps the conversation in memory. /reset forgets it, /quit leaves.
+--score prints the five likeliest tokens after TEXT, taken as it is, with their logits and probabilities.
+--backend gpu multiplies the large matrices on the Adreno GPU, which copies them out of the file's mapping. Formats its
+shaders don't know (Q4_1, Q5_0, Q5_1 and floats) stay on the CPU.
+--backend tri reads prompts on the Hexagon NPU's matrix unit and the CPU at once: it moves the first rows of Q8_0 and
+Q4_K matrices to memory both address. Other formats stay on the CPU, and so do single tokens, which it makes faster.
+--tri-split is how tri divides the rows, as parts of any size: CPU,NPU or CPU,GPU,NPU (default ${gguf_runner.tri.DEFAULT.cpu},${gguf_runner.tri.DEFAULT.npu}). The GPU's rows
+are its own for single tokens too. 0,100 can read prompts faster, above all while other programs keep the CPU busy.
+--dsp-dir is where the NPU's libblood_hmx_v73.so is, by default ADSP_LIBRARY_PATH or the first of the usual places.
+--ctx is how many tokens prompt and replies may take together (default 4096, or what the model was trained for).
+--kv-quant is how the attention cache keeps them: 16-bit floats (default), or 8-bit integers in half the room.
+--no-think closes the model's reasoning before it starts, if its chat format can.
+--max-tokens limits one reply (default 256).
+
+--temp 0, the default, always takes the likeliest token. Above 0 it samples, from the --top-k likeliest tokens (default
+0, for all) that make up --top-p of the probability (default 0.95).
+"
+
+/// Where the matrices are multiplied.
+@derive(Copy, Eq, Show)
+enum Backend { Cpu, Gpu, Tri }
+
+/// Tokens prefilled together.
+priv fn Backend.batch(b: Backend) -> u64 { if b == .Tri { gguf_runner.tri.BATCH } else { gguf_runner.gpu.BATCH } }
+/// Memory left for Windows and everything else.
+const SPARE: u64 = 1 << 30
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+priv fn megabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e6, 1)} MB" }
+priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
+
+/// `text` with spaces after it up to `width`.
+priv fn padded(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+// --- Command line ------------------------------------------------------------------------------
+
+@derive(Show)
+struct BadUsage { why: str }
+
+/// The caches, or the GPU's copy of the weights, would take more than there is.
+@derive(Show)
+struct TooLittleMemory { need: u64, free: u64 }
+
+struct Options {
+    help: bool = false
+    self_test: bool = false
+    inspect: str = ""
+    model: str = ""
+    prompt: Option<str> = .None
+    score: Option<str> = .None
+    chat: bool = false
+    raw: bool = false
+    think: bool = true
+    backend: Backend = .Cpu
+    split: Option<gguf_runner.tri.Split> = .None
+    dsp_dir: str = ""
+    /// 0 for the default.
+    context: u64 = 0
+    format: gguf_runner.kv.Format = .F16
+    max_tokens: u64 = 256
+    sampling: gguf_runner.sampler.Settings = gguf_runner.sampler.Settings { top_k: 0 }
+    seed: Option<u64> = .None
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options { help: args.is_empty() }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        let flag = true
+        match name {
+            "--help" | "-h" | "/?" => { o.help = true }
+            "--self-test" => { o.self_test = true }
+            "--chat" => { o.chat = true }
+            "--raw" => { o.raw = true }
+            "--no-think" => { o.think = false }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--inspect" => { o.inspect = value.clone() }
+            "--model" => { o.model = value.clone() }
+            "--prompt" => { o.prompt = .Some(value.clone()) }
+            "--score" => { o.score = .Some(value.clone()) }
+            "--backend" => {
+                o.backend = match value {
+                    "cpu" => .Cpu
+                    "gpu" => .Gpu
+                    "tri" => .Tri
+                    _ => fail BadUsage { why: "unknown backend '$value'" }
+                }
+            }
+            "--tri-split" => {
+                o.split = gguf_runner.tri.Split.parse(value)
+                if o.split.is_none() { fail BadUsage { why: "--tri-split is CPU,NPU or CPU,GPU,NPU, such as 25,75, not '$value'" } }
+            }
+            "--dsp-dir" => { o.dsp_dir = value.clone() }
+            "--ctx" => {
+                o.context = parse_count(value)?
+                if o.context == 0 { fail BadUsage { why: "--ctx starts at 1" } }
+            }
+            "--kv-quant" => {
+                let .Some(f) = gguf_runner.kv.Format.parse(value) else { fail BadUsage { why: "--kv-quant is f16 or q8, not '$value'" } }
+                o.format = f
+            }
+            "--max-tokens" => { o.max_tokens = parse_count(value)? }
+            "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
+            "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
+            "--top-k" => { o.sampling.top_k = parse_count(value)? }
+            "--seed" => { o.seed = .Some(parse_count(value)?) }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    if o.help || o.self_test || !o.inspect.is_empty() { return o }
+    let jobs: u64 = 0
+    for asked in [o.prompt.is_some(), o.score.is_some(), o.chat] { if asked { jobs += 1 } }
+    if o.model.is_empty() || jobs != 1 { fail BadUsage { why: "give --inspect, --self-test, or --model with one of --prompt, --chat and --score" } }
+    if o.split.is_some() && o.backend != .Tri { fail BadUsage { why: "--tri-split goes with --backend tri" } }
+    if o.chat && o.raw { fail BadUsage { why: "--raw goes with --prompt only" } }
+    o
+}
+
+priv fn parse_count(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } } }
+
+/// A number from 0 to `most`.
+priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
+    let x = std.num.parse_f64(text) catch { _ => fail BadUsage { why: "bad number '$text'" } }
+    if !(x >= 0.0 && x <= most) { fail BadUsage { why: "'$text' isn't between 0 and $most" } }
+    x
+}
+
+test "options are read, and wrong ones refused" {
+    let o = parse_args(["--model", "a.gguf", "--prompt", "hi", "--backend", "gpu", "--ctx", "99", "--kv-quant", "q8", "--temp", "0.5", "--no-think"])?
+    assert o.backend == .Gpu && o.context == 99 && o.format == .Q8 && o.sampling.temperature == 0.5 && !o.think && o.prompt == .Some("hi")
+    let t = parse_args(["--model", "a.gguf", "--score", "x", "--backend", "tri", "--tri-split", "3,1,4", "--dsp-dir", "d"])?
+    assert t.backend == .Tri && t.split == .Some(gguf_runner.tri.Split { cpu: 3, gpu: 1, npu: 4 }) && t.dsp_dir == "d"
+    assert parse_args([])?.help && parse_args(["--help"])?.help && !o.help
+    let model = "--model a"
+    for line in [model, "--model", "$model --prompt x --chat", "$model --prompt x --ctx 0", "$model --prompt x --top-p 2", "$model --prompt x --kv-quant q4", "--what x", "--chat --raw $model", "$model --prompt x --backend npu", "$model --prompt x --tri-split 1,2", "$model --prompt x --backend tri --tri-split 5"] {
+        let refused = false
+        let _ = parse_args(line.split(" ")) catch { BadUsage { .. } => {
+            refused = true
+            Options {}
+        } }
+        assert refused
+    }
+}
+
+test "the usage text lists every option in the form that blood_infer looks for" {
+    for option in ["--model", "--prompt", "--max-tokens", "--ctx", "--temp", "--top-p", "--top-k", "--seed"] { assert USAGE.contains("$option ") }
+    for option in ["--raw", "--no-think"] { assert USAGE.contains("[$option]") }
+    // It reads the values after an option's first mention.
+    let at = USAGE.find("--backend ") ?? 0
+    assert USAGE[at..].starts_with("--backend cpu|gpu|tri]") && USAGE.contains("--kv-quant f16|q8]") && USAGE.contains("--chat")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    try {
+        let o = parse_args(args)?
+        if o.help {
+            say(USAGE)?
+            return 0
+        }
+        provide { std.tasks.PoolTasks, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Win32, gguf_runner.npu.Win32, std.Unsafe, gguf_runner.model.LinearBackend.CpuPool } {
+            provide { gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue.Live, gguf_runner.npu.Abi, gguf_runner.npu.Calls.Live } {
+                if o.self_test { gguf_runner.selftest.run(find_library(o.dsp_dir)?)? } else if !o.inspect.is_empty() { inspect(o)? } else { run(o)? }
+            }
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("gguf_runner: $why\n$USAGE")
+            2
+        }
+        NoLibrary { places } => report("no ${gguf_runner.npu.SKEL} in $places; give its directory with --dsp-dir")
+        TooLittleMemory { need, free } => report("this needs ${gigabytes(need)} of free memory, ${gigabytes(SPARE)} of it to spare, and there is ${gigabytes(free)}")
+        gguf_runner.tokenizer.Error.BadKey { key } => report("this engine can't use the file's tokenizer: $key is missing or has a value it doesn't know")
+        gguf_runner.tokenizer.Error.BadVocab => report("the vocabulary lacks some single bytes")
+        gguf_runner.tokenizer.Error.BadToken { text } => report("the tokenizer can't place '$text'")
+        gguf_runner.model.Error.BadToken { token } => report("token $token isn't in the vocabulary")
+        gguf_runner.model.Error.ContextFull { pos, more } => report("the context is full: no room for $more tokens after $pos; --ctx sets its size")
+        gguf_runner.vulkan.Error { op, code } => report("couldn't $op on the GPU: status $code")
+        gguf_runner.npu.Error { op, code } => report("couldn't $op: status 0x${std.text.fmt_hex_u64(code.to_u64(), 8)}")
+        gguf_runner.model.BackendError { code } => report("the GPU failed with status $code")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+        e => report(explain(e))
+    }
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gguf_runner: $what")
+    1
+}
+
+priv fn explain(e: gguf_runner.gguf.Error) -> str {
+    match e {
+        .BadMagic => "this isn't a GGUF file"
+        .UnsupportedVersion { version } => "GGUF version $version isn't supported, only 2 and 3"
+        .Truncated { at, .. } => "the file ends at byte $at, inside its header: it is damaged, or still downloading"
+        .BadOffset { tensor } => "the file ends before tensor $tensor does: it is damaged, or still downloading"
+        .MissingKey { key } => "the file has no $key"
+        .BadKey { key } => "this engine can't run a file whose $key has this value"
+        .MissingTensor { name } => "the file has no tensor $name"
+        .BadTensor { name, why } => "tensor $name $why"
+        // The rest are the ways a header can be malformed.
+        _ => "bad GGUF file: $e"
+    }
+}
+
+// --- Inspection --------------------------------------------------------------------------------
+
+/// Prints what the file holds, and what running it would take.
+priv fn inspect(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, gguf_runner.memory.Win32 } fails { std.sys.IoError, gguf_runner.gguf.Error } {
+    let map = gguf_runner.gguf.open_map(o.inspect)?
+    defer gguf_runner.gguf.close_map(move map)
+    let data = map.view_of()
+    let g = gguf_runner.gguf.parse(data)?
+    say("${o.inspect}\nGGUF v${g.version}, ${gigabytes(data.len())}, ${g.tensor_count()} tensors, ${g.metadata_kv_count()} metadata keys, data from byte ${g.data_offset}, aligned to ${g.alignment}")?
+
+    say("\nMetadata")?
+    for kv in g.kvs { say("  ${padded(std.text.from_utf8_lossy(kv.key.bytes(data)), 42)} ${shown(kv.value, data)}")? }
+
+    say("\nTensor formats")?
+    let done: Vec<gguf_runner.gguf.GgmlType> = []
+    for t in g.tensors {
+        let seen = false
+        for d in done { if d == t.ggml_type { seen = true } }
+        if seen { continue }
+        done.push(t.ggml_type)
+        let (count, elements, bytes) = (0u64, 0u64, 0u64)
+        for u in g.tensors {
+            if u.ggml_type != t.ggml_type { continue }
+            count += 1
+            elements += u.n_elements()
+            bytes += u.n_bytes
+        }
+        say("  ${padded(t.ggml_type.name(), 8)} ${padded("$count tensors", 13)} ${padded("${fixed(elements.to_f64() / 1.0e6, 2)} M values", 18)} ${padded(megabytes(bytes), 11)} ${fixed(8.0 * bytes.to_f64() / elements.to_f64(), 2)} bits each${if t.ggml_type.form().is_none() { ", unknown to the kernels" } else { "" }}")?
+    }
+
+    say("\nTensors, with the layers' own folded together")?
+    for (name, n) in folded(g, data) { say("  ${padded(name, 66)} x $n")? }
+
+    say("\nTokenizer")?
+    try {
+        let k = gguf_runner.tokenizer.Tokenizer.load(g, data)?
+        let kind = if k.split is .Some(s) { "byte-level BPE, words cut as ${gguf_runner.gguf.bare("$s")}, ${k.merge_count()} merges" } else { "SentencePiece" }
+        say("  $kind; ${k.len()} tokens, ${k.whole_count()} of them matched whole; chat format ${k.chat.name()}")?
+        for (name, id) in [("start", k.bos), ("end", k.eos)] { if id is .Some(t) { say("  $name of sequence: $t ${std.text.from_utf8_lossy(k.bytes(t))}")? } }
+        let stops = ""
+        for t in k.stops() { stops.push(" $t ${std.text.from_utf8_lossy(k.bytes(t))}") }
+        say("  a reply ends at:$stops; the start token is ${if k.add_bos { "" } else { "not " }}added")?
+    } catch {
+        gguf_runner.tokenizer.Error.BadKey { key } => say("  not one this engine can use: $key")?
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        e => say("  not one this engine can use: $e")?
+    }
+
+    say("\nArchitecture and memory")?
+    try { describe(g, data, o)? } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        e => say("  This engine can't run the file: ${explain(e)}.\n  The weights alone would take ${gigabytes(data.len() - g.data_offset)}.")?
+    }
+    0
+}
+
+/// The settings of a file the engine can run, and the memory it takes.
+priv fn describe(g: gguf_runner.gguf.Gguf, data: [u8], o: Options) needs { std.sys.Stdio, gguf_runner.memory.Win32 } fails { std.sys.IoError, gguf_runner.gguf.Error } {
+    let m = gguf_runner.model.Model.load(g, data)?
+    let c = m.config
+    say("  ${c.arch.name()}: ${c.layers} layers of width ${c.dim}, MLP ${c.hidden}, vocabulary ${c.vocab}, trained for ${c.context} tokens, norm epsilon ${fixed(c.norm_eps.to_f64() * 1.0e6, 3)}e-6")?
+    say("  attention: ${c.heads} heads of ${c.head_dim}, ${c.kv_heads} key/value heads; ${if c.window == 0 { "no window" } else if c.global_every == 0 { "a window of ${c.window}" } else { "a window of ${c.window} in all but every ${c.global_every}th layer" }}")?
+    say("  rotary positions: base ${fixed(c.rope_base, 0)}, ${c.rope_dims} of ${c.head_dim} values turn, ${if c.arch.half_split() { "in halves" } else { "as neighbours" }}")?
+    say("  output matrix: ${if m.tied { "the embedding" } else { "its own" }}; ${m.unused} tensors unused")?
+    say("  weights: ${gigabytes(data.len())} mapped from the file, ${gigabytes(m.bytes_per_token())} read per token")?
+    let free = gguf_runner.memory.available()
+    let contexts: Vec<u64> = if c.context > 4096 { [std.num.min(4096, c.context), c.context] } else { [c.context] }
+    if o.context > 0 { contexts = [std.num.min(o.context, c.context)] }
+    for n in contexts {
+        for f in [gguf_runner.kv.Format.F16, .Q8] {
+            let s = gguf_runner.model.sizes(c, n, Backend.batch(.Cpu), f)
+            say("  ${f.name()} cache for $n tokens: ${megabytes(s.cache)}, buffers ${megabytes(s.buffers)}, in all ${gigabytes(data.len() + s.total())} with the weights")?
+        }
+    }
+    say("  free now: ${gigabytes(free)}")?
+}
+
+/// Each kind of tensor once, with how many there are: layers differ only in their number.
+priv fn folded(g: gguf_runner.gguf.Gguf, data: [u8]) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let index: Map<str, u64> = Map.new()
+    for t in g.tensors {
+        let parts = std.text.from_utf8_lossy(t.name.bytes(data)).split(".")
+        let name = ""
+        for i in 0..parts.len() {
+            if i > 0 { name.push(".") }
+            let number = i == 1 && (std.num.parse_u64(parts[i]) catch { _ => std.u64.MAX }) != std.u64.MAX
+            name.push(if number { "N" } else { parts[i] })
+        }
+        let dims = "${t.dims[0]}"
+        for d in 1..4u64 { if t.dims[d] > 1 { dims.push(" x ${t.dims[d]}") } }
+        let line = "${padded(name, 36)} ${padded(t.ggml_type.name(), 8)} $dims"
+        if index.lookup(line) is .Some(at) { out[at].1 += 1 } else {
+            index.insert(line.clone(), out.len())
+            out.push((line, 1))
+        }
+    }
+    out
+}
+
+/// A metadata value on one line, long ones cut short.
+priv fn shown(v: gguf_runner.gguf.Value, data: [u8]) -> str {
+    match v {
+        .Str(s) => {
+            let text = std.text.from_utf8_lossy(s.bytes(data)[0..std.num.min(s.len, 72)]).replace("\n", "\\n")
+            if s.len > 72 { "\"$text\"... (${s.len} bytes)" } else { "\"$text\"" }
+        }
+        .Array(a) => "${a.count} x ${gguf_runner.gguf.bare("${a.elem}")}"
+        .Bool(b) => "$b"
+        .F32(_) | .F64(_) => fixed(v.as_f64() ?? 0.0, 6)
+        .I8(x) => "$x"
+        .I16(x) => "$x"
+        .I32(x) => "$x"
+        .I64(x) => "$x"
+        .U8(_) | .U16(_) | .U32(_) | .U64(_) => "${v.as_u64() ?? 0}"
+    }
+}
+
+// --- Running -----------------------------------------------------------------------------------
+
+/// The NPU's library isn't in any of these places.
+@derive(Show)
+struct NoLibrary { places: str }
+
+/// Makes sure the NPU's driver will find our DSP library: in `asked`, or else where `ADSP_LIBRARY_PATH` says, or else in
+/// the first likely place that has it. Returns the directory, or nothing if there is none and none was asked for.
+priv fn find_library(asked: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, gguf_runner.npu.Win32, gguf_runner.vulkan.Win32 } fails { gguf_runner.npu.Error, NoLibrary }
+{
+    let set = if asked.is_empty() { std.sys.Env.var(gguf_runner.npu.PATH_VARIABLE) ?? "" } else { "" }
+    for p in set.split(";") { if !p.is_empty() && (std.sys.Fs.exists("$p\\${gguf_runner.npu.SKEL}") ?? false) { return .Some(p.clone()) } }
+    for p in library_places(asked) {
+        if !(std.sys.Fs.exists("$p\\${gguf_runner.npu.SKEL}") ?? false) { continue }
+        // The driver doesn't look relative to our directory.
+        let whole = gguf_runner.npu.full_path(p)
+        // Whoever set the variable may have meant another library, so what it names stays.
+        gguf_runner.npu.set_library_dir(if set.is_empty() { whole.clone() } else { "$set;$whole" })?
+        return .Some(whole)
+    }
+    if !set.is_empty() { return .Some(set) }
+    if asked.is_empty() { .None } else { fail NoLibrary { places: asked.clone() } }
+}
+
+priv fn library_places(asked: str) -> Vec<str> needs { gguf_runner.npu.Win32 } {
+    if !asked.is_empty() { return [asked.clone()] }
+    let near = gguf_runner.npu.program_dir()
+    ["$near\\..\\dsp_hmx\\build", "$near\\dsp_hmx\\build", near, "..\\dsp_hmx\\build", "dsp_hmx\\build"]
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.model.LinearBackend, gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue, gguf_runner.npu.Win32, gguf_runner.npu.Abi, gguf_runner.npu.Calls }
+    fails { std.sys.IoError, gguf_runner.gguf.Error, gguf_runner.tokenizer.Error, gguf_runner.model.Error, gguf_runner.model.BackendError, gguf_runner.vulkan.Error, gguf_runner.npu.Error, TooLittleMemory, NoLibrary }
+{
+    let start = std.perf.now_ns()
+    let map = gguf_runner.gguf.open_map(o.model)?
+    defer gguf_runner.gguf.close_map(move map)
+    let data = map.view_of()
+    let g = gguf_runner.gguf.parse(data)?
+    let m = gguf_runner.model.Model.load(g, data)?
+    let k = gguf_runner.tokenizer.Tokenizer.load(g, data)?
+    let context = std.num.min(if o.context == 0 { 4096 } else { o.context }, m.config.context)
+    if o.context > context { note("the model was trained for $context tokens, so --ctx is $context") }
+    let groups = m.groups()
+    let split = o.split ?? gguf_runner.tri.DEFAULT
+    // Only one token's logits are ever asked for, and the CPU is best at those.
+    if o.backend == .Tri { groups.truncate(groups.len() - 1) }
+    let copied: u64 = if o.backend == .Tri { gguf_runner.tri.copied_bytes(groups, split, gguf_runner.tri.LEAST) } else { 0 }
+    if o.backend == .Gpu { for slots in groups { copied += gguf_runner.gpu.copied_bytes(m.weights(slots), gguf_runner.gpu.LEAST) } }
+    let free = gguf_runner.memory.available()
+    let need = gguf_runner.model.sizes(m.config, context, o.backend.batch(), o.format).total() + copied + SPARE
+    if free < need { fail TooLittleMemory { need, free } }
+    if o.backend == .Tri {
+        if split.npu > 0 && find_library(o.dsp_dir)?.is_none() { fail NoLibrary { places: std.text.join(library_places(""), ", ") } }
+        let t = gguf_runner.tri.Tri.open(data, groups, split, gguf_runner.tri.LEAST)?
+        defer gguf_runner.tri.Tri.close(move t)
+        let _ = gguf_runner.gguf.warm(m.weights([m.head.w])[0].data).black_box()
+        note("loaded ${gigabytes(t.npu_bytes)} of weights for the NPU's matrix unit and ${gigabytes(t.gpu_bytes)} for the GPU, the rest mapped for ${std.tasks.Tasks.width()} threads, in ${fixed(seconds(std.perf.now_ns() - start), 2)} s; rows go ${split.name()} to CPU/GPU/NPU${if t.limited { ", but fewer to the NPU to keep that under ${gigabytes(gguf_runner.tri.MOST)}" } else { "" }}")
+        if t.spilled > 0 { note("the NPU had no room for ${gigabytes(t.spilled)} more, which the CPU keeps") }
+        work_on_all(t.work, m, k, o, context)?
+        for line in t.work.report() { note(line) }
+        return 0
+    }
+    if o.backend == .Cpu {
+        if free < need + data.len() { note("warning: only ${gigabytes(free)} of memory is free for ${gigabytes(data.len())} of weights; Windows may reread them from disk") }
+        let _ = gguf_runner.gguf.warm(data).black_box()
+        note("loaded ${gigabytes(data.len())} in ${fixed(seconds(std.perf.now_ns() - start), 2)} s, ${std.tasks.Tasks.width()} threads")
+        work(m, k, o, context)?
+        return 0
+    }
+    let e = gguf_runner.gpu.Gpu.open(groups, gguf_runner.gpu.LEAST, true)?
+    defer gguf_runner.gpu.Gpu.close(move e)
+    for slots in groups {
+        let ws = m.weights(slots)
+        e.plan(ws)?
+        gguf_runner.gpu.warm(ws, gguf_runner.gpu.LEAST)
+    }
+    note("loaded ${gigabytes(e.bytes)} of weights for ${e.name()}, the rest mapped for ${std.tasks.Tasks.width()} threads, in ${fixed(seconds(std.perf.now_ns() - start), 2)} s")
+    work_on(e.work, m, k, o, context)?
+    note(e.work.report())
+    0
+}
+
+/// [[work]] on the GPU. A layer may borrow only what a parameter lends it.
+priv fn work_on(w: view gguf_runner.gpu.Work, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, context: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Queue }
+    fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    provide { gguf_runner.gpu.LinearBackend.Gpu(w) } { work(m, k, o, context)? }
+}
+
+/// [[work]] on the NPU, the CPU and the GPU.
+priv fn work_on_all(w: view gguf_runner.tri.Work, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, context: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Queue, gguf_runner.npu.Calls }
+    fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    provide { gguf_runner.tri.LinearBackend.Tri(w) } { work(m, k, o, context)? }
+}
+
+/// Whatever the options ask for, on the backend at hand.
+priv fn work(m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, context: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.memory.Win32, gguf_runner.model.LinearBackend }
+    fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    let s = gguf_runner.model.State.new(m, context, o.backend.batch(), o.format)
+    note("${o.format.name()} cache for $context tokens: ${megabytes(s.cache_size())}")
+    if o.chat { chat(mut s, m, k, o)? } else if o.score is .Some(text) { score(mut s, m, k, text)? } else {
+        let text = o.prompt ?? ""
+        let tokens = if o.raw { k.raw(text) } else { k.turn(text, true, o.think) }
+        let rng = start_draws(o)
+        let r = answer(mut s, m, k, o, tokens, mut rng)?
+        note("prefill: ${tokens.len()} tokens in ${fixed(seconds(r.prefill_ns), 3)} s, ${fixed(tokens.len().to_f64() / seconds(r.prefill_ns), 1)} tok/s")
+        note("decode: ${r.count} tokens, ${r.steps} steps in ${fixed(seconds(r.decode_ns), 3)} s, ${fixed(r.speed(), 2)} tok/s")
+        note("${r.allocs} heap allocations in the forward passes")
+    }
+    let used = gguf_runner.memory.usage()
+    note("peak memory: ${gigabytes(used.peak_working_set)} resident with the mapped weights, ${gigabytes(used.peak_commit)} committed")
+}
+
+priv fn start_draws(o: Options) -> std.rand.Rng needs { std.sys.Stdio } {
+    let seed = o.seed ?? std.perf.now_ns()
+    if o.sampling.temperature > 0.0 { note("seed: $seed") }
+    std.rand.seeded(seed)
+}
+
+/// One finished reply.
+struct Reply {
+    /// Tokens drawn, the stop token too if there was one, and the passes they took after the prompt's.
+    count: u64 = 0
+    steps: u64 = 0
+    /// Whether the model stopped by itself.
+    ended: bool = false
+    /// The last token, if it is text that the state hasn't taken in.
+    owed: Option<u32> = .None
+    prefill_ns: u64 = 0
+    first_ns: u64 = 0
+    decode_ns: u64 = 0
+    allocs: u64 = 0
+}
+
+/// Tokens per second after the first, which comes from the prompt's pass.
+priv fn Reply.speed(r: Reply) -> f64 { if r.steps == 0 { 0.0 } else { r.steps.to_f64() / seconds(r.decode_ns) } }
+
+/// Takes in `tokens` and streams what the model says to them.
+priv fn answer(mut s: gguf_runner.model.State, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options, tokens: [u32], mut rng: std.rand.Rng) -> Reply
+    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.model.LinearBackend } fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    let r = Reply {}
+    if tokens.is_empty() || o.max_tokens == 0 { return r }
+    let out = Text { start: k.space_prefix }
+    let began = std.perf.now_ns()
+    let before = std.perf.heap_allocs()
+    gguf_runner.model.forward(mut s, m, tokens)?
+    r.allocs = std.perf.heap_allocs() - before
+    let read = std.perf.now_ns()
+    r.prefill_ns = read - began
+    loop {
+        let id = gguf_runner.sampler.draw(s.logits, o.sampling, mut rng) { x => m.config.squash(x) }
+        r.count += 1
+        if r.count == 1 { r.first_ns = std.perf.now_ns() - began }
+        if k.is_stop(id) {
+            r.ended = true
+            break
+        }
+        if !k.is_control(id) { out.write(k.bytes(id))? }
+        r.owed = .Some(id)
+        if r.count >= o.max_tokens { break }
+        if s.room() == 0 {
+            note("\nthe context is full")
+            break
+        }
+        let had = std.perf.heap_allocs()
+        gguf_runner.model.forward(mut s, m, [id])?
+        r.allocs += std.perf.heap_allocs() - had
+        r.steps += 1
+        r.owed = .None
+    }
+    r.decode_ns = std.perf.now_ns() - read
+    out.close()?
+    r
+}
+
+/// Streams bytes as whole characters.
+struct Text {
+    /// Whether the next byte is the first. SentencePiece puts a space before a reply's first word.
+    start: bool = false
+    pending: Vec<u8> = []
+}
+
+priv fn Text.write(mut t: Text, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.is_empty() { return }
+    let from: u64 = if t.start && bytes[0] == 0x20 { 1 } else { 0 }
+    t.start = false
+    t.pending.push_bytes(bytes[from..bytes.len()])
+    let whole = complete_prefix(t.pending)
+    std.sys.Stdio.write_out(t.pending[0..whole])?
+    t.pending = t.pending.slice(whole, t.pending.len())
+}
+
+/// Ends the reply with a line break.
+priv fn Text.close(t: Text) needs { std.sys.Stdio } fails { std.sys.IoError } { say(std.text.from_utf8_lossy(t.pending))? }
+
+/// How many leading bytes of `b` end on a character boundary: all of them, unless the last character is cut short.
+priv fn complete_prefix(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+test "a character split between tokens is held back" {
+    assert complete_prefix("ice") == 3
+    assert complete_prefix([0x61, 0xe2]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82, 0xac]) == 4
+    assert complete_prefix([0xf0, 0x9f, 0x98]) == 0
+    assert complete_prefix([]) == 0
+}
+
+/// Prints the five likeliest tokens after `text`.
+priv fn score(mut s: gguf_runner.model.State, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, text: str)
+    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.model.LinearBackend } fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    let tokens = k.raw(text)
+    if tokens.is_empty() { return note("there is no text to score") }
+    let ids = ""
+    for t in tokens { ids.push(" $t") }
+    note("${tokens.len()} tokens:$ids")
+    gguf_runner.model.forward(mut s, m, tokens)?
+    let logits = [m.config.squash(x).to_f64() for x in s.logits]
+    let top = logits[gguf_runner.sampler.best(s.logits).to_u64()]
+    let all: f64 = 0.0
+    for x in logits { all += std.f64.exp(x - top) }
+    for place in 1..6u64 {
+        let id = gguf_runner.sampler.best(s.logits)
+        let x = logits[id.to_u64()]
+        say("$place  ${padded("$id", 7)} logit ${fixed(x, 4)}  probability ${fixed(std.f64.exp(x - top) / all, 4)}  '${std.text.from_utf8_lossy(k.bytes(id))}'")?
+        s.logits[id.to_u64()] = std.f32.NEG_INFINITY
+    }
+}
+
+/// Answers each line of stdin, continuing from the cache that the lines before left.
+priv fn chat(mut s: gguf_runner.model.State, m: gguf_runner.model.Model, k: gguf_runner.tokenizer.Tokenizer, o: Options)
+    needs { std.sys.Stdio, std.tasks.Tasks, gguf_runner.model.LinearBackend } fails { std.sys.IoError, gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    let rng = start_draws(o)
+    let owed: Option<u32> = .None
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    if k.chat is .None { note("warning: the file has no chat format this engine knows, so lines go in as they are") }
+    note("one message per line; /reset forgets the conversation, /quit leaves")
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let next = lines.next_line() catch {
+            std.Malformed { .. } => {
+                note("that line isn't UTF-8")
+                continue
+            }
+            std.io.TooLong { .. } => {
+                note("that line is too long")
+                break
+            }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let .Some(line) = next else { break }
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text == "/quit" { break }
+        if text == "/reset" {
+            s.clear()
+            owed = .None
+            note("[0 of ${s.context} tokens in memory]")
+            continue
+        }
+        if text.starts_with("/") {
+            note("unknown command; there are /reset and /quit")
+            continue
+        }
+        let tokens: Vec<u32> = []
+        // A reply that was cut short still lacks its last token.
+        if owed is .Some(id) { tokens.push(id) }
+        tokens.append_copy(k.turn(text, s.pos == 0, o.think))
+        if tokens.len() >= s.room() {
+            note("the context is full: ${tokens.len()} tokens don't fit in the ${s.room()} left; /reset forgets the conversation")
+            continue
+        }
+        let cached = s.pos
+        let r = answer(mut s, m, k, o, tokens, mut rng)?
+        owed = r.owed
+        note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${s.pos} of ${s.context}]")
+    }
+}

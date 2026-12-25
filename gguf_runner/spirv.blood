@@ -1,0 +1,721 @@
+// SPIR-V compute modules assembled directly in Blood: no GLSL, no glslang, no dxc. Opcode, decoration
+// and capability numbers follow the Khronos SPIR-V 1.6 grammar; modules are emitted as version 1.3,
+// which every Vulkan 1.1+ driver takes.
+//
+// The shader has storage buffers at set 0, bindings 0.. in declaration order, and a push-constant block of
+// four `u32` (see [[PUSH_BYTES]]).
+namespace gguf_runner.spirv
+
+pub const MAGIC: u32 = 0x0723_0203
+pub const VERSION_1_3: u32 = 0x0001_0300
+/// Words before the first instruction: magic, version, generator, id bound, schema.
+pub const HEADER_WORDS: u64 = 5
+/// Size of every shader's push-constant block.
+pub const PUSH_BYTES: u32 = 16
+/// Invocations per workgroup, and the subgroup size [[product]] must be pinned to.
+pub const LOCAL_SIZE: u32 = 64
+
+// Instructions
+const OP_EXTENSION: u32 = 10
+const OP_EXT_INST_IMPORT: u32 = 11
+const OP_EXT_INST: u32 = 12
+const OP_MEMORY_MODEL: u32 = 14
+const OP_ENTRY_POINT: u32 = 15
+const OP_EXECUTION_MODE: u32 = 16
+const OP_CAPABILITY: u32 = 17
+const OP_TYPE_VOID: u32 = 19
+const OP_TYPE_BOOL: u32 = 20
+const OP_TYPE_INT: u32 = 21
+const OP_TYPE_FLOAT: u32 = 22
+const OP_TYPE_VECTOR: u32 = 23
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+const OP_TYPE_STRUCT: u32 = 30
+const OP_TYPE_POINTER: u32 = 32
+const OP_TYPE_FUNCTION: u32 = 33
+const OP_CONSTANT: u32 = 43
+const OP_FUNCTION: u32 = 54
+const OP_FUNCTION_END: u32 = 56
+const OP_VARIABLE: u32 = 59
+const OP_LOAD: u32 = 61
+const OP_STORE: u32 = 62
+const OP_ACCESS_CHAIN: u32 = 65
+const OP_DECORATE: u32 = 71
+const OP_MEMBER_DECORATE: u32 = 72
+const OP_VECTOR_SHUFFLE: u32 = 79
+const OP_COMPOSITE_CONSTRUCT: u32 = 80
+const OP_COMPOSITE_EXTRACT: u32 = 81
+const OP_CONVERT_S_TO_F: u32 = 111
+const OP_BITCAST: u32 = 124
+const OP_I_ADD: u32 = 128
+const OP_F_ADD: u32 = 129
+const OP_I_SUB: u32 = 130
+const OP_F_SUB: u32 = 131
+const OP_I_MUL: u32 = 132
+const OP_F_MUL: u32 = 133
+const OP_U_DIV: u32 = 134
+const OP_U_MOD: u32 = 137
+const OP_DOT: u32 = 148
+const OP_I_EQUAL: u32 = 170
+const OP_U_LESS_THAN: u32 = 176
+const OP_SHIFT_RIGHT: u32 = 194
+const OP_SHIFT_LEFT: u32 = 196
+const OP_BITWISE_OR: u32 = 197
+const OP_BITWISE_AND: u32 = 199
+const OP_BIT_FIELD_S_EXTRACT: u32 = 202
+const OP_BIT_FIELD_U_EXTRACT: u32 = 203
+const OP_LOOP_MERGE: u32 = 246
+const OP_SELECTION_MERGE: u32 = 247
+const OP_LABEL: u32 = 248
+const OP_BRANCH: u32 = 249
+const OP_BRANCH_CONDITIONAL: u32 = 250
+const OP_RETURN: u32 = 253
+const OP_GROUP_NON_UNIFORM_F_ADD: u32 = 350
+const OP_S_DOT: u32 = 4450
+const PACKED_VECTOR_4X8_BIT: u32 = 0
+
+// GLSL.std.450 extended instructions
+const GLSL_U_MIN: u32 = 38
+const GLSL_UNPACK_HALF_2X16: u32 = 62
+
+// Capabilities
+const CAP_SHADER: u32 = 1
+const CAP_GROUP_NON_UNIFORM: u32 = 61
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63
+const CAP_DOT_PRODUCT_INPUT_4X8_BIT_PACKED: u32 = 6018
+const CAP_DOT_PRODUCT: u32 = 6019
+
+// Decorations and built-ins
+const DEC_BLOCK: u32 = 2
+const DEC_ARRAY_STRIDE: u32 = 6
+const DEC_BUILT_IN: u32 = 11
+const DEC_RESTRICT: u32 = 19
+const DEC_NON_WRITABLE: u32 = 24
+const DEC_BINDING: u32 = 33
+const DEC_DESCRIPTOR_SET: u32 = 34
+const DEC_OFFSET: u32 = 35
+const BUILT_IN_WORKGROUP_ID: u32 = 26
+const BUILT_IN_LOCAL_INVOCATION_ID: u32 = 27
+const BUILT_IN_GLOBAL_INVOCATION_ID: u32 = 28
+
+// Storage classes
+const SC_INPUT: u32 = 1
+const SC_FUNCTION: u32 = 7
+const SC_PUSH_CONSTANT: u32 = 9
+const SC_STORAGE_BUFFER: u32 = 12
+
+const EXECUTION_MODEL_GL_COMPUTE: u32 = 5
+const EXECUTION_MODE_LOCAL_SIZE: u32 = 17
+const SCOPE_SUBGROUP: u32 = 3
+const GROUP_OPERATION_REDUCE: u32 = 0
+
+// Ids every module declares, in this order, so shader code can name them as constants.
+const T_VOID: u32 = 1
+const T_BOOL: u32 = 2
+const T_U32: u32 = 3
+const T_I32: u32 = 4
+const T_F32: u32 = 5
+const T_V2F: u32 = 6
+const T_V4F: u32 = 7
+const T_V3U: u32 = 8
+const T_MAIN: u32 = 9
+const T_ARRAY_F32: u32 = 10
+const T_ARRAY_U32: u32 = 11
+const T_ARRAY_V4F: u32 = 12
+const P_BUF_F32: u32 = 13
+const P_BUF_U32: u32 = 14
+const P_BUF_V4F: u32 = 15
+const P_FN_U32: u32 = 16
+const P_FN_F32: u32 = 17
+const P_IN_V3U: u32 = 18
+const T_PUSH: u32 = 19
+const P_PUSH: u32 = 20
+const P_PUSH_U32: u32 = 21
+const GLSL: u32 = 22
+const V_PUSH: u32 = 23
+const V_WORKGROUP_ID: u32 = 24
+const V_LOCAL_ID: u32 = 25
+const V_GLOBAL_ID: u32 = 26
+const F_MAIN: u32 = 27
+const FIRST_FREE_ID: u32 = 28
+
+/// What one storage-buffer element is.
+@derive(Copy, Eq)
+priv enum Elem { F32, U32, V4F }
+
+/// A declared storage buffer: its variable and element type.
+@derive(Copy)
+priv struct Buffer {
+    id: u32
+    elem: Elem
+}
+
+/// Labels of an open counted loop.
+@derive(Copy)
+priv struct Loop {
+    header: u32
+    next: u32
+    merge: u32
+    counter: u32
+    step: u32
+}
+
+/// A compute shader under construction: one entry point `main`, sections kept apart so that the
+/// body can declare constants, buffers and variables as it goes.
+struct Shader {
+    priv next_id: u32
+    priv capabilities: Vec<u32>
+    priv decorations: Vec<u32>
+    priv globals: Vec<u32>
+    priv locals: Vec<u32>
+    priv body: Vec<u32>
+    /// Constant ids by `(type << 32) | bits`.
+    priv constants: Map<u64, u32>
+    priv buffers: u32
+}
+
+// ---- Assembly ----------------------------------------------------------------------------------
+
+/// Appends one instruction: `(word count << 16) | opcode`, then its operands.
+priv fn emit(mut out: Vec<u32>, op: u32, operands: [u32]) {
+    out.push(((operands.len().to_u32() + 1) << 16) | op)
+    for w in operands { out.push(w) }
+}
+
+/// Appends `s` as SPIR-V packs literals: UTF-8, NUL-terminated, zero-padded to a whole word.
+priv fn push_literal(mut out: Vec<u32>, s: str) {
+    let words = s.len() / 4 + 1
+    for i in 0..words {
+        let w: u32 = 0
+        for j in 0..4 {
+            let at = i * 4 + j
+            if at < s.len() { w |= s.byte(at).to_u32() << (j * 8).to_u32() }
+        }
+        out.push(w)
+    }
+}
+
+/// An instruction whose operands hold a string: `before`, the literal, then `after`.
+priv fn emit_named(mut out: Vec<u32>, op: u32, before: [u32], name: str, after: [u32]) {
+    let operands: Vec<u32> = []
+    for w in before { operands.push(w) }
+    push_literal(mut operands, name)
+    for w in after { operands.push(w) }
+    emit(mut out, op, operands)
+}
+
+priv fn Shader.new() -> Shader {
+    let s = Shader { next_id: FIRST_FREE_ID, capabilities: [], decorations: [], globals: [], locals: [], body: [], constants: Map.new(), buffers: 0 }
+    emit(mut s.capabilities, OP_CAPABILITY, [CAP_SHADER])
+    s.declare_types()
+    s.declare_inputs()
+    s
+}
+
+priv fn Shader.declare_types(mut s: Shader) {
+    emit(mut s.globals, OP_TYPE_VOID, [T_VOID])
+    emit(mut s.globals, OP_TYPE_BOOL, [T_BOOL])
+    emit(mut s.globals, OP_TYPE_INT, [T_U32, 32, 0])
+    emit(mut s.globals, OP_TYPE_INT, [T_I32, 32, 1])
+    emit(mut s.globals, OP_TYPE_FLOAT, [T_F32, 32])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V2F, T_F32, 2])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V4F, T_F32, 4])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V3U, T_U32, 3])
+    emit(mut s.globals, OP_TYPE_FUNCTION, [T_MAIN, T_VOID])
+    s.declare_array(T_ARRAY_F32, T_F32, P_BUF_F32, 4)
+    s.declare_array(T_ARRAY_U32, T_U32, P_BUF_U32, 4)
+    s.declare_array(T_ARRAY_V4F, T_V4F, P_BUF_V4F, 16)
+    emit(mut s.globals, OP_TYPE_POINTER, [P_FN_U32, SC_FUNCTION, T_U32])
+    emit(mut s.globals, OP_TYPE_POINTER, [P_FN_F32, SC_FUNCTION, T_F32])
+}
+
+priv fn Shader.declare_array(mut s: Shader, id: u32, elem: u32, pointer: u32, stride: u32) {
+    emit(mut s.globals, OP_TYPE_RUNTIME_ARRAY, [id, elem])
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_ARRAY_STRIDE, stride])
+    emit(mut s.globals, OP_TYPE_POINTER, [pointer, SC_STORAGE_BUFFER, elem])
+}
+
+/// The push-constant block and the three built-in ids.
+priv fn Shader.declare_inputs(mut s: Shader) {
+    emit(mut s.globals, OP_TYPE_POINTER, [P_IN_V3U, SC_INPUT, T_V3U])
+    emit(mut s.globals, OP_TYPE_STRUCT, [T_PUSH, T_U32, T_U32, T_U32, T_U32])
+    emit(mut s.globals, OP_TYPE_POINTER, [P_PUSH, SC_PUSH_CONSTANT, T_PUSH])
+    emit(mut s.globals, OP_TYPE_POINTER, [P_PUSH_U32, SC_PUSH_CONSTANT, T_U32])
+    emit(mut s.globals, OP_VARIABLE, [P_PUSH, V_PUSH, SC_PUSH_CONSTANT])
+    emit(mut s.decorations, OP_DECORATE, [T_PUSH, DEC_BLOCK])
+    for i in 0..4u32 { emit(mut s.decorations, OP_MEMBER_DECORATE, [T_PUSH, i, DEC_OFFSET, i * 4]) }
+    let builtins: [(u32, u32); 3] = [(V_WORKGROUP_ID, BUILT_IN_WORKGROUP_ID), (V_LOCAL_ID, BUILT_IN_LOCAL_INVOCATION_ID), (V_GLOBAL_ID, BUILT_IN_GLOBAL_INVOCATION_ID)]
+    for b in builtins {
+        emit(mut s.globals, OP_VARIABLE, [P_IN_V3U, b.0, SC_INPUT])
+        emit(mut s.decorations, OP_DECORATE, [b.0, DEC_BUILT_IN, b.1])
+    }
+}
+
+/// The finished module, sections in the order the specification fixes.
+priv fn Shader.finish(move s: Shader) -> Vec<u32> {
+    let out: Vec<u32> = [MAGIC, VERSION_1_3, 0, s.next_id, 0]
+    append(mut out, s.capabilities)
+    emit_named(mut out, OP_EXT_INST_IMPORT, [GLSL], "GLSL.std.450", [])
+    // Logical addressing, GLSL450 memory model.
+    emit(mut out, OP_MEMORY_MODEL, [0, 1])
+    emit_named(mut out, OP_ENTRY_POINT, [EXECUTION_MODEL_GL_COMPUTE, F_MAIN], "main", [V_WORKGROUP_ID, V_LOCAL_ID, V_GLOBAL_ID])
+    emit(mut out, OP_EXECUTION_MODE, [F_MAIN, EXECUTION_MODE_LOCAL_SIZE, LOCAL_SIZE, 1, 1])
+    append(mut out, s.decorations)
+    append(mut out, s.globals)
+    emit(mut out, OP_FUNCTION, [T_VOID, F_MAIN, 0, T_MAIN])
+    emit(mut out, OP_LABEL, [s.next_id])
+    out[3] = s.next_id + 1
+    append(mut out, s.locals)
+    append(mut out, s.body)
+    emit(mut out, OP_RETURN, [])
+    emit(mut out, OP_FUNCTION_END, [])
+    out
+}
+
+priv fn append(mut out: Vec<u32>, words: [u32]) {
+    for w in words { out.push(w) }
+}
+
+priv fn Shader.fresh(mut s: Shader) -> u32 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+// ---- Declarations ------------------------------------------------------------------------------
+
+/// Declares the next binding. `NonWritable` lets the Adreno compiler fetch a buffer through the
+/// texture pipe, which hides latency (Qualcomm's Adreno best-practices guide).
+priv fn Shader.buffer(mut s: Shader, elem: Elem, read_only: bool) -> Buffer {
+    let block = s.fresh()
+    let pointer = s.fresh()
+    let id = s.fresh()
+    let array = match elem { .F32 => T_ARRAY_F32, .U32 => T_ARRAY_U32, .V4F => T_ARRAY_V4F }
+    emit(mut s.globals, OP_TYPE_STRUCT, [block, array])
+    emit(mut s.globals, OP_TYPE_POINTER, [pointer, SC_STORAGE_BUFFER, block])
+    emit(mut s.globals, OP_VARIABLE, [pointer, id, SC_STORAGE_BUFFER])
+    emit(mut s.decorations, OP_DECORATE, [block, DEC_BLOCK])
+    emit(mut s.decorations, OP_MEMBER_DECORATE, [block, 0, DEC_OFFSET, 0])
+    if read_only { emit(mut s.decorations, OP_MEMBER_DECORATE, [block, 0, DEC_NON_WRITABLE]) }
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_RESTRICT])
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_DESCRIPTOR_SET, 0])
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_BINDING, s.buffers])
+    s.buffers += 1
+    Buffer { id, elem }
+}
+
+priv fn Shader.constant(mut s: Shader, ty: u32, bits: u32) -> u32 {
+    let key = (ty.to_u64() << 32) | bits.to_u64()
+    if s.constants.lookup(key) is .Some(id) { return id }
+    let id = s.fresh()
+    emit(mut s.globals, OP_CONSTANT, [ty, id, bits])
+    s.constants.insert(key, id)
+    id
+}
+
+/// The `u32` constant `x`.
+priv fn Shader.u(mut s: Shader, x: u32) -> u32 { s.constant(T_U32, x) }
+
+/// The `f32` constant zero.
+priv fn Shader.f0(mut s: Shader) -> u32 { s.constant(T_F32, 0) }
+
+/// A function-local variable of pointer type `pointer`, set to `init` here.
+priv fn Shader.local(mut s: Shader, pointer: u32, init: u32) -> u32 {
+    let id = s.fresh()
+    emit(mut s.locals, OP_VARIABLE, [pointer, id, SC_FUNCTION])
+    s.store(id, init)
+    id
+}
+
+// ---- Expressions -------------------------------------------------------------------------------
+
+/// Emits `op` with result type `ty` and returns its result id.
+priv fn Shader.op(mut s: Shader, op: u32, ty: u32, operands: [u32]) -> u32 {
+    let id = s.fresh()
+    let all: Vec<u32> = [ty, id]
+    append(mut all, operands)
+    emit(mut s.body, op, all)
+    id
+}
+
+priv fn Shader.add(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_I_ADD, T_U32, [a, b]) }
+priv fn Shader.mul(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_I_MUL, T_U32, [a, b]) }
+priv fn Shader.div(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_U_DIV, T_U32, [a, b]) }
+priv fn Shader.rem(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_U_MOD, T_U32, [a, b]) }
+priv fn Shader.fadd(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_F_ADD, T_F32, [a, b]) }
+priv fn Shader.fmul(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_F_MUL, T_F32, [a, b]) }
+priv fn Shader.less(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_U_LESS_THAN, T_BOOL, [a, b]) }
+
+/// `a + k` for a constant `k`.
+priv fn Shader.add_k(mut s: Shader, a: u32, k: u32) -> u32 {
+    if k == 0 { return a }
+    let c = s.u(k)
+    s.add(a, c)
+}
+
+priv fn Shader.load(mut s: Shader, ty: u32, pointer: u32) -> u32 { s.op(OP_LOAD, ty, [pointer]) }
+
+priv fn Shader.store(mut s: Shader, pointer: u32, value: u32) { emit(mut s.body, OP_STORE, [pointer, value]) }
+
+/// The `x` component of built-in `input`.
+priv fn Shader.input_x(mut s: Shader, input: u32) -> u32 {
+    let v = s.load(T_V3U, input)
+    s.op(OP_COMPOSITE_EXTRACT, T_U32, [v, 0])
+}
+
+/// Push constant number `i`.
+priv fn Shader.push_constant(mut s: Shader, i: u32) -> u32 {
+    let c = s.u(i)
+    let p = s.op(OP_ACCESS_CHAIN, P_PUSH_U32, [V_PUSH, c])
+    s.load(T_U32, p)
+}
+
+priv fn Shader.element(mut s: Shader, b: Buffer, index: u32) -> u32 {
+    let zero = s.u(0)
+    let pointer = match b.elem { .F32 => P_BUF_F32, .U32 => P_BUF_U32, .V4F => P_BUF_V4F }
+    s.op(OP_ACCESS_CHAIN, pointer, [b.id, zero, index])
+}
+
+priv fn Shader.read(mut s: Shader, b: Buffer, index: u32) -> u32 {
+    let p = s.element(b, index)
+    let ty = match b.elem { .F32 => T_F32, .U32 => T_U32, .V4F => T_V4F }
+    s.load(ty, p)
+}
+
+priv fn Shader.write(mut s: Shader, b: Buffer, index: u32, value: u32) {
+    let p = s.element(b, index)
+    s.store(p, value)
+}
+
+/// `variable += value` on an `f32` local.
+priv fn Shader.accumulate(mut s: Shader, variable: u32, value: u32) {
+    let old = s.load(T_F32, variable)
+    let sum = s.fadd(old, value)
+    s.store(variable, sum)
+}
+
+// ---- Control flow ------------------------------------------------------------------------------
+
+/// Opens `for (counter = start; counter < limit; counter += step)`; returns the loop and the
+/// counter's value inside the body. Close it with [[Shader.end_loop]].
+priv fn Shader.begin_loop(mut s: Shader, start: u32, limit: u32, step: u32) -> (Loop, u32) {
+    let counter = s.local(P_FN_U32, start)
+    let step_id = s.u(step)
+    let l = Loop { header: s.fresh(), next: s.fresh(), merge: s.fresh(), counter, step: step_id }
+    let check = s.fresh()
+    let body = s.fresh()
+    emit(mut s.body, OP_BRANCH, [l.header])
+    emit(mut s.body, OP_LABEL, [l.header])
+    emit(mut s.body, OP_LOOP_MERGE, [l.merge, l.next, 0])
+    emit(mut s.body, OP_BRANCH, [check])
+    emit(mut s.body, OP_LABEL, [check])
+    let i = s.load(T_U32, counter)
+    let go = s.less(i, limit)
+    emit(mut s.body, OP_BRANCH_CONDITIONAL, [go, body, l.merge])
+    emit(mut s.body, OP_LABEL, [body])
+    (l, i)
+}
+
+priv fn Shader.end_loop(mut s: Shader, l: Loop) {
+    emit(mut s.body, OP_BRANCH, [l.next])
+    emit(mut s.body, OP_LABEL, [l.next])
+    let i = s.load(T_U32, l.counter)
+    let n = s.add(i, l.step)
+    s.store(l.counter, n)
+    emit(mut s.body, OP_BRANCH, [l.header])
+    emit(mut s.body, OP_LABEL, [l.merge])
+}
+
+/// Opens `if (cond) {`; returns the label [[Shader.end_if]] takes.
+priv fn Shader.begin_if(mut s: Shader, cond: u32) -> u32 {
+    let body = s.fresh()
+    let merge = s.fresh()
+    emit(mut s.body, OP_SELECTION_MERGE, [merge, 0])
+    emit(mut s.body, OP_BRANCH_CONDITIONAL, [cond, body, merge])
+    emit(mut s.body, OP_LABEL, [body])
+    merge
+}
+
+priv fn Shader.end_if(mut s: Shader, merge: u32) {
+    emit(mut s.body, OP_BRANCH, [merge])
+    emit(mut s.body, OP_LABEL, [merge])
+}
+
+// ---- The product -----------------------------------------------------------------------
+
+/// Values that one invocation takes at a time.
+pub const UNIT: u64 = 64
+/// Words of 64 values of x: the bytes, then two `f32` scales and a zero for the formats with 32 values to a scale, or
+/// for the K-quants the `f32` scale and the sums of each 32 bytes.
+pub const X_WORDS: u64 = 19
+const CODES: u32 = 16
+
+/// Whether [[product]] can multiply by the format.
+pub fn takes(f: gguf_runner.quant.Form) -> bool { f is .Q8_0 | .Q4_0 | .Q4_K | .Q5_K | .Q6_K }
+
+/// Words that 64 weights take in the GPU's memory. A K-quant block has one more in front, with its `f16` scales.
+///
+/// The first word holds two `f16` scales (`Q8_0`, `Q4_0`), two scales and two minimums as bytes (`Q4_K`, `Q5_K`), or
+/// four scales (`Q6_K`). The codes follow. Those of `Q8_0` are bytes. The others have 8 words of low halves,
+/// where byte `j` holds elements `j` and `j + 32`; then `Q5_K` has 2 words of fifth bits, bit `i` of byte `j` of word
+/// `h` for element `32 h + 4 i + j`, and `Q6_K` 4 words of top pairs, pair `i` of byte `j` for element `16 i + j`.
+/// `Q4_0` and `Q6_K` have their highest bit flipped, which makes the codes two's complement.
+pub fn unit_words(f: gguf_runner.quant.Form) -> u64 { match f { .Q8_0 => 17, .Q4_0 | .Q4_K => 9, .Q5_K => 11, _ => 13 } }
+
+/// Words of a row of `cols` weights.
+pub fn row_words(f: gguf_runner.quant.Form, cols: u64) -> u64 { cols / UNIT * unit_words(f) + if f.is_k() { cols / 256 } else { 0 } }
+
+/// 64 weights in registers: 16 words of signed bytes, and what they are scaled by.
+priv struct Weights {
+    codes: Vec<u32>
+    /// `f32` for the formats with 32 values to a scale, integers for the K-quants.
+    scales: Vec<u32>
+    mins: Vec<u32>
+    /// The block's own scales, as `f32`.
+    d: u32
+    dmin: u32
+}
+
+/// `Y[t][m] = dot(W[m], X[t])` for `batch` vectors, with `W` of format `f` laid out as [[unit_words]] says. Bindings: W, X
+/// (`u32` words), Y. Push: the rows, the 64s in a row, and how many words lie between one vector's outputs and the
+/// next one's, and between two vectors in X. Dispatch `ceil(M / rows)`.
+///
+/// One workgroup owns `rows` rows. Its 64 invocations split the columns: invocation `i` takes the 64s numbered
+/// `i, i + 64, ...`, and a subgroup sum joins them. That is only correct when the workgroup is one subgroup, so the
+/// pipeline must pin a subgroup size of [[LOCAL_SIZE]].
+///
+/// Weights are fetched and unpacked once for all vectors. Each vector's sums are formed in the same order whatever
+/// the batch.
+pub fn product(f: gguf_runner.quant.Form, rows: u32, batch: u32) -> Vec<u32>
+    requires rows > 0 && batch > 0 && takes(f)
+{
+    let s = Shader.new()
+    for c in [CAP_GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM_ARITHMETIC, CAP_DOT_PRODUCT_INPUT_4X8_BIT_PACKED, CAP_DOT_PRODUCT] { emit(mut s.capabilities, OP_CAPABILITY, [c]) }
+    // Part of the core language only from SPIR-V 1.6 on.
+    emit_named(mut s.capabilities, OP_EXTENSION, [], "SPV_KHR_integer_dot_product", [])
+    let w = s.buffer(.U32, true)
+    let x = s.buffer(.U32, true)
+    let y = s.buffer(.F32, false)
+    let m = s.push_constant(0)
+    let units = s.push_constant(1)
+    let apart = s.push_constant(2)
+    let x_apart = s.push_constant(3)
+    let lane = s.input_x(V_LOCAL_ID)
+    let group = s.input_x(V_WORKGROUP_ID)
+    let each = s.u(unit_words(f).to_u32())
+    let row_size = s.mul(units, each)
+    if f.is_k() {
+        let four = s.u(4)
+        let blocks = s.div(units, four)
+        row_size = s.add(row_size, blocks)
+    }
+    let rows_id = s.u(rows)
+    let first_row = s.mul(group, rows_id)
+    let one = s.u(1)
+    let last_row = s.op(OP_I_SUB, T_U32, [m, one])
+    let zero = s.f0()
+    // Past the last row, re-read the last one rather than run off the buffer; it is never written.
+    let starts: Vec<u32> = []
+    for r in 0..rows {
+        let row = s.add_k(first_row, r)
+        let clamped = s.op(OP_EXT_INST, T_U32, [GLSL, GLSL_U_MIN, row, last_row])
+        starts.push(s.mul(clamped, row_size))
+    }
+    let sums: Vec<u32> = []
+    for _ in 0..rows * batch { sums.push(s.local(P_FN_F32, zero)) }
+    let (l, unit) = s.begin_loop(lane, units, LOCAL_SIZE)
+    // Where the unit starts in its row, and its block, which begins with a word of its own.
+    let at = s.mul(unit, each)
+    let head = at
+    if f.is_k() {
+        let four = s.u(4)
+        let block = s.div(unit, four)
+        let block_size = s.u(4 * unit_words(f).to_u32() + 1)
+        head = s.mul(block, block_size)
+        let before = s.add_k(block, 1)
+        at = s.add(at, before)
+    }
+    let weights: Vec<Weights> = []
+    for start in starts {
+        let from = s.add(start, at)
+        let block = s.add(start, head)
+        weights.push(s.weights(f, w, from, block))
+    }
+    let x_words = s.u(X_WORDS.to_u32())
+    let x_at = s.mul(unit, x_words)
+    for t in 0..batch.to_u64() {
+        let xs = s.words(x, x_at, X_WORDS.to_u32())
+        for r in 0..rows.to_u64() {
+            let dot = s.unit_dot(f, weights[r], xs)
+            s.accumulate(sums[t * rows.to_u64() + r], dot)
+        }
+        if t + 1 < batch.to_u64() { x_at = s.add(x_at, x_apart) }
+    }
+    s.end_loop(l)
+    let scope = s.u(SCOPE_SUBGROUP)
+    let totals: Vec<u32> = []
+    for sum in sums {
+        let part = s.load(T_F32, sum)
+        totals.push(s.op(OP_GROUP_NON_UNIFORM_F_ADD, T_F32, [scope, GROUP_OPERATION_REDUCE, part]))
+    }
+    let zero_u = s.u(0)
+    let leader = s.op(OP_I_EQUAL, T_BOOL, [lane, zero_u])
+    let guard = s.begin_if(leader)
+    for r in 0..rows {
+        let row = s.add_k(first_row, r)
+        let inside = s.less(row, m)
+        let row_guard = s.begin_if(inside)
+        let to = row
+        for t in 0..batch {
+            s.write(y, to, totals[(t * rows + r).to_u64()])
+            if t + 1 < batch { to = s.add(to, apart) }
+        }
+        s.end_if(row_guard)
+    }
+    s.end_if(guard)
+    s.finish()
+}
+
+/// `count` words of `b` from word `start` on.
+priv fn Shader.words(mut s: Shader, b: Buffer, start: u32, count: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count {
+        let at = s.add_k(start, i)
+        out.push(s.read(b, at))
+    }
+    out
+}
+
+/// `word` shifted left by `by` bits, or right by `-by`, and masked in each byte.
+priv fn Shader.bits(mut s: Shader, word: u32, by: i32, mask: u32) -> u32 {
+    let moved = word
+    if by != 0 {
+        let k = s.u(by.abs().to_u32())
+        moved = s.op(if by > 0 { OP_SHIFT_LEFT } else { OP_SHIFT_RIGHT }, T_U32, [word, k])
+    }
+    let every = s.u(mask * 0x0101_0101)
+    s.op(OP_BITWISE_AND, T_U32, [moved, every])
+}
+
+priv fn Shader.either(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_BITWISE_OR, T_U32, [a, b]) }
+
+/// Byte `i` of `word`.
+priv fn Shader.byte(mut s: Shader, word: u32, i: u32, signed: bool) -> u32 {
+    let (at, size) = (s.u(8 * i), s.u(8))
+    if !signed { return s.op(OP_BIT_FIELD_U_EXTRACT, T_U32, [word, at, size]) }
+    let v = s.op(OP_BITCAST, T_I32, [word])
+    s.op(OP_BIT_FIELD_S_EXTRACT, T_I32, [v, at, size])
+}
+
+/// Fetches the 64 weights at word `at`, whose block starts at word `block`. `Q4_0` codes come out times 16 and `Q6_K`
+/// codes times 4.
+priv fn Shader.weights(mut s: Shader, f: gguf_runner.quant.Form, w: Buffer, at: u32, block: u32) -> Weights {
+    let all = s.words(w, at, unit_words(f).to_u32())
+    let out = Weights { codes: [], scales: [], mins: [], d: 0, dmin: 0 }
+    for i in 0..CODES.to_u64() {
+        let high = i / 8 == 1
+        let code = match f {
+            .Q8_0 => all[1 + i]
+            .Q4_0 => s.bits(all[1 + i % 8], if high { 0 } else { 4 }, 0xf0)
+            .Q6_K => {
+                let low = s.bits(all[1 + i % 8], if high { -2 } else { 2 }, 0x3c)
+                let top = s.bits(all[9 + i % 4], 6 - 2 * (i / 4).to_i32(), 0xc0)
+                s.either(low, top)
+            }
+            _ => s.bits(all[1 + i % 8], if high { -4 } else { 0 }, 0x0f)
+        }
+        if f == .Q5_K {
+            let fifth = s.bits(all[9 + i / 8], 4 - (i % 8).to_i32(), 0x10)
+            code = s.either(code, fifth)
+        }
+        out.codes.push(code)
+    }
+    if !f.is_k() {
+        for half in 0..2u32 { out.scales.push(s.unpack_scale(all[0], half)) }
+        return out
+    }
+    let first = s.read(w, block)
+    out.d = s.unpack_scale(first, 0)
+    if f == .Q6_K {
+        for i in 0..4u32 { out.scales.push(s.byte(all[0], i, true)) }
+        return out
+    }
+    out.dmin = s.unpack_scale(first, 1)
+    for i in 0..2u32 {
+        out.scales.push(s.byte(all[0], i, false))
+        out.mins.push(s.byte(all[0], i + 2, false))
+    }
+    out
+}
+
+/// Dot product of 64 weights with 64 values of x.
+priv fn Shader.unit_dot(mut s: Shader, f: gguf_runner.quant.Form, w: Weights, xs: [u32]) -> u32 {
+    if !f.is_k() {
+        let parts: Vec<u32> = []
+        for half in 0..2u64 {
+            let dot = s.word_dots(w.codes[half * 8..half * 8 + 8], xs[half * 8..half * 8 + 8])
+            let whole = s.op(OP_CONVERT_S_TO_F, T_F32, [dot])
+            let scale = s.op(OP_BITCAST, T_F32, [xs[16 + half]])
+            let both = s.fmul(w.scales[half], scale)
+            parts.push(s.fmul(whole, both))
+        }
+        let sum = s.fadd(parts[0], parts[1])
+        if f == .Q8_0 { return sum }
+        let sixteenth = s.f(0.0625)
+        return s.fmul(sum, sixteenth)
+    }
+    let scale = s.op(OP_BITCAST, T_F32, [xs[16]])
+    let each = CODES.to_u64() / w.scales.len()
+    let dots: Vec<u32> = []
+    for i in 0..w.scales.len() { dots.push(s.word_dots(w.codes[i * each..(i + 1) * each], xs[i * each..(i + 1) * each])) }
+    let sum = s.weighted(dots, w.scales)
+    let main = s.fmul(sum, w.d)
+    if f == .Q6_K {
+        let quarter = s.f(0.25)
+        main = s.fmul(main, quarter)
+    } else {
+        let least = s.weighted(xs[17..19], w.mins)
+        let less = s.fmul(least, w.dmin)
+        main = s.op(OP_F_SUB, T_F32, [main, less])
+    }
+    s.fmul(main, scale)
+}
+
+/// The integer sum of `a[i] * b[i]`, as a float.
+priv fn Shader.weighted(mut s: Shader, a: [u32], b: [u32]) -> u32 {
+    let sum = s.op(OP_I_MUL, T_I32, [a[0], b[0]])
+    for i in 1..a.len() {
+        let part = s.op(OP_I_MUL, T_I32, [a[i], b[i]])
+        sum = s.op(OP_I_ADD, T_I32, [sum, part])
+    }
+    s.op(OP_CONVERT_S_TO_F, T_F32, [sum])
+}
+
+/// The sum of the products of all bytes, as signed integers.
+priv fn Shader.word_dots(mut s: Shader, w: [u32], xs: [u32]) -> u32 {
+    let sum = s.op(OP_S_DOT, T_I32, [w[0], xs[0], PACKED_VECTOR_4X8_BIT])
+    for i in 1..w.len() {
+        let part = s.op(OP_S_DOT, T_I32, [w[i], xs[i], PACKED_VECTOR_4X8_BIT])
+        sum = s.op(OP_I_ADD, T_I32, [sum, part])
+    }
+    sum
+}
+
+/// The `f32` constant `x`.
+priv fn Shader.f(mut s: Shader, x: f32) -> u32 { s.constant(T_F32, x.to_bits()) }
+
+/// The fp16 in half `half` of `word` (0 = low), widened to f32.
+priv fn Shader.unpack_scale(mut s: Shader, word: u32, half: u32) -> u32 {
+    let both = s.op(OP_EXT_INST, T_V2F, [GLSL, GLSL_UNPACK_HALF_2X16, word])
+    s.op(OP_COMPOSITE_EXTRACT, T_F32, [both, half])
+}
+
+// ---- Tests of private companions, which only this file can name -------------------------------
+
+test "constants are declared once" {
+    let s = Shader.new()
+    let a = s.u(7)
+    assert s.u(7) == a
+    assert s.u(8) != a
+    // The same bits as another type are another constant.
+    assert s.u(0) != s.f0()
+}

@@ -5,10 +5,14 @@
 namespace dory2
 
 const USAGE: str = "usage: dory2.exe --inspect FILE.gguf
-       dory2.exe --self-test
+       dory2.exe --self-test [--part core|speculation|engines|speed] [--dsp-dir DIR]
        dory2.exe --model FILE.gguf --prompt TEXT [--loops 1..4] [--max-tokens N] [--no-think] [--raw]
                  [--temp T] [--top-p P] [--top-k K] [--seed N]
-       dory2.exe --model FILE.gguf --prompt TEXT --bench [--max-tokens N]
+                 [--speculate] [--draft-k 1..8] [--draft-p P]
+                 [--backend cpu|gpu|tri] [--tri-split C,G,N] [--tri-split-1 C,G,N] [--dsp-dir DIR]
+       dory2.exe --model FILE.gguf --chat [--context N] [the options above, but no --prompt]
+       dory2.exe --model FILE.gguf --prompt TEXT --bench [--loops 1..4] [--speculate] [--max-tokens N]
+       dory2.exe --model FILE.gguf --prefix-bench [--loops 1..4] [--speculate] [--prefix-tokens N]
        dory2.exe --model FILE.gguf --prompt TEXT --top [--loops 1..4]
 
 --prompt streams the reply to stdout; everything else goes to stderr.
@@ -16,15 +20,31 @@ const USAGE: str = "usage: dory2.exe --inspect FILE.gguf
 the file's own setting.
 --no-think closes the model's reasoning before it starts. --raw continues the text as it is, without the
 chat format.
---bench writes the reply at 1 loop, then at 4, and compares their speeds.
+--speculate lets the model draft tokens at 1 loop and check them at --loops in one batch. The output is what
+--loops alone gives. --draft-k is how many it drafts at a time (default 4). It stops drafting early once
+the draft gives all its guesses together a chance below --draft-p (default 0.4; 0 always drafts --draft-k).
+--chat answers one line of stdin at a time and keeps the conversation in memory, up to --context tokens
+(default 4096). /reset forgets it, /loops N rereads it at N loops, /quit leaves.
+--backend says what computes the large matrix products: the CPU (default), the Adreno GPU, or tri: the CPU, the
+GPU and the Hexagon NPU together. The last two copy their part of the weights and drop it from the file's
+mapping. The NPU helps to read a prompt, in batches of 16 to 128 tokens; the CPU and the GPU write the reply.
+--tri-split divides the rows between the three for the prompt (default 13,7,80), and --tri-split-1 between the
+first two for the reply (default 60,40,0).
+--dsp-dir is where the NPU's library is, by default ADSP_LIBRARY_PATH or the first of the usual places.
+--bench writes the reply at 1 loop, then at 4 or --loops, then with --speculate, and compares their speeds.
+--prefix-bench asks two questions about a log of about --prefix-tokens (default 1024). The second must find a
+code in what the first one left in memory.
 --top prints the five likeliest next tokens after each token of the prompt.
 
 --temp 0, the default, always takes the likeliest token. Above 0 it samples, from the --top-k likeliest
 tokens (default 0, for all) that make up --top-p of the probability (default 0.95).
 "
 
-/// Tokens prefilled together. Larger batches need more scratch and gain little.
+/// Tokens prefilled together on the CPU or the GPU. Larger batches need more scratch and gain little.
 const BATCH: u64 = 32
+
+/// Tokens prefilled together. The NPU gains from more.
+priv fn Options.batch(o: Options) -> u64 { if o.backend == .Tri { dory2.engines.BATCH } else { BATCH } }
 
 priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
 priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
@@ -45,6 +65,13 @@ priv fn padded(text: str, width: u64) -> str {
 @derive(Show)
 struct BadUsage { why: str }
 
+/// The backend would copy more weights than there is room for.
+@derive(Show)
+struct TooLittleMemory { need: u64, free: u64 }
+
+/// Memory left for Windows and everything else.
+const SPARE: u64 = 1 << 31
+
 struct Options {
     self_test: bool = false
     bench: bool = false
@@ -59,6 +86,35 @@ struct Options {
     max_tokens: u64 = 256
     /// 0 for the file's own.
     loops: u64 = 0
+    chat: bool = false
+    prefix_bench: bool = false
+    prefix_tokens: u64 = 1024
+    context: u64 = 4096
+    speculate: bool = false
+    drafts: u64 = 4
+    floor: f64 = 0.4
+    backend: Backend = .Cpu
+    split_few: Option<dory2.engines.Split> = .None
+    split_many: Option<dory2.engines.Split> = .None
+    dsp_dir: str = ""
+    /// The only part of the self-test to run, or empty for all.
+    part: str = ""
+}
+
+@derive(Copy, Eq)
+enum Backend { Cpu, Gpu, Tri }
+
+/// How `tri` divides the rows of a prompt by default, by measurement.
+const TRI: dory2.engines.Split = dory2.engines.Split { cpu: 13, gpu: 7, npu: 80 }
+/// And how it does for a few tokens. One and several are divided alike: a row that every product computes on the same
+/// engine is the same to the bit alone or in a batch, and speculation then gives exactly the tokens it would without.
+const TRI_FEW: dory2.engines.Split = dory2.engines.Split { cpu: 60, gpu: 40, npu: 0 }
+
+/// Rows for a few vectors, and for many.
+priv fn Options.splits(o: Options) -> (dory2.engines.Split, dory2.engines.Split) {
+    let gpu = dory2.engines.Split { cpu: 0, gpu: 1, npu: 0 }
+    if o.backend == .Gpu { return (gpu, gpu) }
+    (o.split_few ?? TRI_FEW, o.split_many ?? TRI)
 }
 
 priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
@@ -74,6 +130,9 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             "--raw" => { o.raw = true }
             "--top" => { o.top = true }
             "--no-think" => { o.think = false }
+            "--speculate" => { o.speculate = true }
+            "--chat" => { o.chat = true }
+            "--prefix-bench" => { o.prefix_bench = true }
             _ => { flag = false }
         }
         if flag { continue }
@@ -89,6 +148,32 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
                 o.loops = parse_count(value)?
                 if o.loops == 0 { fail BadUsage { why: "--loops starts at 1" } }
             }
+            "--draft-k" => {
+                o.drafts = parse_count(value)?
+                if o.drafts == 0 || o.drafts > dory2.speculate.MOST { fail BadUsage { why: "--draft-k goes from 1 to ${dory2.speculate.MOST}" } }
+            }
+            "--draft-p" => { o.floor = parse_real(value, 1.0)? }
+            "--backend" => {
+                o.backend = match value {
+                    "cpu" => .Cpu
+                    "gpu" => .Gpu
+                    "tri" => .Tri
+                    _ => fail BadUsage { why: "unknown backend '$value'" }
+                }
+            }
+            "--tri-split" => { o.split_many = .Some(parse_split(value)?) }
+            "--tri-split-1" => {
+                let s = parse_split(value)?
+                if s.npu > 0 { fail BadUsage { why: "the NPU is too slow for a few tokens: --tri-split-1 must end in 0" } }
+                o.split_few = .Some(s)
+            }
+            "--part" => {
+                if value != "core" && value != "speculation" && value != "engines" && value != "speed" { fail BadUsage { why: "unknown part '$value'" } }
+                o.part = value.clone()
+            }
+            "--dsp-dir" => { o.dsp_dir = value.clone() }
+            "--context" => { o.context = parse_count(value)? }
+            "--prefix-tokens" => { o.prefix_tokens = parse_count(value)? }
             "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
             "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
             "--top-k" => { o.sampling.top_k = parse_count(value)? }
@@ -96,13 +181,18 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             _ => fail BadUsage { why: "unknown option '$name'" }
         }
     }
-    if !o.self_test && o.inspect.is_empty() && (o.model.is_empty() || o.prompt.is_empty()) {
-        fail BadUsage { why: "give --inspect, --self-test, or --model and --prompt" }
+    if !o.self_test && o.inspect.is_empty() && (o.model.is_empty() || (o.prompt.is_empty() && !o.chat && !o.prefix_bench)) {
+        fail BadUsage { why: "give --inspect, --self-test, or --model with --prompt, --chat or --prefix-bench" }
     }
     o
 }
 
 priv fn parse_count(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } } }
+
+priv fn parse_split(text: str) -> dory2.engines.Split fails { BadUsage } {
+    let .Some(s) = dory2.engines.Split.parse(text) else { fail BadUsage { why: "a split has three parts, like 50,40,10" } }
+    s
+}
 
 /// A number from 0 to `most`.
 priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
@@ -115,8 +205,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let args = std.os.args()
     try {
         let o = parse_args(args)?
-        provide { std.tasks.PoolTasks, dory2.memory.Win32, dory2.model.LinearBackend.CpuPool } {
-            if o.self_test { self_test()? } else if !o.inspect.is_empty() { inspect(o.inspect)? } else { run(o)? }
+        provide { std.tasks.PoolTasks, dory2.memory.Win32, dory2.memory.Copies, dory2.vulkan.Win32, dory2.npu.Win32, dory2.kernels.Symbols, std.Unsafe, dory2.model.LinearBackend.CpuPool } {
+            provide { dory2.kernels.KernelAbi, dory2.kernels.Kernel.Live, dory2.vulkan.Vk, dory2.vulkan.Queue.Live, dory2.npu.Abi, dory2.npu.Calls.Live } {
+                if o.self_test { self_test(o)? } else if !o.inspect.is_empty() { inspect(o.inspect)? } else { run(o)? }
+            }
         }
     } catch {
         BadUsage { why } => {
@@ -135,6 +227,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         dory2.tokenizer.Error.BadToken { text } => report("the tokenizer can't place '$text'")
         dory2.model.Error.BadToken { token } => report("token $token isn't in the vocabulary")
         dory2.model.Error.ContextFull { pos, more } => report("no room for $more tokens after $pos")
+        TooLittleMemory { need, free } => report("this needs ${gigabytes(need)} of free memory, ${gigabytes(SPARE)} of it to spare, and there is ${gigabytes(free)}")
+        dory2.vulkan.Error { op, code } => report("couldn't $op on the GPU: status $code")
+        dory2.npu.Error { op, code } => report("couldn't $op for the NPU: status 0x${std.text.fmt_hex_u64(code.to_u64(), 0)}")
         dory2.model.BackendError { code } => report("the compute device failed with status $code")
         std.sys.IoError { path, kind } => report("$path: $kind")
         // The rest are the ways a GGUF header can be malformed.
@@ -238,8 +333,9 @@ priv fn shown(v: dory2.gguf_mmap.Value, data: [u8]) -> str {
 
 // --- Inference ---------------------------------------------------------------------------------
 
-priv fn run(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
-    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, BadUsage }
+priv fn run(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, dory2.memory.Win32, dory2.memory.Copies, dory2.model.LinearBackend, dory2.kernels.Symbols, dory2.kernels.Kernel, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.vulkan.Queue, dory2.npu.Win32, dory2.npu.Abi, dory2.npu.Calls, std.Unsafe }
+    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, dory2.vulkan.Error, dory2.npu.Error, BadUsage, TooLittleMemory }
 {
     let start = std.perf.now_ns()
     let map = dory2.gguf_mmap.open_map(o.model)?
@@ -251,70 +347,351 @@ priv fn run(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks
     if o.loops > m.config.max_loops { fail BadUsage { why: "this model runs at most ${m.config.max_loops} loops" } }
     let free = dory2.memory.available()
     if free < data.len() { note("warning: only ${gigabytes(free)} of memory is free for ${gigabytes(data.len())} of weights; Windows will reread them from disk") }
-    let _ = dory2.gguf_mmap.warm(data).black_box()
-    note("loaded ${gigabytes(data.len())} in ${fixed(seconds(std.perf.now_ns() - start), 1)} s, ${std.tasks.Tasks.width()} threads")
-
-    let tokens: Vec<u32> = []
-    if o.raw || o.top { k.encode(mut tokens, o.prompt) } else { tokens = k.chat(o.prompt, o.think)? }
-    if tokens.len() + o.max_tokens > m.config.context { fail BadUsage { why: "the prompt and reply together pass ${m.config.context} tokens" } }
-    let runs: Vec<u64> = if o.bench { [1, m.config.max_loops] } else if o.loops > 0 { [o.loops] } else { [m.config.loops] }
-    let speeds: Vec<Speed> = []
-    for loops in runs {
-        note("")
-        if o.top { top(m, k, tokens, loops)? } else { speeds.push(reply(m, k, o, tokens, loops)?) }
+    if o.backend == .Cpu {
+        let _ = dory2.gguf_mmap.warm(data).black_box()
+        note("loaded ${gigabytes(data.len())} in ${fixed(seconds(std.perf.now_ns() - start), 1)} s, ${std.tasks.Tasks.width()} threads")
+        return work(m, k, o)?
     }
-    if o.bench {
-        note("\nloops  prefill tok/s  decode tok/s  weights read/token  effective bandwidth")
-        for s in speeds {
-            let bytes = m.bytes_per_token(s.loops)
-            note("  ${padded("${s.loops}", 5)}${padded(fixed(s.prefill, 1), 15)}${padded(fixed(s.decode, 2), 14)}${padded(gigabytes(bytes), 20)}${fixed(bytes.to_f64() * s.decode / 1.0e9, 1)} GB/s")
+    let (near, far) = o.splits()
+    let groups = m.groups()
+    let all = dory2.engines.Needs {}
+    for slots in groups { all.add(m.weights(slots), near, far, o.batch(), dory2.engines.LEAST) }
+    // What the CPU reads from the file stays mapped; the copies come on top of it.
+    let need = std.num.max(data.len(), all.gpu + all.npu) + SPARE
+    if free < need { fail TooLittleMemory { need, free } }
+    if far.npu > 0 { note("NPU library in ${find_library(o.dsp_dir)?}") }
+    let e = dory2.engines.Engines.open(near, far, o.batch(), all, dory2.engines.LEAST)?
+    defer dory2.engines.Engines.close(move e)
+    for slots in groups { e.plan(m.weights(slots))? }
+    for slots in groups { e.warm(m.weights(slots)) }
+    note("loaded in ${fixed(seconds(std.perf.now_ns() - start), 1)} s: ${gigabytes(e.npu_bytes)} of weights where the CPU, the NPU and ${e.name()} can read them, ${gigabytes(e.gpu_bytes)} for the CPU and the GPU, the rest mapped; ${std.tasks.Tasks.width()} threads; rows CPU/GPU/NPU ${near.name()} for up to ${dory2.engines.WIDE - 1} tokens, ${far.name()} for more")
+    let code = work_on(e.work, m, k, o)?
+    for line in e.work.report() { note(line) }
+    note("${gigabytes(free - std.num.min(free, dory2.memory.available()))} less memory is free than before the start")
+    code
+}
+
+/// [[work]] on the devices. A layer may borrow only what a parameter lends it.
+priv fn work_on(w: view dory2.engines.Work, m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.memory.Copies, dory2.kernels.Kernel, dory2.vulkan.Queue, dory2.npu.Calls, std.Unsafe }
+    fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, BadUsage }
+{
+    provide { dory2.engines.LinearBackend.Engines(w) } { work(m, k, o)? }
+}
+
+/// Makes sure the NPU's driver will find our DSP library, and says where: in `asked`, or else where
+/// `ADSP_LIBRARY_PATH` says, or else in the first likely place that has it.
+priv fn find_library(asked: str) -> str
+    needs { std.sys.Env, std.sys.Fs, dory2.npu.Win32, dory2.vulkan.Win32 } fails { dory2.npu.Error, BadUsage }
+{
+    if asked.is_empty() {
+        // It may name another library's directory, or several.
+        if std.sys.Env.var(dory2.npu.PATH_VARIABLE) is .Some(set) {
+            for p in set.split(";") { if !p.is_empty() && (std.sys.Fs.exists("$p\\${dory2.npu.SKEL}") ?? false) { return set.clone() } }
+        }
+    }
+    let near = dory2.npu.program_dir()
+    let places: Vec<str> = if asked.is_empty() { [near.clone(), "$near\\..\\dsp_hmx\\build", "$near\\dsp_hmx\\build", "..\\dsp_hmx\\build", "dsp_hmx\\build"] } else { [asked.clone()] }
+    for p in places {
+        if !(std.sys.Fs.exists("$p\\${dory2.npu.SKEL}") ?? false) { continue }
+        // The driver doesn't look relative to our directory.
+        let whole = dory2.npu.full_path(p)
+        dory2.npu.set_library_dir(whole)?
+        return whole
+    }
+    fail BadUsage { why: "no ${dory2.npu.SKEL} in ${std.text.join(places, ", ")}; give its directory with --dsp-dir" }
+}
+
+/// Whatever the options ask for, on the backend at hand.
+priv fn work(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
+    fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError, BadUsage }
+{
+    let loops = if o.loops > 0 { o.loops } else { m.config.loops }
+    let fine = true
+    if o.chat {
+        chat(m, k, o, loops)?
+    } else if o.prefix_bench {
+        fine = prefix_bench(m, k, o, loops)?
+    } else {
+        let tokens: Vec<u32> = []
+        if o.raw || o.top { k.encode(mut tokens, o.prompt) } else { tokens = k.chat(o.prompt, o.think)? }
+        if tokens.len() + o.max_tokens > m.config.context { fail BadUsage { why: "the prompt and reply together pass ${m.config.context} tokens" } }
+        if o.top { top(m, k, tokens, loops)? } else if o.bench { fine = bench_reply(m, k, o, tokens)? } else {
+            let _ = reply(m, k, o, tokens, loops, o.speculate)?
         }
     }
     let used = dory2.memory.usage()
     note("peak memory: ${gigabytes(used.peak_working_set)} resident with the mapped weights, ${gigabytes(used.peak_commit)} committed")
-    0
+    if fine { 0 } else { 1 }
 }
 
-@derive(Copy)
-struct Speed { loops: u64, prefill: f64, decode: f64 }
+/// One finished reply.
+struct Made {
+    loops: u64 = 0
+    speculated: bool = false
+    /// All tokens, the stop token too if there was one. The state has taken in all but the last.
+    tokens: Vec<u32> = []
+    /// Whether the last token is the model's own stop.
+    ended: bool = false
+    prefill: f64 = 0.0
+    decode: f64 = 0.0
+    first_ns: u64 = 0
+    text: Vec<u8> = []
+}
+
+priv fn drafting(o: Options, speculate: bool) -> dory2.speculate.Settings {
+    dory2.speculate.Settings { drafts: if speculate { o.drafts } else { 0 }, floor: o.floor }
+}
 
 /// Reads the prompt and streams the reply.
-priv fn reply(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, tokens: [u32], loops: u64) -> Speed
+priv fn reply(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, tokens: [u32], loops: u64, speculate: bool) -> Made
     needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.model.Error, dory2.model.BackendError }
 {
+    let t = new_talk(m, o, tokens.len() + o.max_tokens, loops, speculate)
+    let rng = start_draws(o)
+    let r = answer(mut t, m, k, tokens, o.sampling, o.max_tokens, k.stops(), mut rng)?
+    note("prefill: ${tokens.len()} tokens, ${fixed(r.prefill, 1)} tok/s, first token in ${fixed(seconds(r.first_ns), 2)} s")
+    note("decode: ${r.tokens.len()} tokens, ${fixed(r.decode, 2)} tok/s, ${t.stats.allocs} heap allocations in the forward passes")
+    if speculate { note_speculation(mut t, m, r)? }
+    r
+}
+
+priv fn new_talk(m: dory2.model.Model, o: Options, context: u64, loops: u64, speculate: bool) -> dory2.speculate.Talk needs { std.sys.Stdio, std.tasks.Tasks } {
     let start = std.perf.now_ns()
-    let s = dory2.model.State.new(m, loops, tokens.len() + o.max_tokens, BATCH)
-    let (recurrent, cache) = s.memory_size()
-    note("$loops loops: ${megabytes(recurrent)} of recurrent state, ${megabytes(cache)} of attention cache for ${s.context} tokens, ready in ${fixed(seconds(std.perf.now_ns() - start), 2)} s")
-    let began = std.perf.now_ns()
-    dory2.model.forward(mut s, m, tokens)?
-    let read = seconds(std.perf.now_ns() - began)
+    let t = dory2.speculate.Talk.new(m, loops, context, o.batch(), drafting(o, speculate))
+    let (recurrent, cache) = t.memory_size()
+    let how = if !speculate { "" } else { ", drafting up to ${o.drafts} tokens at 1 loop${if o.floor > 0.0 { " while they have a chance of ${fixed(o.floor, 2)}" } else { "" }}" }
+    note("$loops loops$how: ${megabytes(recurrent)} of recurrent state, ${megabytes(cache)} of attention cache for $context tokens, ready in ${fixed(seconds(std.perf.now_ns() - start), 2)} s")
+    t
+}
+
+priv fn start_draws(o: Options) -> std.rand.Rng needs { std.sys.Stdio } {
     let seed = o.seed ?? std.perf.now_ns()
     if o.sampling.temperature > 0.0 { note("seed: $seed") }
-    let rng = std.rand.seeded(seed)
+    std.rand.seeded(seed)
+}
+
+/// Takes in `tokens` and streams what the model says to them, at most `most` tokens.
+priv fn answer(mut t: dory2.speculate.Talk, m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, tokens: [u32], how: dory2.sampler.Settings, most: u64, stops: [u32], mut rng: std.rand.Rng) -> Made
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.model.Error, dory2.model.BackendError }
+{
+    let r = Made { loops: t.target.loops, speculated: t.speculates() }
     let out = Text {}
-    let written = std.perf.now_ns()
-    let made: u64 = 0
-    // Decoding steps timed below: the first token comes from the prefill.
-    let steps: u64 = 0
-    let allocs: u64 = 0
-    while made < o.max_tokens {
-        let next = dory2.sampler.draw(s.logits, o.sampling, mut rng) { x => x }
-        made += 1
-        if k.is_stop(next) { break }
-        out.write(k.bytes(next))?
-        if made == o.max_tokens { break }
-        let before = std.perf.heap_allocs()
-        dory2.model.forward(mut s, m, [next])?
-        allocs += std.perf.heap_allocs() - before
-        steps += 1
+    let began = std.perf.now_ns()
+    t.read(m, tokens)?
+    let read = std.perf.now_ns()
+    r.prefill = tokens.len().to_f64() / seconds(read - began)
+    let fresh: Vec<u32> = [dory2.sampler.draw(t.target.logits, how, mut rng) { x => x }]
+    r.first_ns = std.perf.now_ns() - began
+    loop {
+        for id in fresh {
+            r.tokens.push(id)
+            for s in stops { if s == id { r.ended = true } }
+            if !r.ended {
+                out.write(k.bytes(id))?
+                r.text.push_bytes(k.bytes(id))
+            }
+        }
+        if r.ended || r.tokens.len() >= most { break }
+        t.next(m, r.tokens[r.tokens.len() - 1], most - r.tokens.len(), how, stops, mut rng)?
+        fresh.clear()
+        fresh.append_copy(t.out)
     }
-    let spent = seconds(std.perf.now_ns() - written)
+    // The first token comes from the prefill.
+    r.decode = (r.tokens.len() - 1).to_f64() / seconds(std.perf.now_ns() - read)
     say("")?
-    let speed = Speed { loops, prefill: tokens.len().to_f64() / read, decode: steps.to_f64() / spent }
-    note("prefill: ${tokens.len()} tokens in ${fixed(read, 2)} s, ${fixed(speed.prefill, 1)} tok/s")
-    note("decode: $made tokens, $steps steps in ${fixed(spent, 2)} s, ${fixed(speed.decode, 2)} tok/s, $allocs heap allocations in the forward passes")
-    speed
+    r
+}
+
+/// How the guesses fared, and the speed against passes of one token at the same loop count, timed right here.
+priv fn note_speculation(mut t: dory2.speculate.Talk, m: dory2.model.Model, r: Made)
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { dory2.model.Error, dory2.model.BackendError }
+{
+    let s = t.stats
+    if s.rounds == 0 { return }
+    let rounds = s.rounds.to_f64()
+    let line = "speculation: ${s.accepted} of ${s.drafted} drafts accepted (${fixed(100.0 * s.accepted.to_f64() / std.num.max(s.drafted, 1).to_f64(), 1)}%), ${s.rounds} checks, ${fixed(s.accepted.to_f64() / rounds, 2)} accepted and ${fixed(s.drafted.to_f64() / rounds, 2)} drafted per check; checks by accepted drafts:"
+    for i in 0..s.by_length.len() { if s.by_length[i] > 0 { line.push(" $i:${s.by_length[i]}") } }
+    note(line)
+    let ms = 1.0e-6 / rounds
+    note("  per check: ${fixed(s.draft_ns.to_f64() * ms, 1)} ms drafting, ${fixed(s.verify_ns.to_f64() * ms, 1)} ms checking, ${fixed(s.settle_ns.to_f64() * ms, 1)} ms taking back")
+    let plain = t.plain_step_ns(m, r.tokens[0], 6)?
+    note("  ${fixed(r.decode * seconds(plain), 2)}x the speed of single tokens at ${r.loops} loops (${fixed(1.0 / seconds(plain), 2)} tok/s, timed after the reply)")
+}
+
+/// The same reply at one loop, at the full count, and with speculation, which must give the same tokens.
+priv fn bench_reply(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, tokens: [u32]) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.model.Error, dory2.model.BackendError }
+{
+    let full = if o.loops > 0 { o.loops } else { m.config.max_loops }
+    let made: Vec<Made> = []
+    if full > 1 { made.push(reply(m, k, o, tokens, 1, false)?) }
+    note("")
+    made.push(reply(m, k, o, tokens, full, false)?)
+    let fine = true
+    if o.speculate {
+        note("")
+        let fast = reply(m, k, o, tokens, full, true)?
+        let slow = made[made.len() - 1].tokens.view_of()
+        if o.sampling.temperature <= 0.0 {
+            fine = fast.tokens == slow
+            note("speculation gave ${if fine { "exactly the same ${slow.len()} tokens" } else { "DIFFERENT tokens, from number ${agreeing(fast.tokens, slow)} on" }}, ${fixed(fast.decode / made[made.len() - 1].decode, 2)}x as fast")
+        }
+        made.push(move fast)
+    }
+    note("\nloops        prefill tok/s  decode tok/s  weights read/token  effective bandwidth")
+    for r in made {
+        let bytes = m.bytes_per_token(r.loops)
+        let read = if r.speculated { padded("", 20) } else { "${padded(gigabytes(bytes), 20)}${fixed(bytes.to_f64() * r.decode / 1.0e9, 1)} GB/s" }
+        note("  ${padded(if r.speculated { "${r.loops} drafted" } else { "${r.loops}" }, 11)}${padded(fixed(r.prefill, 1), 15)}${padded(fixed(r.decode, 2), 14)}$read")
+    }
+    fine
+}
+
+/// How many tokens two replies share from the start.
+priv fn agreeing(a: [u32], b: [u32]) -> u64 {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    i
+}
+
+// --- Conversations -----------------------------------------------------------------------------
+
+/// Answers each line of stdin, continuing from the state that the lines before left.
+priv fn chat(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, loops: u64)
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    let context = std.num.min(std.num.max(o.context, 64), m.config.context)
+    let t = new_talk(m, o, context, loops, o.speculate)
+    let rng = start_draws(o)
+    let stops = k.stops()
+    // Everything the state has taken in, to read again at another loop count.
+    let past: Vec<u32> = []
+    // The last token made, which hasn't gone in, and whether it was the model's own stop.
+    let owed: Option<(u32, bool)> = .None
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    note("one message per line; /reset forgets the conversation, /loops N changes the loop count, /quit leaves")
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let next = lines.next_line() catch {
+            std.Malformed { .. } => {
+                note("that line isn't UTF-8")
+                continue
+            }
+            std.io.TooLong { .. } => {
+                note("that line is too long")
+                break
+            }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let .Some(line) = next else { break }
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text == "/quit" { break }
+        if text == "/reset" {
+            t.clear()
+            past.clear()
+            owed = .None
+            note("[0 of $context tokens in memory]")
+            continue
+        }
+        if text.starts_with("/loops") {
+            let n = std.num.parse_u64(text[6..].trim()) catch { _ => 0 }
+            if n == 0 || n > m.config.max_loops {
+                note("/loops takes a number from 1 to ${m.config.max_loops}")
+                continue
+            }
+            let began = std.perf.now_ns()
+            t = new_talk(m, o, context, n, o.speculate)
+            t.read(m, past)?
+            note("[$n loops, ${past.len()} tokens reread in ${fixed(seconds(std.perf.now_ns() - began), 2)} s]")
+            continue
+        }
+        if text.starts_with("/") {
+            note("unknown command; there are /reset, /loops N and /quit")
+            continue
+        }
+        let tokens: Vec<u32> = []
+        if owed is .Some((id, ended)) {
+            tokens.push(id)
+            tokens.append_copy(k.next_turn(text, o.think, ended)?)
+        } else {
+            tokens = k.chat(text, o.think)?
+        }
+        let room = context - t.target.pos
+        if tokens.len() >= room {
+            note("${tokens.len()} tokens don't fit in the $room left; /reset forgets the conversation")
+            continue
+        }
+        let cached = t.target.pos
+        let r = answer(mut t, m, k, tokens, o.sampling, std.num.min(o.max_tokens, room - tokens.len()), stops, mut rng)?
+        past.append_copy(tokens)
+        for id in r.tokens.view_of()[0..r.tokens.len() - 1] { past.push(id) }
+        owed = .Some((r.tokens[r.tokens.len() - 1], r.ended))
+        note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 2)} s; ${r.tokens.len()} tokens at ${fixed(r.decode, 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${t.target.pos} of $context]")
+    }
+}
+
+/// What [[prefix_bench]] hides in its document and asks for.
+const SECRET: str = "SECRET-KEY-DORY-7391"
+const FIRST_REPLY: u64 = 48
+const SECOND_REPLY: u64 = 256
+
+/// A made-up log of about `size` tokens with [[SECRET]] near its start, and a question about it.
+priv fn first_question(k: dory2.tokenizer.Tokenizer, size: u64) -> str {
+    let doc = "Here is the maintenance log of a water plant.\n\nEntry 1: the plant opened and the crew signed in.\nEntry 2: the label on the control room door was replaced and now reads $SECRET.\n"
+    let places = ["north pump", "filter hall", "south gate", "boiler room", "storage tank", "intake pipe", "roof deck"]
+    let events = ["was inspected and passed", "was cleaned", "needed a new valve", "ran without faults", "was painted", "was shut down for an hour"]
+    let ids: Vec<u32> = []
+    k.encode(mut ids, doc)
+    let i: u64 = 0
+    while ids.len() < size {
+        let line = "Entry ${i + 3}: the ${places[i % 7]} ${events[i % 6]}, and the gauge read ${20 + i * 37 % 60}.\n"
+        k.encode(mut ids, line)
+        doc.push(line)
+        i += 1
+    }
+    doc.push("\nWhat does entry 5 say? Answer in one short sentence.")
+    doc
+}
+
+/// Asks two questions of one state. The first turn reads the document; the second only its own question,
+/// and must find the code in what the first one left. Then a fresh state reads everything the second turn
+/// stood on, for the time that saved. Returns whether the code was found.
+priv fn prefix_bench(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, loops: u64) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    let greedy = dory2.sampler.Settings {}
+    let rng = std.rand.seeded(0)
+    let stops = k.stops()
+    let first = k.chat(first_question(k, o.prefix_tokens), false)?
+    let t = new_talk(m, o, first.len() + FIRST_REPLY + SECOND_REPLY + 64, loops, o.speculate)
+    say("turn 1, cold: ${first.len()} tokens")?
+    let a = answer(mut t, m, k, first, greedy, FIRST_REPLY, stops, mut rng)?
+    say("  first token in ${fixed(seconds(a.first_ns), 3)} s (${fixed(a.prefill, 1)} tok/s), reply at ${fixed(a.decode, 2)} tok/s")?
+
+    let cached = t.target.pos
+    let tokens: Vec<u32> = [a.tokens[a.tokens.len() - 1]]
+    tokens.append_copy(k.next_turn("What does the label on the control room door read now? Reply with the label only.", false, a.ended)?)
+    say("turn 2: ${tokens.len()} new tokens after $cached in memory")?
+    let b = answer(mut t, m, k, tokens, greedy, SECOND_REPLY, stops, mut rng)?
+    say("  first token in ${fixed(seconds(b.first_ns), 3)} s (${fixed(b.prefill, 1)} tok/s), reply at ${fixed(b.decode, 2)} tok/s")?
+
+    let all = first.clone()
+    for id in a.tokens.view_of()[0..a.tokens.len() - 1] { all.push(id) }
+    all.append_copy(tokens)
+    t.clear()
+    let began = std.perf.now_ns()
+    t.read(m, all)?
+    let cold = std.perf.now_ns() - began
+    let same = dory2.sampler.best(t.target.logits) == b.tokens[0]
+    say("the same ${all.len()} tokens read cold: ${fixed(seconds(cold), 3)} s, and the ${if same { "same" } else { "NOT the same" }} first token")?
+    let found = std.text.from_utf8_lossy(b.text).contains(SECRET)
+    say("first token ${fixed(a.first_ns.to_f64() / b.first_ns.to_f64(), 1)}x sooner than in turn 1, ${fixed(cold.to_f64() / b.first_ns.to_f64(), 1)}x sooner than without the memory")?
+    if std.text.from_utf8_lossy(a.text).contains(SECRET) { say("note: turn 1's reply already repeated the code, so turn 2 may have read it there")? }
+    say("recall of $SECRET: ${if found { "PASS" } else { "FAIL" }}")?
+    found && same
 }
 
 /// Writes tokens as they come, holding back a character whose end hasn't arrived.
@@ -379,12 +756,27 @@ priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio }
 const FULL: dory2.gdp.Shape = dory2.gdp.Shape { heads: 96, rows: 32, keys: 8, steps: 3, eps: 1.0e-5 }
 
 /// Repeats the unit tests in this build, because `blood test` runs on the compiler's own x86-64 and
-/// never executes the NEON code. Then times the model's own shapes.
-priv fn self_test() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend }
-    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError }
+/// never executes the NEON code, and has no GPU or NPU. Then times the model's own shapes.
+priv fn self_test(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, dory2.memory.Win32, dory2.memory.Copies, dory2.model.LinearBackend, dory2.kernels.Symbols, dory2.kernels.Kernel, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.vulkan.Queue, dory2.npu.Win32, dory2.npu.Abi, dory2.npu.Calls, std.Unsafe }
+    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError, dory2.vulkan.Error, dory2.npu.Error, BadUsage }
 {
     let r = Report {}
     say("dory2 self-test, ${std.tasks.Tasks.width()} threads")?
+    let all = o.part.is_empty()
+    if all || o.part == "core" { check_core(mut r)? }
+    if all || o.part == "speculation" { check_speculation(mut r)? }
+    if all || o.part == "engines" { check_engines(mut r, o)? }
+    if all || o.part == "speed" { time_kernels()? }
+    if r.failed == 0 {
+        say("\nAll checks passed.")?
+        return 0
+    }
+    say("\n${r.failed} checks FAILED.")?
+    1
+}
+
+priv fn check_core(mut r: Report) needs { std.sys.Stdio, dory2.kernels.Symbols, dory2.kernels.Kernel, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError } {
     for f in [dory2.kernels.Form.Q8_0, .Q4_0, .Q4_K] {
         r.check("kernel ${f.name()}: SDOT rows equal the format's definition", dory2.kernels.check_exact(f))?
     }
@@ -408,10 +800,27 @@ priv fn self_test() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.W
     r.check("model: batched and token-by-token logits differ by ${fixed(batch * 1.0e6, 2)} ppm", batch < 1.0e-6)?
     let backend = dory2.model.backend_error(.Q8_0)?
     r.check("model: Q8_0 logits are within ${fixed(backend * 100.0, 2)}% of the f64 backend's", backend < 0.1)?
+    r.check("kernel Q8_0: reading weights by address gives the same bits", dory2.kernels.spans_exact(dory2.kernels.Symbols.tile().raw()))?
     r.check("tokenizer: splitting, merging and the chat format", dory2.tokenizer.self_check())?
     r.check("sampler: draws follow temperature, top-k and top-p", dory2.sampler.self_check())?
     r.check("memory: Win32 structures line up", dory2.memory.self_check())?
+}
 
+priv fn check_speculation(mut r: Report) needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.Win32, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError } {
+    r.check("recurrent state: tokens taken back leave every bit as it was, at full size", dory2.gdp.rollback_exact(FULL))?
+    let undone = dory2.speculate.rollback_check(.Q8_0)?
+    r.check("model: checking 5 tokens and keeping 0 to 5 equals reading only those, bit for bit", undone == 0)?
+    for alpha in [1.0f32, -1.0, -2.5] {
+        let f = dory2.speculate.greedy_check(.Q8_0, alpha, [1, 2, 3, 4], [1, 2, 3, 4, 5, 6, 7, 8], 40)?
+        r.check("speculation: greedy tokens and states equal plain decoding's in 128 runs, ${f.accepted} of ${f.drafted} drafts accepted, ${f.allocs} heap allocations", f.wrong == 0 && f.accepted > 0 && f.accepted < f.drafted && f.allocs == 0)?
+    }
+    r.check("speculation: kept and replaced guesses follow the target's distribution", dory2.sampler.lossless())?
+    let gap = dory2.speculate.sampling_gap(4000)?
+    r.check("speculation: sampled tokens are as frequent as without it, within ${fixed(gap * 100.0, 2)} points over 4000 replies", gap < 0.04)?
+}
+
+/// Times the model's own shapes on the CPU.
+priv fn time_kernels() needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     say("\nQ8_0 products, best and median of $RUNS runs. GB/s counts weight bytes read.")?
     let shapes = [("GDP projections", 14720u64, 3072u64), ("GDP output", 3072, 3072), ("MLP up", 12288, 3072), ("MLP down", 3072, 12288), ("adapter down", 256, 3072), ("adapter up", 3072, 256), ("output", 131072, 3072)]
     for (name, rows, cols) in shapes { bench(name, rows, cols, 1)? }
@@ -422,12 +831,40 @@ priv fn self_test() -> u8 needs { std.sys.Stdio, std.tasks.Tasks, dory2.memory.W
     bench_gdp(1)?
     bench_gdp(BATCH)?
     bench_loops()?
-    if r.failed == 0 {
-        say("\nAll checks passed.")?
-        return 0
+}
+
+/// The devices against `f64`, and what they are good for.
+priv fn check_engines(mut r: Report, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, dory2.memory.Win32, dory2.memory.Copies, dory2.kernels.Symbols, dory2.kernels.Kernel, dory2.vulkan.Win32, dory2.vulkan.Vk, dory2.vulkan.Queue, dory2.npu.Win32, dory2.npu.Abi, dory2.npu.Calls, std.Unsafe }
+    fails { std.sys.IoError, dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError, dory2.vulkan.Error, dory2.npu.Error, BadUsage }
+{
+    if !dory2.engines.present() { return say("  SKIP  gpu and tri: this machine has no Adreno GPU")? }
+    let cpu = dory2.engines.Split { cpu: 1, gpu: 0, npu: 0 }
+    let gpu = dory2.engines.Split { cpu: 0, gpu: 1, npu: 0 }
+    let npu = dory2.engines.Split { cpu: 0, gpu: 0, npu: 1 }
+    let _ = find_library(o.dsp_dir)?
+    let sizes = [1u64, 2, 3, 5, 8, 9, 13, 16, 32, 64]
+    // Alone, the NPU's error shows; its own rows are those that the CPU reads in place for a few vectors.
+    for (name, near, far) in [("gpu", gpu, gpu), ("HMX alone", cpu, npu), ("tri", TRI_FEW, dory2.engines.Split { cpu: 30, gpu: 20, npu: 50 })] {
+        let limit = if far == npu { 1.0e-3 } else { dory2.kernels.Form.tolerance(.Q8_0) }
+        for (rows, cols) in [(608u64, 3072u64), (288, 12288)] {
+            let f = dory2.engines.check(near, far, rows, cols, sizes)?
+            r.check("$name: $rows x $cols, rms error against f64 in ppm: ${fixed(f.near * 1.0e6, 1)} for 1 to 13 vectors with rows ${near.name()}, ${fixed(f.far * 1.0e6, 1)} for 16 to 64 with ${far.name()}, ${fixed(f.cpu * 1.0e6, 1)} on the CPU; batches of up to 13 ${if f.near_gap == 0.0 { "equal single vectors to the bit" } else { "DIFFER from single vectors" }}, larger ones differ by at most ${fixed(f.far_gap * 1.0e6, 0)} ppm of the largest output; ${f.allocs} heap allocations, ${f.npu_failures} failed NPU calls", f.near < dory2.kernels.Form.tolerance(.Q8_0) && f.far < limit && f.near_gap == 0.0 && f.far_gap < 0.02 && f.allocs == 0 && f.npu_failures == 0)?
+        }
+        let e = dory2.engines.check_model(near, far)?
+        r.check("$name: a tiny model's logits are within ${fixed(e.near * 100.0, 2)}% of the f64 backend's token by token and ${fixed(e.far * 100.0, 2)}% in one batch of 24", e.near < 0.1 && e.far < 0.1 && e.npu_failures == 0)?
+        r.check("$name: after that batch, greedy speculation gives the tokens and states of plain decoding to the bit, ${e.greedy.accepted} of ${e.greedy.drafted} drafts accepted, ${e.greedy.allocs} heap allocations", e.greedy.wrong == 0 && e.greedy.accepted > 0 && e.greedy.allocs == 0)?
     }
-    say("\n${r.failed} checks FAILED.")?
-    1
+    say("\nQ8_0 products by engine, best us of 20 runs for 1, 5, 16, 32, 64 and 128 vectors (without the NPU below 16):")?
+    let splits = [cpu, gpu, npu, o.split_many ?? TRI]
+    for (name, rows, cols) in [("GDP projections", 14720u64, 3072u64), ("GDP output", 3072, 3072), ("MLP up", 12288, 3072), ("MLP down", 3072, 12288)] {
+        let table = dory2.engines.time(splits, rows, cols, [1, 5, 16, 32, 64, 128], 20)?
+        for i in 0..splits.len() {
+            let line = "  ${padded(name, 16)} CPU/GPU/NPU ${padded(splits[i].name(), 10)}"
+            for t in table[i] { line.push(padded(fixed(t.best.to_f64() / 1000.0, 0), 8)) }
+            say(line)?
+        }
+    }
 }
 
 const RUNS: u64 = 40

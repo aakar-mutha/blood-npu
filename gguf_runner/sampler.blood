@@ -1,0 +1,128 @@
+/// Picks the next token from the logits.
+namespace gguf_runner.sampler
+
+/// How to pick. `temperature` 0 always takes the likeliest token, and the rest then doesn't matter.
+@derive(Copy)
+pub struct Settings {
+    pub temperature: f64 = 0.0
+    /// Keep the likeliest tokens until their probabilities reach this sum.
+    pub top_p: f64 = 0.95
+    /// Keep at most this many tokens; 0 keeps them all.
+    pub top_k: u64 = 64
+}
+
+/// Tokens this many temperatures below the best are never drawn. All of them together have less than
+/// one chance in 300,000.
+const REACH: f64 = 25.0
+
+/// The index of the largest logit.
+pub fn best(logits: [f32]) -> u32 {
+    let at: u64 = 0
+    for i in 1..logits.len() { if logits[i] > logits[at] { at = i } }
+    at.to_u32()
+}
+
+@derive(Copy)
+struct Candidate {
+    id: u32
+    logit: f64
+    weight: f64 = 0.0
+}
+
+/// The tokens that may be drawn and their weights, likeliest first. Reusing one keeps its memory.
+pub struct Dist {
+    kept: Vec<Candidate> = []
+    /// The sum of the weights.
+    sum: f64 = 0.0
+}
+
+/// One with room for as many tokens as sampling usually keeps.
+pub fn Dist.new() -> Dist { Dist { kept: Vec.with_capacity(4096) } }
+
+/// Works out the distribution that `s` makes of `logits`. `cap` is the model's final squashing of a logit,
+/// which must be increasing.
+pub fn Dist.fill(mut d: Dist, logits: [f32], s: Settings, cap: |f32| -> f32) requires logits.len() > 0 {
+    d.kept.clear()
+    d.sum = 1.0
+    let top = best(logits)
+    if s.temperature <= 0.0 { return d.kept.push(Candidate { id: top, logit: 0.0, weight: 1.0 }) }
+    let peak = cap(logits[top.to_u64()]).to_f64()
+    // The squashing is dear, so it runs only on logits above a bound below which none can be drawn.
+    let floor = lowest(logits[top.to_u64()], peak - REACH * s.temperature, cap)
+    for i in 0..logits.len() {
+        if logits[i] >= floor { d.kept.push(Candidate { id: i.to_u32(), logit: cap(logits[i]).to_f64() }) }
+    }
+    d.kept.sort_by { a, b => if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { .Equal } }
+    let count = if s.top_k == 0 { d.kept.len() } else { std.num.min(s.top_k, d.kept.len()) }
+    let total: f64 = 0.0
+    for i in 0..count {
+        let w = std.f64.exp((d.kept[i].logit - peak) / s.temperature)
+        d.kept[i].weight = w
+        total += w
+    }
+    let used: u64 = 0
+    let sum: f64 = 0.0
+    while used < count && (used == 0 || sum < s.top_p * total) {
+        sum += d.kept[used].weight
+        used += 1
+    }
+    d.kept.truncate(used)
+    d.sum = sum
+}
+
+/// Draws a token.
+pub fn Dist.pick(d: Dist, mut rng: std.rand.Rng) -> u32 requires d.kept.len() > 0 {
+    let left = rng.unit() * d.sum
+    for c in d.kept {
+        left -= c.weight
+        if left < 0.0 { return c.id }
+    }
+    d.kept[d.kept.len() - 1].id
+}
+
+/// Draws a token from `logits`.
+pub fn draw(logits: [f32], s: Settings, mut rng: std.rand.Rng, cap: |f32| -> f32) -> u32 requires logits.len() > 0 {
+    let d = Dist {}
+    d.fill(logits, s, cap)
+    d.pick(mut rng)
+}
+
+/// A logit at or just below which `cap` falls to `target`, searched down from `high`.
+priv fn lowest(high: f32, target: f64, cap: |f32| -> f32) -> f32 {
+    let step: f32 = 1.0
+    let low = high - step
+    while cap(low).to_f64() > target {
+        step *= 2.0
+        if step > 1.0e6 { return std.f32.NEG_INFINITY }
+        low = high - step
+    }
+    low
+}
+
+/// Whether the draws follow the settings, over a small fixed distribution.
+pub fn self_check() -> bool {
+    // Probabilities 0.5, 0.25, 0.125, 0.125 at temperature 1.
+    let logits: [f32; 4] = [-0.693_147_2, 0.693_147_2, 0.0, -0.693_147_2]
+    let shares = shares_of(logits, Settings { temperature: 1.0, top_p: 1.0, top_k: 0 })
+    if (shares[1] - 0.5).abs() > 0.02 || (shares[2] - 0.25).abs() > 0.02 || (shares[0] - 0.125).abs() > 0.02 { return false }
+    let two = shares_of(logits, Settings { temperature: 1.0, top_p: 1.0, top_k: 2 })
+    if two[0] + two[3] != 0.0 || (two[1] - 2.0 / 3.0).abs() > 0.02 { return false }
+    // 0.5 falls short of 0.6, so the token that crosses it stays.
+    let nucleus = shares_of(logits, Settings { temperature: 1.0, top_p: 0.6, top_k: 0 })
+    if nucleus[0] + nucleus[3] != 0.0 || nucleus[2] == 0.0 { return false }
+    // Halving the temperature squares the odds.
+    let cold = shares_of(logits, Settings { temperature: 0.5, top_p: 1.0, top_k: 2 })
+    if (cold[1] - 0.8).abs() > 0.02 { return false }
+    shares_of(logits, Settings {})[1] == 1.0
+}
+
+/// How often each of the four tokens comes up.
+priv fn shares_of(logits: [f32], s: Settings) -> [f64; 4] {
+    let rng = std.rand.seeded(5)
+    let out: [f64; 4] = [0.0; 4]
+    for _ in 0..10_000u64 { out[draw(logits, s, mut rng) { x => x }.to_u64()] += 1.0e-4 }
+    for x in mut out { if x > 0.9999 { x = 1.0 } }
+    out
+}
+
+test "draws follow temperature, top-k and top-p" { assert self_check() }

@@ -1,0 +1,623 @@
+/// The key/value cache and the attention that reads it.
+///
+/// A [[Cache]] keeps each head's vector as 16-bit floats, or as 8-bit integers with one scale. Attention takes
+/// a few slots at a time, and every query head that shares them uses them before it moves on, so memory is
+/// read once per token rather than once per query head. That is what keeps a long context affordable.
+/// Values, and 16-bit keys, are widened to 32-bit floats first; 8-bit keys meet a 16-bit query in integers.
+namespace gguf_runner.kv
+
+/// The widest head, and the most query heads that may share a key/value head. Widths are multiples of 16.
+pub const MAX_HEAD: u64 = 256
+pub const MAX_SHARE: u64 = 32
+
+@derive(Copy, Eq)
+pub enum Format { F16, Q8 }
+
+pub fn Format.name(f: Format) -> str { match f { .F16 => "f16", .Q8 => "q8" } }
+
+pub fn Format.parse(s: str) -> Option<Format> {
+    match s {
+        "f16" => .Some(.F16)
+        "q8" => .Some(.Q8)
+        _ => .None
+    }
+}
+
+/// Bytes of one head's key or value of width `d`: floats of 2 bytes, or bytes and a 4-byte scale.
+pub fn Format.head_size(f: Format, d: u64) -> u64 { match f { .F16 => 2 * d, .Q8 => d + 4 } }
+
+// --- Storage -----------------------------------------------------------------------------------
+
+/// Vectors of one width. Only the fields of its format are filled.
+struct Side {
+    half: Vec<f16>
+    codes: Vec<u8>
+    /// Vector `i` is `codes[d * i..] * scale[i]`, the codes read as `i8`.
+    scale: Vec<f32>
+}
+
+priv fn Side.new(f: Format, n: u64, d: u64) -> Side {
+    match f {
+        .F16 => Side { half: Vec.filled(n * d, 0.0), codes: [], scale: [] }
+        .Q8 => Side { half: [], codes: Vec.zeroed_u8(n * d), scale: Vec.filled(n, 0.0) }
+    }
+}
+
+priv fn Side.size(s: Side) -> u64 { 2 * s.half.len() + s.codes.len() + 4 * s.scale.len() }
+
+/// One layer's keys and values, `[kv head][slot][width]`. Position `p` lives in slot `p % slots`.
+pub struct Cache {
+    pub format: Format
+    pub heads: u64
+    pub slots: u64
+    /// Width of a head.
+    pub d: u64
+    k: Side
+    v: Side
+}
+
+pub fn Cache.new(format: Format, heads: u64, slots: u64, d: u64) -> Cache requires heads > 0 && slots > 0 && d % 16 == 0 {
+    Cache { format, heads, slots, d, k: Side.new(format, heads * slots, d), v: Side.new(format, heads * slots, d) }
+}
+
+/// Bytes [[Cache.new]] would take.
+pub fn cache_size(format: Format, heads: u64, slots: u64, d: u64) -> u64 { 2 * heads * slots * format.head_size(d) }
+
+/// Bytes held, by the vectors' own lengths.
+pub fn Cache.size(c: Cache) -> u64 { c.k.size() + c.v.size() }
+
+/// Stores head `head`'s key and value for position `pos`, over whatever held that slot.
+pub fn Cache.put(mut c: Cache, head: u64, pos: u64, k: [f32], v: [f32]) requires head < c.heads && k.len() == c.d && v.len() == c.d {
+    let at = head * c.slots + pos % c.slots
+    let (from, to) = (at * c.d, (at + 1) * c.d)
+    match c.format {
+        .F16 => {
+            narrow(mut c.k.half[from..to], k)
+            narrow(mut c.v.half[from..to], v)
+        }
+        .Q8 => {
+            c.k.scale[at] = quantize(mut c.k.codes[from..to], k)
+            c.v.scale[at] = quantize(mut c.v.codes[from..to], v)
+        }
+    }
+}
+
+/// Moves slots `0..n` of `from` to positions `pos..pos + n`. Those that would be overwritten again
+/// before the end are skipped.
+pub fn Cache.commit(mut c: Cache, from: Cache, pos: u64, n: u64) requires c.format == from.format && c.heads == from.heads && c.d == from.d && n <= from.slots {
+    let d = c.d
+    for i in (if n > c.slots { n - c.slots } else { 0 })..n {
+        for h in 0..c.heads {
+            let a = h * from.slots + i
+            let b = h * c.slots + (pos + i) % c.slots
+            match c.format {
+                .F16 => {
+                    let _ = std.slice.copy_from(mut c.k.half[b * d..(b + 1) * d], from.k.half[a * d..(a + 1) * d])
+                    let _ = std.slice.copy_from(mut c.v.half[b * d..(b + 1) * d], from.v.half[a * d..(a + 1) * d])
+                }
+                .Q8 => {
+                    let _ = std.slice.copy_from(mut c.k.codes[b * d..(b + 1) * d], from.k.codes[a * d..(a + 1) * d])
+                    let _ = std.slice.copy_from(mut c.v.codes[b * d..(b + 1) * d], from.v.codes[a * d..(a + 1) * d])
+                    c.k.scale[b] = from.k.scale[a]
+                    c.v.scale[b] = from.v.scale[a]
+                }
+            }
+        }
+    }
+}
+
+/// Writes head `head`'s key and value for position `pos`, as the cache remembers them.
+pub fn Cache.get(c: Cache, mut k: [f32], mut v: [f32], head: u64, pos: u64) requires k.len() == c.d && v.len() == c.d {
+    let at = head * c.slots + pos % c.slots
+    c.k.widen(mut k, c.format, at, 1)
+    c.v.widen(mut v, c.format, at, 1)
+}
+
+/// Writes `n` vectors from the `at`th on, in 32 bits.
+priv fn Side.widen(s: Side, mut out: [f32], f: Format, at: u64, n: u64) requires n > 0 && out.len() % n == 0 {
+    let d = out.len() / n
+    match f {
+        .F16 => widen_half(mut out, s.half[at * d..(at + n) * d])
+        .Q8 => { for i in 0..n { widen_codes(mut out[i * d..(i + 1) * d], s.codes[(at + i) * d..(at + i + 1) * d], s.scale[at + i]) } }
+    }
+}
+
+priv fn narrow(mut out: [f16], x: [f32]) requires out.len() == x.len() && x.len() % 8 == 0 {
+    for i in 0..x.len() / 8 { std.simd.f16x8.store_slice(std.simd.f32x8.load_slice(x, i * 8).to_f16(), mut out, i * 8) }
+}
+
+@inline @overflow(wrap)
+priv fn peak_abs(x: [f32]) -> f32 requires x.len() % 8 == 0 {
+    let m = std.simd.f32x8.splat(0.0)
+    for i in 0..x.len() / 8 { m = std.simd.f32x8.max(m, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, i * 8))) }
+    std.simd.f32x8.reduce_max(m)
+}
+
+/// Fills `out` with `round(x / scale)` as `i8` and returns the scale, `max |x| / 127`.
+@overflow(wrap)
+priv fn quantize(mut out: [u8], x: [f32]) -> f32 requires out.len() == x.len() && x.len() % 8 == 0 {
+    let peak = peak_abs(x)
+    // Too small to divide by: all zeros.
+    if !(peak > 1.0e-30) {
+        std.slice.fill(mut out, 0)
+        return 0.0
+    }
+    let inv = 127.0 / peak
+    // Adding 1.5 * 2^23 leaves the nearest integer in the low mantissa bits. `|x * inv|` passes 127 by less than
+    // a rounding step.
+    for i in 0..x.len() { out[i] = (x[i] * inv + 12_582_912.0).to_bits().to_u8() }
+    peak / 127.0
+}
+
+@inline @overflow(wrap)
+priv fn widen_half(mut out: [f32], x: [f16]) requires out.len() == x.len() && x.len() % 8 == 0 {
+    let i: u64 = 0
+    while i < x.len() {
+        std.simd.f32x8.store_slice(std.simd.f16x8.load_slice(x, i).to_f32(), mut out, i)
+        i += 8
+    }
+}
+
+@inline @overflow(wrap)
+priv fn widen_codes(mut out: [f32], x: [u8], scale: f32) requires out.len() == x.len() {
+    for i in 0..x.len() { out[i] = x[i].to_i8().to_f32() * scale }
+}
+
+// --- Attention ---------------------------------------------------------------------------------
+
+/// The most slots taken together, and the floats their widened keys may take. With as many for the values that is
+/// 64 KB, which stays inside the L1 cache.
+const SPAN: u64 = 128
+const ROOM: u64 = 8192
+/// Multiply-adds worth handing to another thread; waking the pool costs about 12 microseconds.
+const GRAIN: u64 = 1 << 19
+/// The most ways [[attend]] cuts one call's work, beyond one part per token and key/value head.
+const MAX_TASKS: u64 = 64
+/// `f32`s a query head has in a [[Parts]] beyond its weighted sum of values: the largest score, the sum of the
+/// weights, and padding that keeps two threads' sums in different cache lines.
+const EXTRA: u64 = 32
+
+/// Working memory for [[attend]], allocated once.
+pub struct Parts { sums: Vec<f32> }
+
+priv fn parts_len(batch: u64, heads: u64, kv_heads: u64, d: u64) -> u64 {
+    (MAX_TASKS + batch * kv_heads) * (heads / kv_heads) * (d + EXTRA)
+}
+
+/// Room for `batch` tokens of `heads` query heads of width `d` over `kv_heads` key/value heads.
+pub fn Parts.new(batch: u64, heads: u64, kv_heads: u64, d: u64) -> Parts { Parts { sums: Vec.filled(parts_len(batch, heads, kv_heads, d), 0.0) } }
+
+/// Bytes [[Parts.new]] takes.
+pub fn parts_size(batch: u64, heads: u64, kv_heads: u64, d: u64) -> u64 { 4 * parts_len(batch, heads, kv_heads, d) }
+
+/// How scores become weights.
+@derive(Copy)
+pub struct Rule {
+    /// What a query times a key is multiplied by.
+    pub sharpness: f32
+    /// Scores go through `cap tanh(x / cap)`, unless this is 0.
+    pub cap: f32
+    /// How many positions a token sees, itself included.
+    pub window: u64
+}
+
+/// What one call of [[attend]] reads. Positions below `pos` are in `ring`, the batch's own, from `pos`
+/// on, in `stage`, so that a ring needs no room beyond its window.
+@derive(Copy)
+struct Work {
+    q: [f32]
+    ring: view Cache
+    stage: view Cache
+    /// Query heads per key/value head.
+    share: u64
+    pos: u64
+    rule: Rule
+    /// Parts each token and key/value head is cut into, by position.
+    split: u64
+}
+
+/// Attention for every query head of every token in `q`, `[token][head][width]`: `softmax(q . k sharpness) . v`.
+/// Token `t` stands at position `pos + t` and sees the last `window` positions, itself included. The batch's own
+/// keys and values wait in slots `0..` of `stage`; [[Cache.commit]] moves them afterwards.
+pub fn attend(mut out: [f32], mut parts: Parts, q: [f32], heads: u64, ring: Cache, stage: Cache, pos: u64, rule: Rule) needs { std.tasks.Tasks }
+    requires out.len() == q.len() && heads <= MAX_SHARE * ring.heads && ring.d <= MAX_HEAD && rule.window > 0 && (pos <= ring.slots || rule.window <= ring.slots + 1)
+{
+    let (kv, d) = (ring.heads, ring.d)
+    let share = heads / kv
+    let tokens = q.len() / (heads * d)
+    let groups = tokens * kv
+    let seen = std.num.min(pos + tokens, rule.window)
+    let want = std.num.clamp(tokens * heads * seen * 2 * d / GRAIN, 1, std.num.min(4 * std.tasks.Tasks.width(), MAX_TASKS))
+    let split = (want + groups - 1) / groups
+    let units = groups * split
+    let size = share * (d + EXTRA)
+    let chunk = (units + want - 1) / want
+    let w = Work { q, ring, stage, share, pos, rule, split }
+    std.tasks.par_for_chunks_mut(mut parts.sums[0..units * size], chunk * size) { c, mut part => attend_units(mut part, w, c * chunk) }
+    for g in 0..groups {
+        for i in 0..share {
+            let to = (g * share + i) * d
+            join(mut out[to..to + d], parts.sums[g * split * size..(g + 1) * split * size], i, size, rule.sharpness)
+        }
+    }
+}
+
+/// A task's stack buffers.
+struct Desk {
+    /// The widened keys and values of a span.
+    k: [f32; 8192]
+    v: [f32; 8192]
+    /// For 8-bit keys, each query head as 16-bit integers: the high bytes, then the low ones.
+    q: [u8; 16384]
+    scale: [f32; 32]
+}
+
+/// Units `first..`. Unit `(t * kv heads + h) * split + r` is the `r`th part of the positions token `t`
+/// sees, for the query heads that share key/value head `h`.
+priv fn attend_units(mut out: [f32], w: Work, first: u64) {
+    let size = w.share * (w.ring.d + EXTRA)
+    let desk = Desk { k: [0.0; 8192], v: [0.0; 8192], q: [0; 16384], scale: [0.0; 32] }
+    for u in 0..out.len() / size { attend_unit(mut out[u * size..(u + 1) * size], w, (first + u) / w.split, (first + u) % w.split, mut desk) }
+}
+
+/// Part `r` of token and key/value head `group`.
+priv fn attend_unit(mut out: [f32], w: Work, group: u64, r: u64, mut desk: Desk) {
+    let d = w.ring.d
+    let lane = d + EXTRA
+    let (t, h) = (group / w.ring.heads, group % w.ring.heads)
+    let end = w.pos + t + 1
+    let count = std.num.min(end, w.rule.window)
+    let p = end - count + count * r / w.split
+    let to = end - count + count * (r + 1) / w.split
+    let q = w.q[group * w.share * d..(group + 1) * w.share * d]
+    std.slice.fill(mut out, 0.0)
+    for i in 0..w.share {
+        out[i * lane + d] = std.f32.NEG_INFINITY
+        if w.ring.format == .Q8 { desk.scale[i] = split_query(mut desk.q[i * 2 * d..(i + 1) * 2 * d], q[i * d..(i + 1) * d]) }
+    }
+    let span = std.num.min(ROOM / d, SPAN)
+    while p < to {
+        let n = std.num.min(span, to - p)
+        if p < w.pos {
+            let slot = p % w.ring.slots
+            n = std.num.min(n, std.num.min(w.pos - p, w.ring.slots - slot))
+            attend_span(mut out, q, w.ring, h * w.ring.slots + slot, n, w.rule, mut desk)
+        } else {
+            attend_span(mut out, q, w.stage, h * w.stage.slots + p - w.pos, n, w.rule, mut desk)
+        }
+        p += n
+    }
+}
+
+/// Every query head of a unit against the `n` keys and values of `c` from the `from`th on.
+priv fn attend_span(mut out: [f32], q: [f32], c: Cache, from: u64, n: u64, rule: Rule, mut desk: Desk) requires n <= SPAN && n * c.d <= ROOM {
+    let d = c.d
+    let lane = d + EXTRA
+    let s: [f32; 128] = [0.0; 128]
+    c.v.widen(mut desk.v[0..n * d], c.format, from, n)
+    if c.format == .F16 { widen_half(mut desk.k[0..n * d], c.k.half[from * d..(from + n) * d]) }
+    for i in 0..q.len() / d {
+        match c.format {
+            .F16 => dot_many(mut s[0..n], q[i * d..(i + 1) * d], desk.k[0..n * d])
+            .Q8 => dot_codes(mut s[0..n], desk.q[i * 2 * d..(i + 1) * 2 * d], desk.scale[i], c.k.codes[from * d..(from + n) * d], c.k.scale[from..from + n])
+        }
+        if rule.cap > 0.0 { cap_scores(mut s[0..n], rule) }
+        gather(mut out[i * lane..(i + 1) * lane], mut s[0..n], desk.v[0..n * d], rule.sharpness)
+    }
+}
+
+/// `x = cap tanh(x sharpness / cap) / sharpness`, which leaves the sharpness for later.
+@overflow(wrap)
+priv fn cap_scores(mut s: [f32], rule: Rule) {
+    let k = 2.0 * rule.sharpness / rule.cap
+    let top = rule.cap / rule.sharpness
+    for x in mut s { x = top * (1.0 - 2.0 / (exp(x * k) + 1.0)) }
+}
+
+/// Adds up to [[SPAN]] values to one query head's running softmax, given their scores `s`, which it
+/// overwrites. The weights are relative to the largest score so far, so a larger one shrinks what is
+/// already there. After the sum itself, `lane` holds that largest score and the sum of the weights.
+@overflow(wrap)
+priv fn gather(mut lane: [f32], mut s: [f32], v: [f32], sharpness: f32) requires v.len() == s.len() * (lane.len() - EXTRA) {
+    let (n, d) = (s.len(), lane.len() - EXTRA)
+    let old = lane[d]
+    let peak = old
+    for i in 0..n { peak = std.f32.max(peak, s[i]) }
+    if peak > old {
+        let shrink = exp((old - peak) * sharpness)
+        for i in 0..d { lane[i] *= shrink }
+        lane[d + 1] *= shrink
+        lane[d] = peak
+    }
+    for i in 0..n { s[i] = exp((s[i] - peak) * sharpness) }
+    let total: f32 = 0.0
+    for i in 0..n { total += s[i] }
+    lane[d + 1] += total
+    let j: u64 = 0
+    while j + 4 <= n {
+        add_4(mut lane[0..d], v[j * d..(j + 4) * d], s[j..j + 4])
+        j += 4
+    }
+    while j < n {
+        add_1(mut lane[0..d], v[j * d..(j + 1) * d], s[j])
+        j += 1
+    }
+}
+
+/// `out[i] = q . k[i]`.
+@overflow(wrap)
+priv fn dot_many(mut out: [f32], q: [f32], k: [f32]) requires k.len() == out.len() * q.len() {
+    let (n, d) = (out.len(), q.len())
+    let j: u64 = 0
+    while j + 4 <= n {
+        dot_4(mut out[j..j + 4], q, k[j * d..(j + 4) * d])
+        j += 4
+    }
+    while j < n {
+        out[j] = dot_1(q, k[j * d..(j + 1) * d])
+        j += 1
+    }
+}
+
+/// Writes `x` as `scale * (256 * high + low)`, the high bytes first, and returns the scale. Its step is
+/// 1/32000 of the largest value, so that the 8-bit keys' own rounding is all that counts.
+@overflow(wrap)
+priv fn split_query(mut out: [u8], x: [f32]) -> f32 requires out.len() == 2 * x.len() {
+    let d = x.len()
+    let peak = peak_abs(x)
+    if !(peak > 1.0e-30) {
+        std.slice.fill(mut out, 0)
+        return 0.0
+    }
+    let inv = 32_000.0 / peak
+    for i in 0..d {
+        let bits = (x[i] * inv + 12_582_912.0).to_bits()
+        // The low byte is read as signed, so the high one rounds to nearest.
+        out[i] = ((bits + 128) >> 8).to_u8()
+        out[d + i] = bits.to_u8()
+    }
+    peak / 32_000.0
+}
+
+/// `out[i] = q . k[i]` for a query from [[split_query]] and 8-bit keys, exact up to the scales.
+@overflow(wrap)
+priv fn dot_codes(mut out: [f32], q: [u8], q_scale: f32, k: [u8], scale: [f32]) requires 2 * k.len() == out.len() * q.len() && scale.len() == out.len() {
+    let d = q.len() / 2
+    for j in 0..out.len() {
+        let c = k[j * d..(j + 1) * d]
+        let high = std.simd.i32x4.splat(0)
+        let low = high
+        let i: u64 = 0
+        while i < d {
+            let x = std.simd.i8x16.load(c, i)
+            high = std.simd.i8x16.sdot(high, x, std.simd.i8x16.load(q, i))
+            low = std.simd.i8x16.sdot(low, x, std.simd.i8x16.load(q, d + i))
+            i += 16
+        }
+        // At most 256 * 127 * 32000, which an `i32` holds.
+        out[j] = (high.reduce_add() * 256 + low.reduce_add()).to_f32() * (scale[j] * q_scale)
+    }
+}
+
+/// Finishes query head `head` from its lane in each part, `size` floats apart.
+@overflow(wrap)
+priv fn join(mut out: [f32], parts: [f32], head: u64, size: u64, sharpness: f32) {
+    let d = out.len()
+    let lane = head * (d + EXTRA)
+    let n = parts.len() / size
+    let peak = std.f32.NEG_INFINITY
+    for r in 0..n { peak = std.f32.max(peak, parts[r * size + lane + d]) }
+    std.slice.fill(mut out, 0.0)
+    let total: f32 = 0.0
+    for r in 0..n {
+        let at = r * size + lane
+        let shrink = exp((parts[at + d] - peak) * sharpness)
+        total += parts[at + d + 1] * shrink
+        add_1(mut out, parts[at..at + d], shrink)
+    }
+    let inv = 1.0 / total
+    for i in 0..d { out[i] *= inv }
+}
+
+/// The dot products of `q` with four vectors.
+@inline @overflow(wrap)
+priv fn dot_4(mut out: [f32], q: [f32], k: [f32]) requires out.len() == 4 && k.len() == 4 * q.len() && q.len() % 8 == 0 {
+    let n = q.len()
+    let a = std.simd.f32x8.splat(0.0)
+    let b = a
+    let c = a
+    let d = a
+    let i: u64 = 0
+    while i < n {
+        let x = std.simd.f32x8.load_slice(q, i)
+        a = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(k, i), a)
+        b = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(k, n + i), b)
+        c = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(k, 2 * n + i), c)
+        d = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(k, 3 * n + i), d)
+        i += 8
+    }
+    out[0] = gguf_runner.quant.sum8(a)
+    out[1] = gguf_runner.quant.sum8(b)
+    out[2] = gguf_runner.quant.sum8(c)
+    out[3] = gguf_runner.quant.sum8(d)
+}
+
+@inline @overflow(wrap)
+priv fn dot_1(q: [f32], k: [f32]) -> f32 requires q.len() == k.len() && q.len() % 8 == 0 {
+    let a = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < q.len() {
+        a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q, i), std.simd.f32x8.load_slice(k, i), a)
+        i += 8
+    }
+    gguf_runner.quant.sum8(a)
+}
+
+/// Adds four vectors to `out`, each times its own factor.
+@inline @overflow(wrap)
+priv fn add_4(mut out: [f32], v: [f32], s: [f32]) requires v.len() == 4 * out.len() && s.len() == 4 && out.len() % 8 == 0 {
+    let n = out.len()
+    let a = std.simd.f32x8.splat(s[0])
+    let b = std.simd.f32x8.splat(s[1])
+    let c = std.simd.f32x8.splat(s[2])
+    let d = std.simd.f32x8.splat(s[3])
+    let i: u64 = 0
+    while i < n {
+        let x = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, i), a, std.simd.f32x8.load_slice(out, i))
+        x = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, n + i), b, x)
+        x = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, 2 * n + i), c, x)
+        x = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, 3 * n + i), d, x)
+        std.simd.f32x8.store_slice(x, mut out, i)
+        i += 8
+    }
+}
+
+@inline @overflow(wrap)
+priv fn add_1(mut out: [f32], v: [f32], s: f32) requires out.len() == v.len() && out.len() % 8 == 0 {
+    let a = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    while i < out.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, i), a, std.simd.f32x8.load_slice(out, i)), mut out, i)
+        i += 8
+    }
+}
+
+/// `e^x`, to about 2 units in the last place, with no branches so that loops over it vectorize.
+/// Below -87 it stays at `e^-87` rather than underflowing.
+@inline(always) @overflow(wrap)
+pub fn exp(x: f32) -> f32 {
+    let v = std.f32.min(std.f32.max(x, -87.0), 88.0)
+    // Adding 1.5 * 2^23 rounds to an integer and leaves it in the low bits.
+    let k = v * 1.442_695 + 12_582_912.0
+    let n = k - 12_582_912.0
+    let r = v - n * 0.693_359_375 + n * 2.121_944_4e-4
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_67 + r * (0.008_333_334 + r * 0.001_388_889)))))
+    p * std.f32.from_bits((k.to_bits() << 23) + 0x3f80_0000)
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// Whether [[exp]] is within 3e-7 of the truth, relatively, over the range it covers.
+pub fn check_exp() -> bool {
+    for i in 0..17_500u64 {
+        let x = i.to_f32() * 0.01 - 87.0
+        let want = std.f64.exp(x.to_f64())
+        if (exp(x).to_f64() - want).abs() > 3.0e-7 * want { return false }
+    }
+    exp(-1000.0) < 1.0e-37 && exp(0.0) == 1.0
+}
+
+/// A ring that holds the last positions before `pos` and a stage that holds the `n` from there on, of
+/// random keys and values `[position][kv head][width]`.
+struct Filled { ring: Cache, stage: Cache }
+
+priv fn Filled.new(f: Format, heads: u64, slots: u64, d: u64, pos: u64, n: u64, k: [f32], v: [f32]) -> Filled {
+    let ring = Cache.new(f, heads, slots, d)
+    let stage = Cache.new(f, heads, n, d)
+    for p in 0..pos + n {
+        for h in 0..heads {
+            let at = (p * heads + h) * d
+            if p < pos {
+                ring.put(h, p, k[at..at + d], v[at..at + d])
+            } else {
+                stage.put(h, p - pos, k[at..at + d], v[at..at + d])
+            }
+        }
+    }
+    Filled { ring: move ring, stage: move stage }
+}
+
+/// The most [[attention_error]] may be. Rounding a query to [[split_query]]'s step, 1/32000 of its peak,
+/// moves a q8 score by about 5e-6; f16 has only the `f32` arithmetic's own rounding.
+pub fn Format.tolerance(f: Format) -> f64 { match f { .F16 => 1.0e-6, .Q8 => 1.0e-5 } }
+
+/// The largest difference between [[attend]] and softmax attention written out in `f64` over what the
+/// cache stored, for values up to 1: a ring of exactly the window, wrapped, with batches shorter and longer than
+/// it, a context that is split into parts, several head widths, and capped scores.
+pub fn attention_error(f: Format) -> f64 needs { std.tasks.Tasks } {
+    let worst: f64 = 0.0
+    for (window, pos, n, d, cap) in [(9u64, 20u64, 3u64, 64u64, 0.0f32), (6, 5, 8, 128, 0.0), (6, 0, 8, 16, 2.0), (700, 1000, 1, 256, 0.0), (900, 800, 3, 96, 5.0)] {
+        worst = std.num.max(worst, attention_gap(f, window, pos, n, d, cap))
+    }
+    worst
+}
+
+priv fn attention_gap(f: Format, window: u64, pos: u64, n: u64, d: u64, cap: f32) -> f64 needs { std.tasks.Tasks } {
+    let worst: f64 = 0.0
+    let (heads, kv) = (8u64, 2u64)
+    let seed = 12 + window
+    let q = gguf_runner.quant.random_floats(mut seed, n * heads * d, 1.0)
+    let k = gguf_runner.quant.random_floats(mut seed, (pos + n) * kv * d, 1.0)
+    let v = gguf_runner.quant.random_floats(mut seed, (pos + n) * kv * d, 1.0)
+    let c = Filled.new(f, kv, window, d, pos, n, k, v)
+    let out: Vec<f32> = Vec.filled(q.len(), 0.0)
+    let parts = Parts.new(n, heads, kv, d)
+    let sharp = 1.0 / std.f64.sqrt(d.to_f64())
+    attend(mut out, mut parts, q, heads, c.ring, c.stage, pos, Rule { sharpness: sharp.to_f32(), cap, window })
+    let key: Vec<f32> = Vec.filled(d, 0.0)
+    let value = key.clone()
+    for t in 0..n {
+        for h in 0..heads {
+            let want: Vec<f64> = Vec.filled(d, 0.0)
+            let total: f64 = 0.0
+            let end = pos + t + 1
+            for p in end - std.num.min(end, window)..end {
+                if p < pos { c.ring.get(mut key, mut value, h / 4, p) } else { c.stage.get(mut key, mut value, h / 4, p - pos) }
+                let dot: f64 = 0.0
+                for i in 0..d { dot += q[(t * heads + h) * d + i].to_f64() * key[i].to_f64() }
+                let score = dot * sharp
+                if cap > 0.0 { score = cap.to_f64() * std.f64.tanh(score / cap.to_f64()) }
+                let w = std.f64.exp(score)
+                total += w
+                for i in 0..d { want[i] += w * value[i].to_f64() }
+            }
+            for i in 0..d { worst = std.num.max(worst, (out[(t * heads + h) * d + i].to_f64() - want[i] / total).abs()) }
+        }
+    }
+    worst
+}
+
+test "exp is accurate" { assert check_exp() }
+
+test "8-bit vectors come back within half a step" {
+    let seed: u64 = 31
+    let x = gguf_runner.quant.random_floats(mut seed, 64, 1.0)
+    let codes = Vec.zeroed_u8(64)
+    let back: Vec<f32> = Vec.filled(64, 0.0)
+    for size in [1.0e-20f32, 1.0, 3.0e4] {
+        let y = Vec.from_fn(64) { i => x[i] * size }
+        let scale = quantize(mut codes, y)
+        assert scale == peak_abs(y) / 127.0
+        widen_codes(mut back, codes, scale)
+        for i in 0..64u64 { assert std.f32.abs(back[i] - y[i]) <= scale * 0.500_01 }
+    }
+    assert quantize(mut codes, Vec.filled<f32>(64, 0.0)) == 0.0 && codes[5] == 0
+}
+
+test "attention matches the f64 definition" {
+    provide { std.tasks.PoolTasks } {
+        for f in [Format.F16, .Q8] { assert attention_error(f) < f.tolerance() }
+    }
+}
+
+test "a ring keeps the last positions of a batch longer than itself" {
+    let seed: u64 = 8
+    let k = gguf_runner.quant.random_floats(mut seed, 10 * 16, 1.0)
+    for f in [Format.F16, .Q8] {
+        let ring = Cache.new(f, 1, 4, 16)
+        let stage = Cache.new(f, 1, 10, 16)
+        for p in 0..10u64 { stage.put(0, p, k[p * 16..(p + 1) * 16], k[p * 16..(p + 1) * 16]) }
+        ring.commit(stage, 7, 10)
+        let (a, b, c, d) = (Vec.filled<f32>(16, 0.0), Vec.filled<f32>(16, 0.0), Vec.filled<f32>(16, 0.0), Vec.filled<f32>(16, 0.0))
+        for p in 6..10u64 {
+            ring.get(mut a, mut b, 0, 7 + p)
+            stage.get(mut c, mut d, 0, p)
+            assert a == c && b == d
+        }
+    }
+}
+
+test "sizes are predicted exactly" {
+    for f in [Format.F16, .Q8] { assert Cache.new(f, 2, 77, 64).size() == cache_size(f, 2, 77, 64) }
+    assert 4 * Parts.new(3, 32, 2, 64).sums.len() == parts_size(3, 32, 2, 64)
+}

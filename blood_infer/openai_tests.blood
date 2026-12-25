@@ -1,0 +1,151 @@
+namespace blood_infer.openai
+
+test "JSON strings escape what they must and keep the rest" {
+    assert quoted("a\"b\\c\n\r\t\u{1}\u{1f}é🌍") == r#""a\"b\\c\n\r\t\u0001\u001fé🌍""#
+    let back = std.json.Doc.parse(quoted("\u{0}\u{8}\u{c}/\u{7f}"))?
+    assert back.root().as_str() == .Some("\u{0}\u{8}\u{c}/\u{7f}")
+}
+
+test "a chat request parses in full" {
+    let a = parse_ask(r#"{"model":"dory2.0-4b","messages":[{"role":"developer","content":"Be brief."},{"role":"user","content":[{"type":"text","text":"h\u00e9"},{"type":"text","text":"y \ud83c\udf0d"}]}],
+        "max_tokens":9,"max_completion_tokens":7,"temperature":0,"top_p":0.5,"top_k":40,"seed":-1,"stream":true,"stream_options":{"include_usage":true},
+        "stop":["END",""],"loops":2,"backend":"cpu","no_think":true,"speculate":false,"ctx":8192,"kv_quant":"q8","fp16":true,"reasoning_effort":null,"user":"x"}"#, true)?
+    assert a.chat && a.model == "dory2.0-4b" && a.stream && a.include_usage
+    assert a.messages.len() == 2 && a.messages[0].role == .System && a.messages[1].text == "héy 🌍"
+    let p = a.params
+    assert p.max_tokens == .Some(7) && p.temperature == .Some(0.0) && p.top_p == .Some(0.5) && p.top_k == .Some(40) && p.seed == .None
+    assert p.loops == .Some(2) && p.backend == "cpu" && p.no_think && !p.speculate && p.ctx == .Some(8192) && p.kv_quant == "q8" && p.fp16 == .Some(true)
+    assert a.stop.len() == 1 && a.stop[0] == "END"
+}
+
+test "a completion request parses" {
+    let a = parse_ask(r#"{"prompt":["Once"],"stop":"."}"#, false)?
+    assert !a.chat && a.model.is_empty() && a.messages[0].text == "Once" && a.stop.len() == 1 && !a.stream && a.params.fp16 == .None
+    assert parse_ask(r#"{"prompt":"x","fp16":false}"#, false)?.params.fp16 == .Some(false)
+}
+
+/// The parameter a request is refused for.
+priv fn blamed(body: str, chat: bool) -> str {
+    let _ = parse_ask(body, chat) catch { r => return if r.param.is_empty() { "body" } else { r.param.clone() } }
+    "nothing"
+}
+
+test "bad requests name what is wrong" {
+    assert blamed("{", true) == "body" && blamed("[]", true) == "body" && blamed("{} x", true) == "body"
+    assert blamed("{}", true) == "messages" && blamed("{}", false) == "prompt"
+    assert blamed(r#"{"messages":[]}"#, true) == "messages"
+    assert blamed(r#"{"messages":[{"role":"robot","content":"x"}]}"#, true) == "messages"
+    assert blamed(r#"{"messages":[{"role":"user","content":" "}]}"#, true) == "messages"
+    assert blamed(r#"{"messages":[{"role":"user","content":"a\u0000b"}]}"#, true) == "messages"
+    assert blamed(r#"{"messages":[{"role":"user","content":[{"type":"image_url"}]}]}"#, true) == "messages"
+    assert blamed(r#"{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}"#, true) == "messages"
+    for (extra, param) in [("\"n\":2", "n"), ("\"temperature\":-1", "temperature"), ("\"temperature\":\"hot\"", "temperature"), ("\"top_p\":2", "top_p"), ("\"max_tokens\":0", "max_tokens"),
+        ("\"max_tokens\":1.5", "max_tokens"), ("\"loops\":5", "loops"), ("\"backend\":\"tpu\"", "backend"), ("\"stream\":1", "stream"), ("\"fp16\":\"yes\"", "fp16"), ("\"fp16\":1", "fp16"), ("\"tools\":[{}]", "tools"), ("\"stop\":3", "stop")] {
+        assert blamed("{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],$extra}", true) == param
+    }
+}
+
+test "conversations are told as one message" {
+    let one: Vec<Message> = [Message { role: .User, text: "Hi\nthere" }]
+    assert render(one, "\n\n") == "Hi\nthere"
+    let many: Vec<Message> = [Message { role: .System, text: "S" }, Message { role: .User, text: "A" }, Message { role: .Assistant, text: "B" }, Message { role: .User, text: "C" }]
+    assert render(many, " ") == "Follow these instructions: S This is the conversation so far: User: A Assistant: B Now answer this message from the user: C"
+    let rules: Vec<Message> = [Message { role: .System, text: "S" }, Message { role: .System, text: "T" }]
+    assert render(rules, "\n") == "S\nT"
+}
+
+test "a character is never split" {
+    assert whole_chars("ice") == 3 && whole_chars([]) == 0
+    assert whole_chars([0x61, 0xe2]) == 1 && whole_chars([0x61, 0xe2, 0x82]) == 1 && whole_chars([0x61, 0xe2, 0x82, 0xac]) == 4
+    assert whole_chars([0xf0, 0x9f, 0x98]) == 0 && whole_chars([0xf0, 0x9f, 0x98, 0x80]) == 4 && whole_chars([0xc3]) == 0
+}
+
+/// Feeds `text` in pieces of `step` bytes; reasoning comes back in parentheses, joined up.
+priv fn split(style: Style, stops: Vec<str>, exact: bool, text: str, step: u64) -> str {
+    let s = Splitter.new(style, stops, exact)
+    let b: [u8] = text
+    let out: Vec<Piece> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let to = std.num.min(at + step, b.len())
+        for p in s.feed(b[at..to]) { out.push(p.clone()) }
+        at = to
+    }
+    for p in s.finish() { out.push(p.clone()) }
+    let all = ""
+    let thinking = false
+    for p in out {
+        // A lost byte would show up as this.
+        if p.text.contains("\u{fffd}") { return "broken" }
+        if p.reasoning != thinking { all.push(if p.reasoning { "(" } else { ")" }) }
+        thinking = p.reasoning
+        all.push(p.text)
+    }
+    if thinking { all.push(")") }
+    all
+}
+
+test "output splits the same way however it arrives" {
+    let none: Vec<str> = []
+    for step in [1u64, 2, 3, 5, 7, 1000] {
+        assert split(.Plain, none, false, "Hé 🌍!\n\nBye </think> [user] x\n\n", step) == "Hé 🌍!\n\nBye </think> [user] x"
+        assert split(.Plain, none, true, "\na\n\n", step) == "\na\n"
+        assert split(.Think, none, false, "So…\n </thin\n</think>\n\nIt is 4 </think>.\n", step) == "(So…\n </thin)It is 4 </think>."
+        assert split(.Think, none, false, "cut off 🌍\n", step) == "(cut off 🌍)"
+        assert split(.Labels, none, false, "[self] hm\n[x] é\n[user] It is\n[self] 4\n\n", step) == "(hm\n[x] é)It is\n[self] 4"
+        assert split(.Labels, none, false, "[commentary] wait\n[self] a\n[user] b\n", step) == "wait(a)b"
+        assert split(.Labels, none, false, "no label\n", step) == "no label"
+        assert split(.Plain, ["END", "🌍"], false, "aENbENDc", step) == "aENb"
+        assert split(.Plain, ["END", "🌍"], false, "aé🌍END", step) == "aé"
+        assert split(.Think, ["b"], false, "abc</think>xbz", step) == "(abc)x"
+        assert split(.Plain, ["\n\n"], false, "one\ntwo\n\nthree", step) == "one\ntwo"
+    }
+}
+
+test "text goes out as soon as it can't change" {
+    let s = Splitter.new(.Plain, ["STOP"], false)
+    let a = s.feed("one ")
+    assert a.len() == 1 && a[0].text == "one "
+    let b = s.feed("two S")
+    assert b.len() == 1 && b[0].text == "two "
+    assert s.feed("TO").is_empty()
+    let c = s.feed("RM")
+    assert c.len() == 1 && c[0].text == "STORM" && !s.is_stopped()
+    assert s.feed("STOP").is_empty() && s.is_stopped() && s.feed("x").is_empty() && s.finish().is_empty()
+}
+
+test "engine notes become numbers" {
+    let one = read_stats("loaded 4.39 GB in 1.5 s, 12 threads\n\n1 loops: 2.1 MB of recurrent state, ready in 0.01 s\nprefill: 21 tokens in 0.50 s, 42.0 tok/s\ndecode: 32 tokens, 31 steps in 2.00 s, 15.50 tok/s, 0 heap allocations\n")
+    assert one.prompt_tokens == .Some(21) && one.tokens == .Some(32) && one.cached == 0 && !one.context_full
+    assert one.load_s == .Some(1.5) && one.prompt_s == .Some(0.5) && one.decode_s == .Some(2.0) && one.rate == .Some(15.5)
+    let warm = read_stats("[prefill 14 tokens after 120 cached, first token in 1.25 s; decode: 9 tokens, 8 steps in 0.80 s, 10.00 tok/s; kv 142/4096]\n> ")
+    assert warm.prompt_tokens == .Some(14) && warm.cached == 120 && warm.prompt_s == .Some(1.25) && warm.tokens == .Some(9) && warm.rate == .Some(10.0)
+    let dory = read_stats("loaded 4.39 GB in 0.0 s, 12 threads\nprefill: 21 tokens, 42.0 tok/s, first token in 0.50 s\ndecode: 32 tokens, 15.50 tok/s, 0 heap allocations in the forward passes\n")
+    assert dory.prompt_tokens == .Some(21) && dory.prompt_s == .Some(0.5) && dory.tokens == .Some(32) && dory.rate == .Some(15.5) && dory.decode_s == .Some(2.0)
+    let turn = read_stats("[14 new tokens after 52 in memory, first token in 1.25 s; 11 tokens at 10.00 tok/s; 76 of 4096]\n> ")
+    assert turn.prompt_tokens == .Some(14) && turn.cached == 52 && turn.prompt_s == .Some(1.25) && turn.tokens == .Some(11) && turn.rate == .Some(10.0) && !turn.context_full
+    assert read_stats("[14 new tokens after 0 in memory, first token in 1.25 s; 11 tokens at 10.00 tok/s, cut short; 24 of 4096]").context_full
+    let none = read_stats("puli: it broke")
+    assert none.tokens.is_none() && none.load_s.is_none()
+    assert read_stats("loaded in 9.5 s: 6.1 GB of layers\nthe context is full").load_s == .Some(9.5)
+}
+
+test "answers are valid JSON in OpenAI's shape" {
+    let s = Stats { prompt_tokens: .Some(3), cached: 2, tokens: .Some(4), rate: .Some(1.5) }
+    let r = Reply { id: "chatcmpl-1", created: 5, model: "m\"x", chat: true }
+    let whole = std.json.Doc.parse(r.complete("a\nb", "why", "stop", s))?
+    let n = whole.root()
+    assert text_at(n, ["object"]) == "chat.completion" && text_at(n, ["model"]) == "m\"x"
+    assert text_at(n, ["choices", "0", "message", "content"]) == "a\nb" && text_at(n, ["choices", "0", "message", "reasoning_content"]) == "why"
+    assert text_at(n, ["choices", "0", "finish_reason"]) == "stop" && text_at(n, ["usage", "total_tokens"]) == "9" && text_at(n, ["timings", "predicted_n"]) == "4"
+    let chunk = std.json.Doc.parse(r.text_chunk(Piece { reasoning: false, text: "\"é" }))?
+    assert text_at(chunk.root(), ["choices", "0", "delta", "content"]) == "\"é" && text_at(chunk.root(), ["object"]) == "chat.completion.chunk"
+    assert text_at(chunk.root(), ["choices", "0", "finish_reason"]) == "null"
+    for t in [r.first_chunk(), r.last_chunk("length", s), r.usage_chunk(s), r.usage_chunk(Stats {}), error_json(Refusal { why: "no \"x\"", param: "p" })] { let _ = std.json.Doc.parse(t)? }
+    let c = Reply { id: "cmpl-1", created: 5, model: "m", chat: false }
+    let done = std.json.Doc.parse(c.complete("a", "", "stop", Stats {}))?
+    assert text_at(done.root(), ["choices", "0", "text"]) == "a" && text_at(done.root(), ["usage"]) == "" && text_at(done.root(), ["object"]) == "text_completion"
+    let part = std.json.Doc.parse(c.text_chunk(Piece { reasoning: false, text: "z" }))?
+    assert text_at(part.root(), ["choices", "0", "text"]) == "z"
+}
+

@@ -1,0 +1,605 @@
+/// The OpenAI side of the server: what its requests mean and what its answers look like.
+namespace blood_infer.openai
+
+// --- Requests ----------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Role { System, User, Assistant, Tool }
+
+pub struct Message {
+    pub role: Role
+    pub text: str
+}
+
+/// How to generate. Whatever is missing is left to the engine.
+pub struct Params {
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub top_p: Option<f64> = .None
+    pub top_k: Option<u64> = .None
+    pub seed: Option<u64> = .None
+    pub backend: str = ""
+    pub ctx: Option<u64> = .None
+    pub kv_quant: str = ""
+    pub loops: Option<u64> = .None
+    pub speculate: bool = false
+    /// Whether the GPU may use 16-bit floats. An explicit no overrides the server's default.
+    pub fp16: Option<bool> = .None
+    pub no_think: bool = false
+    /// `low`, `medium`, `high` or `xhigh`: how much to reason first.
+    pub effort: str = ""
+}
+
+pub struct Ask {
+    /// Whether it came to `/v1/chat/completions`.
+    pub chat: bool
+    /// Empty for the server's default.
+    pub model: str = ""
+    pub messages: Vec<Message> = []
+    pub stream: bool = false
+    pub include_usage: bool = false
+    pub stop: Vec<str> = []
+    pub params: Params = Params {}
+}
+
+/// A request that can't be served, as OpenAI words it.
+@derive(Show)
+pub struct Refusal {
+    pub status: u64 = 400
+    pub why: str
+    pub param: str = ""
+    pub code: str = ""
+}
+
+priv fn wrong(param: str, why: str) -> Refusal { Refusal { why: "'$param' $why", param: param.clone() } }
+
+/// A field that is there and isn't null.
+priv fn field(n: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { n } {
+    let .Some(x) = n.get(key) else { return .None }
+    if x.is_null() { .None } else { .Some(x) }
+}
+
+priv fn read_count(n: std.json.DocNode, key: str) -> Option<u64> fails { Refusal } {
+    let .Some(x) = field(n, key) else { return .None }
+    let .Some(v) = x.as_u64() else { fail wrong(key, "must be a whole number, 0 or more") }
+    .Some(v)
+}
+
+priv fn read_real(n: std.json.DocNode, key: str, most: f64) -> Option<f64> fails { Refusal } {
+    let .Some(x) = field(n, key) else { return .None }
+    let v = x.as_f64() ?? -1.0
+    if !(v >= 0.0 && v <= most) { fail wrong(key, "must be a number from 0 to $most") }
+    .Some(v)
+}
+
+priv fn read_flag(n: std.json.DocNode, key: str) -> bool fails { Refusal } {
+    let .Some(x) = field(n, key) else { return false }
+    let .Some(v) = x.as_bool() else { fail wrong(key, "must be true or false") }
+    v
+}
+
+priv fn read_choice(n: std.json.DocNode, key: str, choices: Vec<str>) -> str fails { Refusal } {
+    let .Some(x) = field(n, key) else { return "" }
+    let v = x.as_str() ?? ""
+    if !choices.contains(v) { fail wrong(key, "must be one of ${std.text.join(choices, ", ")}") }
+    v
+}
+
+pub const BACKENDS: [str; 4] = ["cpu", "gpu", "hybrid", "tri"]
+pub const KV_QUANTS: [str; 2] = ["f16", "q8"]
+const MOST_STOPS: u64 = 16
+
+/// Reads the body of a request to `/v1/chat/completions`, or to `/v1/completions`.
+pub fn parse_ask(body: [u8], chat: bool) -> Ask fails { Refusal } {
+    let doc = std.json.Doc.parse_bytes(body) catch { e => fail Refusal { why: "the body isn't JSON: ${e.format()}" } }
+    let n = doc.root()
+    if !n.is_object() { fail Refusal { why: "the body must be a JSON object" } }
+    let a = Ask { chat }
+    if field(n, "model") is .Some(m) {
+        let .Some(name) = m.as_str() else { fail wrong("model", "must be a string") }
+        a.model = name
+    }
+    a.stream = read_flag(n, "stream")?
+    if field(n, "stream_options") is .Some(o) { a.include_usage = read_flag(o, "include_usage")? }
+    // Better to say so than to answer as if these had worked.
+    if (read_count(n, "n")? ?? 1) != 1 { fail wrong("n", "can only be 1") }
+    if field(n, "tools") is .Some(t) { if t.len() > 0 { fail wrong("tools", "isn't supported") } }
+    if field(n, "response_format") is .Some(f) {
+        if f.get("type") is .Some(t) { if (t.as_str() ?? "") != "text" { fail wrong("response_format", "can only be text") } }
+    }
+    if chat { a.messages = read_messages(n)? } else { a.messages = [Message { role: .User, text: read_prompt(n)? }] }
+    a.stop = read_stops(n)?
+    a.params = read_params(n)?
+    a
+}
+
+priv fn read_params(n: std.json.DocNode) -> Params fails { Refusal } {
+    let p = Params {}
+    // The newer name wins.
+    p.max_tokens = read_count(n, "max_completion_tokens")?
+    if p.max_tokens.is_none() { p.max_tokens = read_count(n, "max_tokens")? }
+    if p.max_tokens == .Some(0) { fail wrong("max_tokens", "must be at least 1") }
+    p.temperature = read_real(n, "temperature", 100.0)?
+    p.top_p = read_real(n, "top_p", 1.0)?
+    p.top_k = read_count(n, "top_k")?
+    if field(n, "seed") is .Some(s) {
+        let v = s.as_u64()
+        // Many programs send -1 for a random seed.
+        if v.is_none() && s.as_i64().is_none() { fail wrong("seed", "must be a whole number") }
+        p.seed = v
+    }
+    p.backend = read_choice(n, "backend", BACKENDS.to_vec())?
+    p.kv_quant = read_choice(n, "kv_quant", KV_QUANTS.to_vec())?
+    p.ctx = read_count(n, "ctx")?
+    p.loops = read_count(n, "loops")?
+    if p.loops is .Some(l) && (l < 1 || l > 4) { fail wrong("loops", "goes from 1 to 4") }
+    p.speculate = read_flag(n, "speculate")?
+    if field(n, "fp16").is_some() { p.fp16 = .Some(read_flag(n, "fp16")?) }
+    p.no_think = read_flag(n, "no_think")?
+    match read_choice(n, "reasoning_effort", ["none", "minimal", "low", "medium", "high", "xhigh"])? {
+        "none" => { p.no_think = true }
+        "minimal" => { p.effort = "low" }
+        e => { p.effort = e.clone() }
+    }
+    p
+}
+
+priv fn read_stops(n: std.json.DocNode) -> Vec<str> fails { Refusal } {
+    let out: Vec<str> = []
+    let .Some(s) = field(n, "stop") else { return out }
+    if s.as_str() is .Some(one) { out.push(one) } else {
+        if !s.is_array() || s.len() > MOST_STOPS { fail wrong("stop", "must be a string or up to $MOST_STOPS strings") }
+        for i in 0..s.len() {
+            let .Some(x) = s.at(i) else { break }
+            let .Some(one) = x.as_str() else { fail wrong("stop", "must be a string or up to $MOST_STOPS strings") }
+            out.push(one)
+        }
+    }
+    out.retain { x => !x.is_empty() }
+    out
+}
+
+priv fn read_prompt(n: std.json.DocNode) -> str fails { Refusal } {
+    let .Some(p) = field(n, "prompt") else { fail wrong("prompt", "is missing") }
+    let text = p.as_str()
+    if p.is_array() && p.len() == 1 { if p.at(0) is .Some(one) { text = one.as_str() } }
+    let .Some(t) = text else { fail wrong("prompt", "must be one string") }
+    usable("prompt", t)?
+    if t.is_empty() { fail wrong("prompt", "is empty") }
+    t
+}
+
+/// A NUL would end the engine's command line early.
+priv fn usable(param: str, text: str) fails { Refusal } { if text.contains("\0") { fail wrong(param, "contains a NUL character") } }
+
+priv fn read_messages(n: std.json.DocNode) -> Vec<Message> fails { Refusal } {
+    let out: Vec<Message> = []
+    let .Some(list) = field(n, "messages") else { fail wrong("messages", "is missing") }
+    if !list.is_array() || list.len() == 0 { fail wrong("messages", "must be a list with at least one message") }
+    let it = list.elems()
+    while it.next(list) is .Some(m) {
+        let name = if m.get("role") is .Some(r) { r.as_str() ?? "" } else { "" }
+        let role: Role = match name {
+            "system" | "developer" => .System
+            "user" => .User
+            "assistant" => .Assistant
+            "tool" | "function" => .Tool
+            _ => fail wrong("messages", "has a message whose role is '$name'")
+        }
+        let text = ""
+        if field(m, "content") is .Some(c) { text = read_content(c)? }
+        usable("messages", text)?
+        out.push(Message { role, text })
+    }
+    let last = out[out.len() - 1]
+    if last.role == .Assistant { fail wrong("messages", "must end with a message to answer") }
+    if last.text.trim().is_empty() { fail wrong("messages", "ends with an empty message") }
+    out
+}
+
+/// A message's text, whether given as one string or in parts.
+priv fn read_content(c: std.json.DocNode) -> str fails { Refusal } {
+    if c.as_str() is .Some(t) { return t }
+    if !c.is_array() { fail wrong("messages", "has content that is neither text nor a list of parts") }
+    let out = ""
+    let it = c.elems()
+    while it.next(c) is .Some(part) {
+        let kind = if part.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+        if kind != "text" && kind != "input_text" { fail wrong("messages", "has a part of type '$kind'; only text is supported") }
+        if part.get("text") is .Some(t) { out.push(t.as_str() ?? "") }
+    }
+    out
+}
+
+// --- Prompts -----------------------------------------------------------------------------------
+
+/// The conversation as one user message. The engines render exactly one, and quote any control tokens
+/// in it, so earlier turns and system messages have to be told as text. `gap` goes between the parts:
+/// a blank line, or a space to keep it all on one line.
+pub fn render(messages: Vec<Message>, gap: str) -> str {
+    if messages.len() == 1 { return messages[0].text.clone() }
+    let rules: Vec<str> = []
+    let turns: Vec<str> = []
+    let last = messages.len() - 1
+    for i in 0..last {
+        let m = messages[i]
+        match m.role {
+            .System => { rules.push(m.text.clone()) }
+            .User => { turns.push("User: ${m.text}") }
+            .Assistant => { turns.push("Assistant: ${m.text}") }
+            .Tool => { turns.push("Tool result: ${m.text}") }
+        }
+    }
+    let end = messages[last]
+    // A system message may come last too.
+    if end.role == .System && turns.is_empty() {
+        rules.push(end.text.clone())
+        return std.text.join(rules, gap)
+    }
+    let parts: Vec<str> = []
+    if !rules.is_empty() { parts.push("Follow these instructions:$gap${std.text.join(rules, gap)}") }
+    if !turns.is_empty() { parts.push("This is the conversation so far:$gap${std.text.join(turns, gap)}") }
+    let what = match end.role { .Tool => "this tool result", .System => "this instruction", _ => "this message from the user" }
+    parts.push("Now answer $what:$gap${end.text}")
+    std.text.join(parts, gap)
+}
+
+// --- Output ------------------------------------------------------------------------------------
+
+/// How an engine marks its reasoning.
+@derive(Copy, Eq)
+pub enum Style {
+    /// Not at all.
+    Plain
+    /// Dory 2.0: the reply starts inside `<think>`, and `</think>` ends the reasoning.
+    Think
+    /// Puli: each message starts with whom it is for, as `[self] ` or `[user] `.
+    Labels
+}
+
+pub struct Piece {
+    /// Whether it is reasoning rather than the answer.
+    pub reasoning: bool
+    pub text: str
+}
+
+const THINK_END: [str; 1] = ["</think>"]
+/// The labels as they stand after an earlier message; the first one lacks the newline.
+const LABELS: [str; 3] = ["\n[self] ", "\n[user] ", "\n[commentary] "]
+
+/// Turns the raw bytes of an engine's stdout into text to send: whole characters only, reasoning apart
+/// from the answer, nothing past a stop string, and without the newline engines end with.
+pub struct Splitter {
+    style: Style
+    stops: Vec<str>
+    /// Completions keep every trailing newline but the engine's own.
+    exact: bool
+    reasoning: bool
+    /// Bytes not looked at yet, since a marker may go on in the next ones.
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes of the current part not sent yet.
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether the current part has anything sent.
+    begun: bool = false
+    stopped: bool = false
+}
+
+pub fn Splitter.new(style: Style, stops: Vec<str>, exact: bool) -> Splitter {
+    let s = Splitter { style, stops: stops.clone(), exact, reasoning: style == .Think }
+    // So that the first label looks like any other.
+    if style == .Labels { s.raw.push_str("\n") }
+    s
+}
+
+/// Whether a stop string has been reached. Nothing more will come out.
+pub fn Splitter.is_stopped(s: Splitter) -> bool { s.stopped }
+
+/// The first place in `b` where one of `marks` stands whole, and which.
+priv fn find_first(b: [u8], marks: [str]) -> Option<(u64, u64)> {
+    for i in 0..b.len() {
+        for k in 0..marks.len() {
+            let m: [u8] = marks[k]
+            if i + m.len() <= b.len() && b[i..i + m.len()].eq(m) { return .Some((i, k)) }
+        }
+    }
+    .None
+}
+
+/// How many bytes at the end of `b` could be the start of one of `marks`.
+priv fn partial(b: [u8], marks: [str]) -> u64 {
+    let most: u64 = 0
+    for mark in marks {
+        let m: [u8] = mark
+        let n = std.num.min(b.len(), m.len() - 1)
+        while n > most {
+            if b[b.len() - n..].eq(m[0..n]) { most = n }
+            n -= 1
+        }
+    }
+    most
+}
+
+/// How many leading bytes of `b` end on a character boundary: all, unless the last character is cut short.
+pub fn whole_chars(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+/// Takes in more output and gives what can be sent now.
+pub fn Splitter.feed(mut s: Splitter, bytes: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if s.stopped { return out }
+    s.raw.push_bytes(bytes)
+    loop {
+        // The user's message ends the turn, so whatever looks like a label in it is text.
+        let marks: Vec<str> = match s.style {
+            .Plain => []
+            .Think => if s.reasoning { THINK_END.to_vec() } else { [] }
+            .Labels => LABELS.to_vec()
+        }
+        if find_first(s.raw, marks) is .Some((at, which)) {
+            s.held.push_bytes(s.raw.view_range(0, at))
+            s.raw.consume(at + marks[which].len())
+            s.close_part(mut out)
+            if s.stopped { return out }
+            s.reasoning = s.style == .Labels && which == 0
+            if s.style == .Labels && which == 1 { s.style = .Plain }
+            continue
+        }
+        let keep = partial(s.raw, marks)
+        let take = s.raw.len() - keep
+        // The newline put before the first label isn't the engine's.
+        s.held.push_bytes(s.raw.view_range(0, take))
+        s.raw.consume(take)
+        s.send_ready(mut out)
+        return out
+    }
+}
+
+/// Gives what was held back, once the engine has finished.
+pub fn Splitter.finish(mut s: Splitter) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if s.stopped { return out }
+    let n = s.raw.len()
+    s.held.push_bytes(s.raw.view_range(0, n))
+    s.raw.clear()
+    s.close_part(mut out)
+    out
+}
+
+/// Cuts `held` at a stop string, if one stands in it.
+priv fn Splitter.cut(mut s: Splitter) -> bool {
+    if s.reasoning { return false }
+    let .Some((at, _)) = find_first(s.held, s.stops) else { return false }
+    s.held.truncate(at)
+    s.stopped = true
+    true
+}
+
+/// Sends what no later byte can change.
+priv fn Splitter.send_ready(mut s: Splitter, mut out: Vec<Piece>) {
+    s.skip_lead()
+    if s.cut() {
+        let all = s.held.len()
+        s.send(mut out, all)
+        return
+    }
+    let n = whole_chars(s.held)
+    if !s.reasoning { n = std.num.min(n, s.held.len() - partial(s.held, s.stops)) }
+    while n > 0 && s.held.byte(n - 1) == '\n' { n -= 1 }
+    // A stop string may begin inside a character only if it isn't text; stay on a boundary regardless.
+    n = whole_chars(s.held.view_range(0, n))
+    s.send(mut out, n)
+}
+
+/// Sends the rest of a finished part, without its trailing newlines.
+priv fn Splitter.close_part(mut s: Splitter, mut out: Vec<Piece>) {
+    s.skip_lead()
+    if !s.cut() {
+        let n = s.held.len()
+        while n > 0 && s.held.byte(n - 1) == '\n' {
+            n -= 1
+            if s.exact { break }
+        }
+        s.held.truncate(n)
+    }
+    let all = s.held.len()
+    s.send(mut out, all)
+    s.held.clear()
+    s.begun = false
+}
+
+/// Drops the newlines before a part's text, which only set it off from what came before.
+priv fn Splitter.skip_lead(mut s: Splitter) {
+    if s.begun || s.exact { return }
+    let n: u64 = 0
+    while n < s.held.len() && s.held.byte(n) == '\n' { n += 1 }
+    s.held.consume(n)
+}
+
+priv fn Splitter.send(mut s: Splitter, mut out: Vec<Piece>, n: u64) {
+    if n == 0 { return }
+    out.push(Piece { reasoning: s.reasoning, text: std.text.from_utf8_lossy(s.held.view_range(0, n)) })
+    s.held.consume(n)
+    s.begun = true
+}
+
+/// What an engine said about its work on stderr. `.None` where it said nothing.
+pub struct Stats {
+    pub prompt_tokens: Option<u64> = .None
+    /// Tokens of earlier turns that didn't have to be read again.
+    pub cached: u64 = 0
+    pub tokens: Option<u64> = .None
+    pub load_s: Option<f64> = .None
+    pub prompt_s: Option<f64> = .None
+    pub decode_s: Option<f64> = .None
+    pub rate: Option<f64> = .None
+    pub context_full: bool = false
+}
+
+/// The number that follows `key` in `text`, looking from `from` on.
+priv fn number_after(text: str, key: str, from: u64) -> Option<f64> {
+    let at = text.find_from(key, from) catch { _ => return .None }
+    let start = at + key.len()
+    let end = start
+    while end < text.len() && (std.text.is_ascii_digit(text.byte(end)) || text.byte(end) == '.') { end += 1 }
+    let digits: str = text[start..end]
+    (try std.num.parse_f64(digits)).ok()
+}
+
+priv fn place(text: str, key: str) -> Option<u64> { (try text.find(key)).ok() }
+
+priv fn count(x: Option<f64>) -> Option<u64> { if x is .Some(v) { .Some(v.to_u64()) } else { .None } }
+
+/// The number that ends right before `key` in `text`.
+priv fn number_before(text: str, key: str) -> Option<f64> {
+    let end = place(text, key)?
+    let start = end
+    while start > 0 && (std.text.is_ascii_digit(text.byte(start - 1)) || text.byte(start - 1) == '.') { start -= 1 }
+    let digits: str = text[start..end]
+    (try std.num.parse_f64(digits)).ok()
+}
+
+/// The rest of the line of `text` that `from` is in.
+priv fn line_from(text: str, from: u64) -> str {
+    let end = text.find_from("\n", from) catch { _ => text.len() }
+    text[from..end].clone()
+}
+
+/// Reads the notes `puli.exe` and `dory2.exe` print, whichever of them are there. Each has its own words, and
+/// others again for a turn of a chat.
+pub fn read_stats(notes: str) -> Stats {
+    let s = Stats { context_full: notes.contains("the context is full") }
+    if place(notes, "loaded ") is .Some(at) { s.load_s = number_after(notes, "in ", at) }
+    let speed = ""
+    if place(notes, " new tokens after ") is .Some(at) {
+        // `[21 new tokens after 0 in memory, first token in 0.51 s; 32 tokens at 15.51 tok/s, cut short; 52 of 4096]`
+        s.prompt_tokens = count(number_before(notes, " new tokens after "))
+        s.cached = count(number_after(notes, " after ", at)) ?? 0
+        s.prompt_s = number_after(notes, "first token in ", at)
+        speed = line_from(notes, at)
+        s.tokens = count(number_after(speed, " s; ", 0))
+        if speed.contains(", cut short") { s.context_full = true }
+    } else if place(notes, "[prefill ") is .Some(at) {
+        s.prompt_tokens = count(number_after(notes, "[prefill ", at))
+        s.cached = count(number_after(notes, " after ", at)) ?? 0
+        s.prompt_s = number_after(notes, "first token in ", at)
+    } else if place(notes, "prefill: ") is .Some(at) {
+        let line = line_from(notes, at)
+        s.prompt_tokens = count(number_after(line, "prefill: ", 0))
+        s.prompt_s = number_after(line, " in ", 0)
+    }
+    if place(notes, "decode: ") is .Some(at) {
+        speed = line_from(notes, at)
+        s.tokens = count(number_after(speed, "decode: ", 0))
+        s.decode_s = number_after(speed, " in ", 0)
+    }
+    s.rate = number_before(speed, " tok/s")
+    if s.decode_s.is_none() && s.tokens is .Some(n) && s.rate is .Some(r) {
+        // The first token comes from the prompt.
+        if n > 0 && r > 0.0 { s.decode_s = .Some((n - 1).to_f64() / r) }
+    }
+    s
+}
+
+// --- Answers -----------------------------------------------------------------------------------
+
+/// What every part of one answer repeats.
+pub struct Reply {
+    pub id: str
+    pub created: u64
+    pub model: str
+    pub chat: bool
+}
+
+/// `s` as a JSON string, quotes included.
+pub fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn Reply.open(r: Reply, object: str) -> str {
+    "{\"id\":${quoted(r.id)},\"object\":\"$object\",\"created\":${r.created},\"model\":${quoted(r.model)}"
+}
+
+priv fn Reply.chunk(r: Reply, choice: str) -> str {
+    let object = if r.chat { "chat.completion.chunk" } else { "text_completion" }
+    "${r.open(object)},\"choices\":[{\"index\":0,$choice}]}"
+}
+
+/// The first chunk of a chat, which only names the speaker.
+pub fn Reply.first_chunk(r: Reply) -> str { r.chunk("\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null") }
+
+pub fn Reply.text_chunk(r: Reply, p: Piece) -> str {
+    if !r.chat { return r.chunk("\"text\":${quoted(p.text)},\"logprobs\":null,\"finish_reason\":null") }
+    let key = if p.reasoning { "reasoning_content" } else { "content" }
+    r.chunk("\"delta\":{\"$key\":${quoted(p.text)}},\"finish_reason\":null")
+}
+
+pub fn Reply.last_chunk(r: Reply, reason: str, s: Stats) -> str {
+    let body = if r.chat { "\"delta\":{}" } else { "\"text\":\"\",\"logprobs\":null" }
+    let object = if r.chat { "chat.completion.chunk" } else { "text_completion" }
+    "${r.open(object)},\"choices\":[{\"index\":0,$body,\"finish_reason\":\"$reason\"}]${timings(s)}}"
+}
+
+/// What `stream_options.include_usage` asks for, after the last chunk.
+pub fn Reply.usage_chunk(r: Reply, s: Stats) -> str {
+    let object = if r.chat { "chat.completion.chunk" } else { "text_completion" }
+    let u = usage(s)
+    "${r.open(object)},\"choices\":[]${if u.is_empty() { ",\"usage\":null" } else { u }}}"
+}
+
+/// The whole answer at once.
+pub fn Reply.complete(r: Reply, content: str, reasoning: str, reason: str, s: Stats) -> str {
+    let choice = if r.chat {
+        let thought = if reasoning.is_empty() { "" } else { ",\"reasoning_content\":${quoted(reasoning)}" }
+        "\"message\":{\"role\":\"assistant\",\"content\":${quoted(content)}$thought}"
+    } else {
+        "\"text\":${quoted(content)},\"logprobs\":null"
+    }
+    let object = if r.chat { "chat.completion" } else { "text_completion" }
+    "${r.open(object)},\"choices\":[{\"index\":0,$choice,\"finish_reason\":\"$reason\"}]${usage(s)}${timings(s)}}"
+}
+
+/// Empty when the engine was cut short before it counted.
+priv fn usage(s: Stats) -> str {
+    let .Some(read) = s.prompt_tokens else { return "" }
+    let .Some(made) = s.tokens else { return "" }
+    let prompt = read + s.cached
+    ",\"usage\":{\"prompt_tokens\":$prompt,\"completion_tokens\":$made,\"total_tokens\":${prompt + made},\"prompt_tokens_details\":{\"cached_tokens\":${s.cached}}}"
+}
+
+priv fn timings(s: Stats) -> str {
+    let parts: Vec<str> = []
+    for (key, seconds) in [("load_ms", s.load_s), ("prompt_ms", s.prompt_s), ("predicted_ms", s.decode_s)] {
+        if seconds is .Some(x) { parts.push("\"$key\":${std.text.fmt_f64_fixed(x * 1000.0, 0)}") }
+    }
+    if s.prompt_tokens is .Some(n) { parts.push("\"prompt_n\":$n,\"cache_n\":${s.cached}") }
+    if s.tokens is .Some(n) { parts.push("\"predicted_n\":$n") }
+    if s.rate is .Some(x) { parts.push("\"predicted_per_second\":${std.text.fmt_f64_fixed(x, 2)}") }
+    if parts.is_empty() { "" } else { ",\"timings\":{${std.text.join(parts, ",")}}" }
+}
+
+pub fn error_json(r: Refusal) -> str {
+    let kind = if r.status >= 500 { "server_error" } else { "invalid_request_error" }
+    let param = if r.param.is_empty() { "null" } else { quoted(r.param) }
+    let code = if r.code.is_empty() { "null" } else { quoted(r.code) }
+    "{\"error\":{\"message\":${quoted(r.why)},\"type\":\"$kind\",\"param\":$param,\"code\":$code}}"
+}
+
+/// The value at a path of keys and indexes, as text, or empty if it isn't there. For tests.
+pub fn text_at(n: std.json.DocNode, path: Vec<str>) -> str { text_from(n, path, 0) }
+
+priv fn text_from(n: std.json.DocNode, path: Vec<str>, i: u64) -> str {
+    if i == path.len() { return n.as_str() ?? std.text.from_utf8_lossy(n.raw_bytes()) }
+    let next = if n.is_array() { n.at(std.num.parse_u64(path[i]) ?? 0) } else { n.get(path[i]) }
+    let .Some(x) = next else { return "" }
+    text_from(x, path, i + 1)
+}

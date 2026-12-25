@@ -1,0 +1,298 @@
+/// Finds the models on disk, and the program that runs each.
+namespace blood_infer.registry
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A directory in the `glimmer-ternary-v1` layout, for `puli.exe`.
+    Puli
+    /// A looped gated-delta-product GGUF file, for `dory2.exe`.
+    Dory2
+    /// Any other GGUF file, for `gguf_runner.exe`.
+    Gguf
+}
+
+pub fn Kind.name(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf" } }
+
+/// The program that runs it, without the `.exe`.
+pub fn Kind.program(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf_runner" } }
+
+/// A program and the arguments it always gets first.
+pub struct Engine {
+    pub exe: str
+    pub lead: Vec<str> = []
+}
+
+pub struct Model {
+    pub id: str
+    /// Other names it answers to, in lower case like `id`.
+    pub aliases: Vec<str> = []
+    pub path: str
+    pub kind: Kind
+    pub family: str
+    pub architecture: str = ""
+    pub quant: str = ""
+    pub size: u64 = 0
+    pub tensors: u64 = 0
+    pub context: u64 = 0
+    pub max_loops: u64 = 0
+    /// `.None` when the program that runs it isn't there.
+    pub engine: Option<Engine> = .None
+}
+
+/// What the model can do beyond plain generation, for people.
+pub fn Model.abilities(m: Model) -> str {
+    let parts: Vec<str> = []
+    if m.context > 0 { parts.push("ctx ${m.context / 1024}K") }
+    match m.kind {
+        .Puli => { parts.push("KV f16/q8") }
+        .Dory2 => { parts.push("loops=1..${m.max_loops}") }
+        .Gguf => { parts.push(if m.engine.is_some() { "KV f16/q8" } else { "listed only: no gguf_runner.exe" }) }
+    }
+    std.text.join(parts, ", ")
+}
+
+pub fn Model.answers_to(m: Model, name: str) -> bool {
+    let want = name.trim().lower()
+    if m.id == want { return true }
+    for a in m.aliases { if a == want { return true } }
+    false
+}
+
+/// The model called `name`, whatever its case.
+pub fn find(models: Vec<Model>, name: str) -> Option<u64> {
+    for i in 0..models.len() { if models[i].answers_to(name) { return .Some(i) } }
+    .None
+}
+
+/// How deep below the models directory a model may lie.
+const DEPTH: u64 = 3
+
+/// Every model under `dir`, by id. The engines are looked for from each of `homes`, in order. Anything
+/// unreadable is left out.
+pub fn discover(dir: str, homes: Vec<str>) -> Vec<Model> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<Model> = []
+    scan(mut found, dir, homes, DEPTH)?
+    found.sort_by { a, b => a.id.cmp(b.id) }
+    settle_ids(mut found)
+    found
+}
+
+/// The model at `path`, a directory or a file that needn't be in the models directory.
+pub fn at_path(path: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { _ => return .None }
+    match s.kind {
+        .Dir => puli_model(path, homes)
+        .File => if path.lower().ends_with(".gguf") { gguf_model(path, homes) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn scan(mut found: Vec<Model>, dir: str, homes: Vec<str>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if puli_model(dir, homes) is .Some(m) {
+        found.push(m.clone())
+        return
+    }
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            // A directory that can't be read hides only its own models.
+            if depth > 1 { let _ = try scan(mut found, path, homes, depth - 1) }
+        } else if e.name.lower().ends_with(".gguf") && !is_part(e.name) {
+            if gguf_model(path, homes) is .Some(m) { found.push(m.clone()) }
+        }
+    }
+}
+
+/// Whether a file is a piece of a split model other than the first, or a vision add-on.
+priv fn is_part(name: str) -> bool {
+    let n = name.lower()
+    n.starts_with("mmproj") || (n.contains("-of-") && !n.contains("-00001-of-"))
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn puli_model(dir: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
+    if !exists(std.path.join(dir, "layer-00.st")) { return .None }
+    let config = std.sys.Fs.read_regular_bounded(std.path.join(dir, "config.json"), 1 << 20) catch { _ => return .None }
+    let doc = std.json.Doc.parse_bytes(config) catch { _ => return .None }
+    let .Some(text) = doc.root().get("text_config") else { return .None }
+    let context: u64 = 0
+    if text.get("max_position_embeddings") is .Some(n) { context = n.as_u64() ?? 0 }
+    let architecture = ""
+    if doc.root().get("model_type") is .Some(t) { architecture = t.as_str() ?? "" }
+    let (size, tensors) = (0u64, 0u64)
+    let files = std.sys.Fs.list(dir) catch { _ => return .None }
+    for e in files {
+        if !e.name.ends_with(".st") { continue }
+        let s = std.sys.Fs.stat(std.path.join(dir, e.name)) catch { _ => continue }
+        size += s.len
+        tensors += 1
+    }
+    let name = std.path.file_name(std.path.normalize(dir)) ?? "puli"
+    .Some(Model {
+        id: name.lower()
+        aliases: []
+        path: dir.clone()
+        kind: .Puli
+        family: "Puli / Glimmer ternary"
+        architecture
+        quant: "ternary"
+        size
+        tensors: 0
+        context: std.num.min(context, 131072)
+        engine: locate(homes, "puli")
+    })
+}
+
+priv fn gguf_model(path: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    let header = try blood_infer.gguf.sniff(map.view_of())
+    let size = map.view_of().len()
+    std.ReadMap.close(move map) catch { std.os.Errno { .. } => () }
+    let .Ok(h) = header else { return .None }
+    let file = std.path.file_name(path) ?? path.clone()
+    let m = describe(path, file, h, size)
+    m.engine = locate(homes, m.kind.program())
+    .Some(m)
+}
+
+priv fn describe(path: str, file: str, h: blood_infer.gguf.Header, size: u64) -> Model {
+    let stem: str = file[0..file.len() - 5]
+    let quant = if h.file_type is .Some(t) { blood_infer.gguf.quant_name(t) } else { "" }
+    let full = stem.lower()
+    let short = if quant.is_empty() { full.clone() } else { full.replace("-${quant.lower()}", "") }
+    // The converter names the architecture `dory2`; the name and file name cover other converters. Loops
+    // are what tells it from Nemotron models that this engine can't run.
+    let looped = h.max_loops.is_some() || h.loops.is_some()
+    let named = "${h.architecture} ${h.name} $file".lower()
+    let is_dory = h.architecture == "dory2" || (looped && (named.contains("dory") || named.contains("nemotron")))
+    Model {
+        id: short
+        aliases: [full]
+        path: path.clone()
+        kind: if is_dory { .Dory2 } else { .Gguf }
+        family: if is_dory { "Dory 2.0 looped GDP" } else { "GGUF ${h.architecture}" }
+        architecture: h.architecture.clone()
+        quant
+        size
+        tensors: h.tensors
+        context: h.context ?? 0
+        max_loops: if is_dory { h.max_loops ?? 4 } else { 0 }
+    }
+}
+
+/// Gives each model an id of its own: of several files of one model, the first keeps the short one.
+priv fn settle_ids(mut found: Vec<Model>) {
+    let seen: Set<str> = Set.new()
+    for m in mut found {
+        if seen.contains(m.id) && !m.aliases.is_empty() { m.id = m.aliases[0].clone() }
+        let base = m.id.clone()
+        let n: u64 = 2
+        while seen.contains(m.id) {
+            m.id = "$base-$n"
+            n += 1
+        }
+        let _ = seen.insert(m.id.clone())
+    }
+}
+
+/// `name.exe` in the first of `homes` that has it, in a directory of its own there, or beside that one.
+pub fn locate(homes: Vec<str>, name: str) -> Option<Engine> needs { std.sys.Fs } {
+    let .Some(exe) = first(homes, ["$name.exe", "$name/$name.exe", "../$name/$name.exe"]) else { return .None }
+    .Some(Engine { exe })
+}
+
+/// The chat page, looked for in the same way.
+pub fn find_page(homes: Vec<str>) -> Option<str> needs { std.sys.Fs } { first(homes, ["web_ui/index.html", "../web_ui/index.html"]) }
+
+priv fn first(homes: Vec<str>, places: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for home in homes {
+        for place in places {
+            let path = std.path.normalize(std.path.join(home, place))
+            if exists(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// The models directory to use when none is given: the repository's, seen from this program or from the
+/// current directory.
+pub fn default_dir(home: str) -> Option<str> needs { std.sys.Fs } {
+    for place in [std.path.join(home, "../../models"), std.path.join(home, "models"), "../../models", "models"] {
+        let path = std.path.normalize(place)
+        if exists(path) { return .Some(path) }
+    }
+    .None
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+test "models are found, named and matched to engines" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-infer")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        let models = std.path.join(root, "models")
+        let home = std.path.join(root, "bin")
+        let puli = std.path.join(models, "Tiny-Puli")
+        std.sys.Fs.make_dir_all(puli)?
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(std.path.join(models, "Fish"))?
+        std.sys.Fs.make_dir_all(std.path.join(models, "Empty"))?
+        std.sys.write_text(std.path.join(puli, "config.json"), "{\"model_type\":\"muse\",\"text_config\":{\"max_position_embeddings\":4096}}")?
+        std.sys.write_text(std.path.join(puli, "layer-00.st"), "12345")?
+        std.sys.write_text(std.path.join(puli, "head.st"), "123")?
+        std.sys.write_text(std.path.join(home, "puli.exe"), "")?
+        std.sys.Fs.write(std.path.join(models, "Fish/Dory9-Q8_0.gguf"), blood_infer.gguf.sample([("general.architecture", "dory2")], [("general.file_type", 7), ("dory2.x.max_loops", 4)]).into_vec())?
+        std.sys.Fs.write(std.path.join(models, "llama-Q4_0.gguf"), blood_infer.gguf.sample([("general.architecture", "llama")], [("general.file_type", 2)]).into_vec())?
+        std.sys.write_text(std.path.join(models, "broken.gguf"), "GGU")?
+
+        let found = discover(models, [home.clone()])?
+        assert found.len() == 3
+        assert found[0].id == "dory9" && found[0].kind == .Dory2 && found[0].engine.is_none() && found[0].max_loops == 4
+        assert found[1].id == "llama" && found[1].kind == .Gguf && found[1].quant == "Q4_0" && found[1].tensors == 5 && found[1].engine.is_none()
+        assert found[2].id == "tiny-puli" && found[2].kind == .Puli && found[2].size == 8 && found[2].context == 4096
+        assert found[2].engine.is_some()
+        assert find(found, "Dory9-Q8_0") == .Some(0) && find(found, "TINY-PULI") == .Some(2) && find(found, "gpt-4") == .None
+        assert at_path(puli, [home.clone()]).is_some() && at_path(std.path.join(models, "Empty"), []).is_none()
+        assert default_dir(std.path.join(root, "a/b")) == .Some(std.path.normalize(models))
+    }
+}
+
+test "engines and the chat page are found beside this program first, then from the current directory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-infer")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        let home = std.path.join(root, "app/bin")
+        let here = std.path.join(root, "work")
+        let homes: Vec<str> = [home.clone(), here.clone()]
+        for dir in ["app/bin", "app/gguf_runner", "app/web_ui", "work/gguf_runner", "work/web_ui"] { std.sys.Fs.make_dir_all(std.path.join(root, dir))? }
+        assert locate(homes, "gguf_runner").is_none() && find_page(homes) == .None
+        std.sys.write_text(std.path.join(here, "gguf_runner/gguf_runner.exe"), "")?
+        std.sys.write_text(std.path.join(here, "web_ui/index.html"), "")?
+        assert if locate(homes, "gguf_runner") is .Some(e) { e.exe.contains("/work/") } else { false }
+        assert (find_page(homes) ?? "").contains("/work/")
+        std.sys.write_text(std.path.join(root, "app/gguf_runner/gguf_runner.exe"), "")?
+        std.sys.write_text(std.path.join(root, "app/web_ui/index.html"), "")?
+        assert if locate(homes, "gguf_runner") is .Some(e) { e.exe.ends_with("/app/gguf_runner/gguf_runner.exe") } else { false }
+        assert (find_page(homes) ?? "").ends_with("/app/web_ui/index.html")
+
+        let model = std.path.join(root, "llama-Q4_0.gguf")
+        std.sys.Fs.write(model, blood_infer.gguf.sample([("general.architecture", "llama")], [("general.file_type", 2)]).into_vec())?
+        assert if at_path(model, homes) is .Some(m) { m.kind == .Gguf && m.engine.is_some() } else { false }
+    }
+}
+
+test "two files of one model get different ids" {
+    let a = describe("a", "M-Q8_0.gguf", blood_infer.gguf.Header { file_type: .Some(7) }, 1)
+    let b = describe("b", "M-Q4_0.gguf", blood_infer.gguf.Header { file_type: .Some(2) }, 1)
+    let c = describe("c", "M-Q4_0.gguf", blood_infer.gguf.Header { file_type: .Some(2) }, 1)
+    let all: Vec<Model> = [a, b, c]
+    settle_ids(mut all)
+    assert all[0].id == "m" && all[1].id == "m-q4_0" && all[2].id == "m-q4_0-2"
+}
+
+test "parts of split models are skipped" {
+    assert is_part("m-00002-of-00003.gguf") && !is_part("m-00001-of-00003.gguf") && is_part("mmproj-m.gguf") && !is_part("m.gguf")
+}

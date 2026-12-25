@@ -1,0 +1,678 @@
+/// Prompts on the NPU's matrix unit and the CPU at once, and on the GPU too if it is given a share.
+///
+/// [[Tri.open]] moves the first rows of every `Q8_0` and `Q4_K` matrix into memory that the NPU shares with the CPU, byte
+/// for byte as the file has them, and drops them from this process's view of the file, so that no weight is resident
+/// twice. A batch of at least [[FROM]] vectors is multiplied by those rows on the NPU while the CPU does the rest. For
+/// fewer vectors, as when tokens come one by one, a call to the NPU takes longer than the CPU does, so the CPU reads all
+/// rows, the NPU's where they lie.
+///
+/// Rows given to the GPU are in its own layout, which the CPU can't read, so the GPU multiplies them for every batch.
+///
+/// The NPU multiplies the vectors as 16-bit floats and the CPU rounds them to 8 bits, so the two don't agree to the bit.
+namespace gguf_runner.tri
+
+/// The most vectors in one product. The NPU spends most of a call unpacking weights, whatever their number.
+pub const BATCH: u64 = 128
+/// Batches with fewer vectors don't go to the NPU.
+pub const FROM: u64 = 16
+/// The NPU multiplies this many rows at a time.
+const STEP: u64 = 64
+/// Calls to the NPU with fewer bytes of weights aren't worth it.
+pub const LEAST: u64 = 1 << 19
+/// The most bytes of weights in the NPU's memory. A DSP process can address 4 GB in all.
+pub const MOST: u64 = 2_500_000_000
+/// Weight buffers. One more holds the vectors and the outputs.
+const SLABS: u64 = gguf_runner.npu.MAX_MAPS - 1
+/// The least size that weight buffers are filled to before another is made.
+const SLAB: u64 = 1 << 27
+/// Bytes copied by one task.
+const PIECE: u64 = 1 << 22
+/// Failures in a row after which the NPU is left alone.
+const PATIENCE: u64 = 3
+
+const RELAXED: std.sync.Ordering = std.sync.Ordering.Relaxed
+const NPU_FORMS: [gguf_runner.quant.Form; 2] = [.Q8_0, .Q4_K]
+
+// --- Dividing the rows -------------------------------------------------------------------------
+
+/// Parts of each matrix's rows, in any unit.
+@derive(Copy, Eq, Show)
+pub struct Split {
+    pub cpu: u64
+    pub gpu: u64
+    pub npu: u64
+}
+
+/// Measured on an X Elite with `Q4_K_M` and `Q8_0` files: 100% HMX prefill beat 25/75 on both Llama-3.2-1B and Qwen3-0.6B.
+pub const DEFAULT: Split = Split { cpu: 0, gpu: 0, npu: 100 }
+
+/// `CPU,NPU` or `CPU,GPU,NPU`.
+pub fn Split.parse(text: str) -> Option<Split> {
+    let n: Vec<u64> = []
+    for part in text.split(",") {
+        let x = std.num.parse_u64(part) catch { _ => return .None }
+        if x > 1_000_000 { return .None }
+        n.push(x)
+    }
+    let s = match n.len() {
+        2 => Split { cpu: n[0], gpu: 0, npu: n[1] }
+        3 => Split { cpu: n[0], gpu: n[1], npu: n[2] }
+        _ => return .None
+    }
+    if s.cpu + s.gpu + s.npu == 0 { .None } else { .Some(s) }
+}
+
+pub fn Split.name(s: Split) -> str { "${s.cpu}/${s.gpu}/${s.npu}" }
+
+/// The rows of `w` for each. What a device can't take goes to the others in proportion.
+priv fn Split.rows(s: Split, w: gguf_runner.quant.Slot) -> Split {
+    let npu = if gguf_runner.npu.takes(w.form, w.cols) { s.npu } else { 0 }
+    let gpu = if gguf_runner.gpu.takes(w.form, w.cols) { s.gpu } else { 0 }
+    let all = s.cpu + gpu + npu
+    if all == 0 { return Split { cpu: w.rows, gpu: 0, npu: 0 } }
+    let to_npu = if npu == all { w.rows } else { share(w.rows, npu, all, w.rows) }
+    let left = w.rows - to_npu
+    let to_gpu = if s.cpu == 0 && gpu > 0 { left } else { share(w.rows, gpu, all, left) }
+    Split { cpu: left - to_gpu, gpu: to_gpu, npu: to_npu }
+}
+
+/// `rows * part / all` in steps, but no more than `most`.
+priv fn share(rows: u64, part: u64, all: u64, most: u64) -> u64 {
+    let n = (rows * part + all * STEP / 2) / (all * STEP) * STEP
+    if n > most { most / STEP * STEP } else { n }
+}
+
+test "splits are read, and their rows add up" {
+    assert Split.parse("30,70") == .Some(Split { cpu: 30, gpu: 0, npu: 70 }) && Split.parse("1,2,3") == .Some(Split { cpu: 1, gpu: 2, npu: 3 })
+    for bad in ["", "5", "0,0", "1,2,3,4", "a,b", "-1,2", "1,,2"] { assert Split.parse(bad).is_none() }
+    for text in ["30,70", "0,100", "100,0", "1,1,1", "0,1,1", "0,1,0", "40,20,40"] {
+        let s = Split.parse(text) ?? DEFAULT
+        for f in [gguf_runner.quant.Form.Q8_0, .Q4_K, .Q6_K, .F16] {
+            for rows in [33u64, 64, 512, 2048, 128256] {
+                let r = s.rows(gguf_runner.quant.Slot { form: f, rows, cols: 512, at: 0, len: 0 })
+                assert r.cpu + r.gpu + r.npu == rows
+                if s.npu == 0 || !(f is .Q8_0 | .Q4_K) { assert r.npu == 0 }
+                if s.gpu == 0 || f == .F16 { assert r.gpu == 0 }
+                if text == "0,100" && f == .Q4_K { assert r.npu == rows }
+                if text == "30,70" && f == .Q8_0 && rows == 2048 { assert r.npu == 1408 }
+            }
+        }
+    }
+}
+
+// --- The parts ---------------------------------------------------------------------------------
+
+/// The most matrices in a group: queries, keys and values.
+const MATRICES: u64 = 3
+
+/// How one matrix is divided. Its rows are the NPU's, then the GPU's, then the CPU's.
+@derive(Copy)
+struct Cut {
+    rows: Split
+    /// Where the NPU's rows lie.
+    near: u64 = 0
+    /// Where the NPU puts the first vector's outputs, and the bytes between two vectors'.
+    y: u64 = 0
+    pitch: u64 = 0
+}
+
+/// Matrices that are multiplied by the same vectors.
+struct Group {
+    cuts: Vec<Cut>
+    calls: Vec<gguf_runner.npu.Prepared>
+    /// The GPU's group for its rows.
+    gpu: Option<u64>
+}
+
+/// Where the time of the products that the NPU had a part in went, in ns, summed over them.
+struct Clocks {
+    products: std.sync.Atomic<u64>
+    total: std.sync.Atomic<u64>
+    /// From the start until the CPU, and the GPU, had done their rows.
+    cpu: std.sync.Atomic<u64>
+    /// From the start until the NPU's last answer, and the DSP's own time in that.
+    npu: std.sync.Atomic<u64>
+    dsp: std.sync.Atomic<u64>
+    gather: std.sync.Atomic<u64>
+}
+
+priv fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+priv fn add(to: std.sync.Atomic<u64>, x: u64) { let _ = to.fetch_add(x, RELAXED) }
+
+/// All that a product needs. It owns no device, so a layer may borrow it.
+pub struct Work {
+    npu: Option<gguf_runner.npu.Caller>
+    /// Room for [[gguf_runner.memory.bytes_at]].
+    cell: u64
+    /// The NPU's copy of the vectors.
+    x_at: u64
+    /// The planned products on the GPU, if it has a share.
+    gpu: Vec<gguf_runner.gpu.Work>
+    groups: Vec<Group>
+    /// Groups by the address of their first weight in the file.
+    index: Map<u64, u64>
+    /// Calls to the NPU that failed, and how many of them just now, one after another.
+    failed: std.sync.Atomic<u64>
+    streak: std.sync.Atomic<u64>
+    code: std.sync.Atomic<u64>
+    clocks: Clocks
+}
+
+/// The open devices. `linear`: end it with [[Tri.close]].
+pub linear struct Tri {
+    npu: Vec<gguf_runner.npu.Session>
+    gpu: Vec<gguf_runner.gpu.Gpu>
+    /// The calls' arguments.
+    pages: u64
+    /// Bytes of weights that each device was given.
+    pub npu_bytes: u64
+    pub gpu_bytes: u64
+    /// Bytes of weights that found no room in the NPU's memory after all, and are left to the CPU.
+    pub spilled: u64
+    /// Whether the NPU got less than its part because of [[MOST]].
+    pub limited: bool
+    pub work: Work
+}
+
+// --- Placing the weights -----------------------------------------------------------------------
+
+/// Matrices of one group and one format, multiplied in one call.
+struct Call {
+    group: u64
+    form: gguf_runner.quant.Form
+    bytes: u64
+    slab: u64
+    at: u64
+}
+
+/// The split for `groups` that keeps the NPU's share within its memory.
+priv fn fitted(groups: Vec<Vec<gguf_runner.quant.Slot>>, split: Split) -> Split {
+    let all: u64 = 0
+    let most: u64 = 0
+    for ws in groups { for w in ws { if gguf_runner.npu.takes(w.form, w.cols) {
+        all += w.len
+        // Rounding may add as much to each matrix.
+        most += STEP * w.form.row_bytes(w.cols)
+    } } }
+    shrunk(all, most, split)
+}
+
+/// [[fitted]] for matrices of `all` bytes, to which rounding may add `most`.
+priv fn shrunk(all: u64, most: u64, split: Split) -> Split {
+    let sum = split.cpu + split.gpu + split.npu
+    if all == 0 || all.to_f64() * split.npu.to_f64() / sum.to_f64() + most.to_f64() <= MOST.to_f64() { return split }
+    let part = std.f64.max(MOST.to_f64() - most.to_f64(), 0.0) / all.to_f64()
+    let unit = 1_000_000.0 / sum.to_f64()
+    let npu = (part * 1_000_000.0).to_u64()
+    let gpu = (split.gpu.to_f64() * unit).to_u64()
+    Split { cpu: 1_000_000 - npu - std.num.min(gpu, 1_000_000 - npu), gpu, npu }
+}
+
+/// How the rows of each group are divided. Groups with fewer than `least` bytes for a device give it none.
+priv fn cuts(ws: [gguf_runner.quant.Slot], split: Split, least: u64) -> Vec<Cut> {
+    let out: Vec<Cut> = [Cut { rows: split.rows(w) } for w in ws]
+    let gpu: u64 = 0
+    for i in 0..ws.len() { gpu += out[i].rows.gpu * ws[i].form.row_bytes(ws[i].cols) }
+    if gpu < least { for i in 0..ws.len() {
+        out[i].rows.cpu += out[i].rows.gpu
+        out[i].rows.gpu = 0
+    } }
+    for f in NPU_FORMS { if call_bytes(ws, out, f) < least { leave(ws, mut out, f) } }
+    out
+}
+
+/// Gives the NPU's rows of a format back to the CPU.
+priv fn leave(ws: [gguf_runner.quant.Slot], mut cuts: Vec<Cut>, f: gguf_runner.quant.Form) {
+    for i in 0..ws.len() {
+        if ws[i].form != f { continue }
+        cuts[i].rows.cpu += cuts[i].rows.npu
+        cuts[i].rows.npu = 0
+    }
+}
+
+priv fn call_bytes(ws: [gguf_runner.quant.Slot], cuts: Vec<Cut>, f: gguf_runner.quant.Form) -> u64 {
+    let n: u64 = 0
+    for i in 0..ws.len() { if ws[i].form == f { n += cuts[i].rows.npu * f.row_bytes(ws[i].cols) } }
+    n
+}
+
+/// Places the calls in buffers and returns their sizes: as few as there may be, and no bigger than that takes.
+priv fn pack(mut calls: Vec<Call>) -> Vec<u64> {
+    let (all, most) = (0u64, SLAB)
+    for c in calls {
+        all += c.bytes
+        most = std.num.max(most, c.bytes)
+    }
+    let room = std.num.max(most, all / SLABS)
+    loop {
+        let sizes: Vec<u64> = []
+        for c in mut calls {
+            if sizes.is_empty() || sizes[sizes.len() - 1] + c.bytes > room { sizes.push(0) }
+            c.slab = sizes.len() - 1
+            c.at = sizes[c.slab]
+            sizes[c.slab] += c.bytes
+        }
+        if sizes.len() <= SLABS { return sizes }
+        room += room / 8
+    }
+}
+
+/// Bytes that [[Tri.open]] would copy.
+pub fn copied_bytes(groups: Vec<Vec<gguf_runner.quant.Slot>>, split: Split, least: u64) -> u64 {
+    let fit = fitted(groups, split)
+    let n: u64 = 0
+    for ws in groups {
+        let cs = cuts(ws, fit, least)
+        for i in 0..ws.len() { n += (cs[i].rows.npu + cs[i].rows.gpu) * ws[i].form.row_bytes(ws[i].cols) }
+    }
+    n
+}
+
+/// Rows `from..to` of the matrix `m`.
+priv fn part(file: [u8], m: gguf_runner.quant.Slot, from: u64, to: u64) -> gguf_runner.quant.Weight from { file } {
+    let each = m.form.row_bytes(m.cols)
+    gguf_runner.quant.Weight { form: m.form, rows: to - from, cols: m.cols, data: file[m.at + from * each..m.at + to * each] }
+}
+
+/// Opens the devices that `split` gives a share, and moves their rows of the `groups` of matrices, which lie in
+/// the mapped `file`, to them. What the CPU keeps it reads from the matrices that [[Work.mul]] is given. Groups with fewer than `least` bytes for a device keep them.
+pub fn Tri.open(file: [u8], groups: Vec<Vec<gguf_runner.quant.Slot>>, split: Split, least: u64) -> Tri
+    needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.npu.Win32, gguf_runner.npu.Abi, gguf_runner.npu.Calls, gguf_runner.memory.Win32, gguf_runner.memory.Copies, std.Unsafe, std.tasks.Tasks }
+    fails { gguf_runner.vulkan.Error, gguf_runner.npu.Error }
+{
+    let fit = fitted(groups, split)
+    let plans: Vec<Vec<Cut>> = [cuts(ws, fit, least) for ws in groups]
+    let calls: Vec<Call> = []
+    let (cols, rows, most, gpu_bytes) = (0u64, 0u64, 0u64, 0u64)
+    for g in 0..groups.len() {
+        let ws = groups[g]
+        let line: u64 = 0
+        for f in NPU_FORMS {
+            let bytes = call_bytes(ws, plans[g], f)
+            if bytes == 0 { continue }
+            calls.push(Call { group: g, form: f, bytes, slab: 0, at: 0 })
+            cols = std.num.max(cols, ws[0].cols)
+        }
+        most += NPU_FORMS.len()
+        for i in 0..ws.len() {
+            line += plans[g][i].rows.npu
+            gpu_bytes += plans[g][i].rows.gpu * ws[i].form.row_bytes(ws[i].cols)
+        }
+        rows = std.num.max(rows, line)
+    }
+    // A page of cells for slices, then the calls' arguments.
+    let pages = gguf_runner.vulkan.alloc_pages(4096 + most * gguf_runner.npu.PREPARED_BYTES)?
+    errdefer gguf_runner.vulkan.free_pages(pages)
+    let npu = Vec.new_linear<gguf_runner.npu.Session>()
+    errdefer std.Vec.drain_with(move npu) { move s => gguf_runner.npu.Session.close(move s) }
+    let gpu = Vec.new_linear<gguf_runner.gpu.Gpu>()
+    errdefer std.Vec.drain_with(move gpu) { move g => gguf_runner.gpu.Gpu.close(move g) }
+    let clocks = Clocks { products: zero(), total: zero(), cpu: zero(), npu: zero(), dsp: zero(), gather: zero() }
+    let work = Work { npu: .None, x_at: 0, gpu: [], groups: [], cell: pages, index: Map.new(), failed: zero(), streak: zero(), code: zero(), clocks: move clocks }
+
+    let slabs: Vec<Option<gguf_runner.npu.Shared>> = []
+    let io = gguf_runner.npu.Place {}
+    let y_at = page_up(BATCH * cols * 4)
+    let (npu_bytes, spilled) = (0u64, 0u64)
+    if !calls.is_empty() {
+        npu.push_linear(gguf_runner.npu.Session.open()?)
+        // A call's outputs start at a multiple of 128 bytes, so each format may lose a little.
+        let shared = npu[0].share(y_at + page_up(BATCH * rows * 4 + 2 * gguf_runner.npu.ALIGN))?
+        gguf_runner.memory.Copies.copy_out(shared.addr, Vec.filled(cols, 0.0f32), cols * 4)
+        work.npu = .Some(npu[0].caller)
+        work.x_at = shared.addr
+        io.buf = shared.buf
+        let full = false
+        for bytes in pack(mut calls) {
+            // Without room for all of them, the NPU does what fits.
+            let got: Option<gguf_runner.npu.Shared> = if full { .None } else { try { .Some(npu[0].share(page_up(bytes))?) } catch { gguf_runner.npu.Error { .. } => .None } }
+            full = got.is_none()
+            slabs.push(got)
+        }
+        for c in calls {
+            if slabs[c.slab].is_some() { npu_bytes += c.bytes } else {
+                spilled += c.bytes
+                leave(groups[c.group], mut plans[c.group], c.form)
+            }
+        }
+    }
+    // The GPU's groups by the file's, and the addresses of their first weights.
+    let on_gpu: Vec<Option<u64>> = [.None for _ in groups]
+    if gpu_bytes > 0 {
+        let shapes: Vec<Vec<gguf_runner.quant.Slot>> = []
+        for g in 0..groups.len() {
+            let some: Vec<gguf_runner.quant.Slot> = []
+            for i in 0..groups[g].len() {
+                let (m, r) = (groups[g][i], plans[g][i].rows)
+                let each = m.form.row_bytes(m.cols)
+                if r.gpu > 0 { some.push(gguf_runner.quant.Slot { form: m.form, rows: r.gpu, cols: m.cols, at: m.at + r.npu * each, len: r.gpu * each }) }
+            }
+            if some.is_empty() { continue }
+            on_gpu[g] = .Some(gguf_runner.memory.address(some[0].weight(file).data))
+            shapes.push(move some)
+        }
+        gpu.push_linear(gguf_runner.gpu.Gpu.open(shapes, 0, false)?)
+        for slots in shapes {
+            let ws: Vec<gguf_runner.quant.Weight> = []
+            for m in slots { ws.push(m.weight(file)) }
+            gpu[0].plan(ws)?
+        }
+        gpu_bytes = gpu[0].bytes
+        work.gpu.push(gpu[0].take_work())
+    }
+
+    let next = pages + 4096
+    for g in 0..groups.len() {
+        let ws = groups[g]
+        let group = Group { cuts: plans[g].clone(), calls: [], gpu: .None }
+        let y = y_at
+        for c in calls {
+            if c.group != g { continue }
+            let .Some(slab) = slabs[c.slab] else { continue }
+            let (to, lines) = (slab.addr + c.at, 0u64)
+            y = (y + gguf_runner.npu.ALIGN - 1) / gguf_runner.npu.ALIGN * gguf_runner.npu.ALIGN
+            for i in 0..ws.len() {
+                let n = group.cuts[i].rows.npu
+                if ws[i].form != c.form || n == 0 { continue }
+                let head = part(file, ws[i], 0, n)
+                move_out(to, head.data)
+                group.cuts[i].near = to
+                group.cuts[i].y = work.x_at + y + lines * 4
+                to += head.data.len()
+                lines += n
+            }
+            for i in 0..ws.len() { if ws[i].form == c.form { group.cuts[i].pitch = lines * 4 } }
+            let call = gguf_runner.npu.prepare(next, c.form, lines, ws[0].cols, io, gguf_runner.npu.Place { buf: slab.buf, off: c.at.to_u32() }, gguf_runner.npu.Place { buf: io.buf, off: y.to_u32() })
+            next += gguf_runner.npu.PREPARED_BYTES
+            if work.npu is .Some(caller) { try_out(caller, call)? }
+            group.calls.push(call)
+            y += BATCH * lines * 4
+        }
+        for i in 0..ws.len() {
+            let r = group.cuts[i].rows
+            let _ = gguf_runner.gguf.warm(part(file, ws[i], r.npu + r.gpu, ws[i].rows).data).black_box()
+        }
+        if on_gpu[g] is .Some(address) { group.gpu = work.gpu[0].find(address) }
+        work.index.insert(gguf_runner.memory.address(ws[0].weight(file).data), work.groups.len())
+        work.groups.push(move group)
+    }
+    Tri { npu: move npu, gpu: move gpu, pages, npu_bytes, gpu_bytes, spilled, limited: fit != split, work: move work }
+}
+
+priv fn page_up(x: u64) -> u64 { (x + 4095) / 4096 * 4096 }
+
+/// Copies `data`, part of the mapped file, to `to`, and forgets the file's copy.
+priv fn move_out(to: u64, data: [u8]) needs { gguf_runner.memory.Win32, gguf_runner.memory.Copies, std.tasks.Tasks } {
+    let pieces: Vec<u64> = Vec.from_fn((data.len() + PIECE - 1) / PIECE) { i => i * PIECE }
+    std.tasks.par_for(pieces) { at =>
+        let piece = data[at..std.num.min(at + PIECE, data.len())]
+        gguf_runner.memory.Copies.copy_bytes_out(to + at, piece, piece.len())
+    }
+    gguf_runner.memory.forget(data)
+}
+
+/// Runs a call once for one vector, without the flag that says the DSP's cache is right about the weights: it drops what
+/// that held for these addresses.
+priv fn try_out(c: gguf_runner.npu.Caller, p: gguf_runner.npu.Prepared) needs { gguf_runner.npu.Calls, std.Unsafe } fails { gguf_runner.npu.Error } {
+    let code: u32 = 0
+    for _ in 0..PATIENCE {
+        p.arm(1, 0)
+        code = c.run(p)
+        if code == 0 { code = p.answer().0 }
+        if code == 0 { return }
+    }
+    fail gguf_runner.npu.Error { op: "multiply on the NPU", code }
+}
+
+pub fn Tri.close(move t: Tri) needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.npu.Abi, std.Unsafe } {
+    let Tri { npu, gpu, pages, .. } = t
+    std.Vec.drain_with(move gpu) { move g => gguf_runner.gpu.Gpu.close(move g) }
+    std.Vec.drain_with(move npu) { move s => gguf_runner.npu.Session.close(move s) }
+    gguf_runner.vulkan.free_pages(pages)
+}
+
+// --- Multiplying -------------------------------------------------------------------------------
+
+/// What [[gguf_runner.model.LinearBackend.mul]] asks for. A group that isn't planned goes to the CPU.
+pub fn Work.mul(w: Work, mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch)
+    needs { gguf_runner.vulkan.Queue, gguf_runner.npu.Calls, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.Unsafe, std.tasks.Tasks } fails { gguf_runner.vulkan.Error }
+    requires n > 0 && ws.len() > 0
+{
+    let .Some(at) = w.index.lookup(gguf_runner.memory.address(ws[0].data)) else { return gguf_runner.quant.mul(mut out, ws, x, n, mut s) }
+    let g: view Group = w.groups[at]
+    let ready = n >= FROM && n <= BATCH && !g.calls.is_empty() && w.streak.load(RELAXED) < PATIENCE
+    let .Some(npu) = w.npu else { return w.others(g, false, mut out, ws, x, n, mut s)? }
+    if !ready { return w.others(g, false, mut out, ws, x, n, mut s)? }
+    let began = std.perf.now_ns()
+    for i in 0..g.calls.len() { g.calls[i].arm(n, gguf_runner.npu.F_W_CLEAN | if i > 0 { gguf_runner.npu.F_X_CLEAN } else { 0 }) }
+    let code: std.sync.Atomic<u32> = std.sync.Atomic.new(0)
+    let ended = zero()
+    let (calls, x_at) = (g.calls.view_of(), w.x_at)
+    scope {
+        let task = fork {
+            gguf_runner.memory.Copies.copy_out(x_at, x, x.len() * 4)
+            for c in calls {
+                let r = npu.run(c)
+                if r != 0 { code.store(r, RELAXED) }
+            }
+            ended.store(std.perf.now_ns(), RELAXED)
+        }
+        defer std.tasks.Task.join_ok(move task)
+        w.others(g, true, mut out, ws, x, n, mut s)?
+        add(w.clocks.cpu, std.perf.now_ns() - began)
+    }
+    let bad = code.load(RELAXED)
+    let dsp: u64 = 0
+    for c in calls {
+        let (status, ns) = c.answer()
+        if bad == 0 { bad = status }
+        dsp += ns
+    }
+    if bad != 0 {
+        // The CPU can do it all.
+        add(w.failed, 1)
+        add(w.streak, 1)
+        w.code.store(bad.to_u64(), RELAXED)
+        return w.others(g, false, mut out, ws, x, n, mut s)?
+    }
+    w.streak.store(0, RELAXED)
+    let computed = std.perf.now_ns()
+    let base: u64 = 0
+    for i in 0..ws.len() {
+        let rows = ws[i].rows
+        let cut = g.cuts[i]
+        if cut.rows.npu > 0 { fetch(mut out[base * n..(base + rows) * n], rows, 0, cut.rows.npu, cut.y, cut.pitch) }
+        base += rows
+    }
+    let end = std.perf.now_ns()
+    add(w.clocks.npu, ended.load(RELAXED) - began)
+    add(w.clocks.dsp, dsp)
+    add(w.clocks.gather, end - computed)
+    add(w.clocks.total, end - began)
+    add(w.clocks.products, 1)
+}
+
+/// Copies a device's outputs, `count` for each vector and `pitch` bytes from one vector to the next, to the outputs
+/// `first..` of each vector in `out`, which has `rows` for each.
+priv fn fetch(mut out: [f32], rows: u64, first: u64, count: u64, from: u64, pitch: u64) needs { gguf_runner.memory.Copies, std.tasks.Tasks } {
+    let some = if out.len() < 65536 { out.len() / rows } else { 4 }
+    std.tasks.par_for_chunks_mut(mut out, some * rows) { c, mut part =>
+        for i in 0..part.len() / rows {
+            let to = i * rows + first
+            gguf_runner.memory.Copies.copy_in(mut part[to..to + count], from + (c * some + i) * pitch, count * 4)
+        }
+    }
+}
+
+/// The CPU's and the GPU's rows, and those of the NPU as well unless it is at work on them (`busy`).
+priv fn Work.others(w: Work, g: Group, busy: bool, mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch)
+    needs { gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, std.Unsafe, std.tasks.Tasks } fails { gguf_runner.vulkan.Error }
+    requires ws.len() == g.cuts.len() && ws.len() <= MATRICES
+{
+    // Each matrix's first rows, where the NPU has them, and its last ones, in the file.
+    let pieces: [gguf_runner.quant.Weight; 6] = [gguf_runner.quant.Weight { form: ws[0].form, rows: 0, cols: ws[0].cols, data: [] }; 6]
+    let count: u64 = 0
+    for i in 0..ws.len() {
+        let (m, r) = (ws[i], g.cuts[i].rows)
+        let each = m.form.row_bytes(m.cols)
+        if !busy && r.npu > 0 {
+            pieces[count] = gguf_runner.quant.Weight { form: m.form, rows: r.npu, cols: m.cols, data: gguf_runner.memory.bytes_at(w.cell, g.cuts[i].near, r.npu * each) }
+            count += 1
+        }
+        if r.cpu > 0 {
+            pieces[count] = gguf_runner.quant.Weight { form: m.form, rows: r.cpu, cols: m.cols, data: m.data[(r.npu + r.gpu) * each..m.rows * each] }
+            count += 1
+        }
+    }
+    let mine = pieces[0..count]
+    // One vector's outputs already are in order.
+    if n == 1 && g.gpu.is_none() { return gguf_runner.quant.mul(mut out, mine, x, 1, mut s) }
+    let step = if g.gpu.is_some() { gguf_runner.gpu.BATCH } else { n }
+    let from: u64 = 0
+    while from < n {
+        let some = std.num.min(step, n - from)
+        let xs = x[from * ws[0].cols..(from + some) * ws[0].cols]
+        s.quantize(if g.gpu.is_some() { ws } else { mine }, xs, some)
+        let lanes: u64 = 0
+        if g.gpu is .Some(at) {
+            let .Some(l) = w.gpu[0].start(at, xs, some, mut s)? else { fail gguf_runner.vulkan.Error { op: "find a product of $some vectors", code: -1 } }
+            lanes = l
+        }
+        s.fill(mine, xs, some)
+        if lanes > 0 { let _ = w.gpu[0].wait()? }
+        let (base, line) = (0u64, 0u64)
+        let y = if lanes > 0 { w.gpu[0].outputs() } else { 0 }
+        for i in 0..ws.len() {
+            let (rows, r) = (ws[i].rows, g.cuts[i].rows)
+            let (low, high) = (base * n + from * rows, base * n + (from + some) * rows)
+            if !busy {
+                s.place(mut out[low..high], rows, 0, line, r.npu, some)
+                line += r.npu
+            }
+            if r.gpu > 0 {
+                let stride = gguf_runner.gpu.stride(r.gpu)
+                fetch(mut out[low..high], rows, r.npu, r.gpu, y, stride * 4)
+                y += stride * lanes * 4
+            }
+            s.place(mut out[low..high], rows, r.npu + r.gpu, line, r.cpu, some)
+            line += r.cpu
+            base += rows
+        }
+        from += some
+    }
+}
+
+/// Every large product on the devices.
+pub layer LinearBackend.Tri(w: Work): gguf_runner.model.LinearBackend
+    needs { gguf_runner.vulkan.Queue, gguf_runner.npu.Calls, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.Unsafe, std.tasks.Tasks }
+{
+    fn mul(mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch) fails { gguf_runner.model.BackendError } {
+        w.mul(mut out, ws, x, n, mut s) catch { gguf_runner.vulkan.Error { code, .. } => fail gguf_runner.model.BackendError { code } }
+    }
+}
+
+/// Where the time of the NPU's products went, and whether any failed, in lines for a log, and forgets it.
+pub fn Work.report(w: Work) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = w.clocks.products.swap(0, RELAXED).to_f64()
+    let each = [w.clocks.total.swap(0, RELAXED), w.clocks.cpu.swap(0, RELAXED), w.clocks.npu.swap(0, RELAXED), w.clocks.dsp.swap(0, RELAXED), w.clocks.gather.swap(0, RELAXED)]
+    if n > 0.0 {
+        let us: Vec<str> = [std.text.fmt_f64_fixed(ns.to_f64() / n / 1000.0, 0) for ns in each]
+        lines.push("NPU: ${std.text.fmt_f64_fixed(n, 0)} shared products, mean us: ${us[0]} in all, CPU rows done at ${us[1]}, NPU rows at ${us[2]} (the DSP ran ${us[3]}), ${us[4]} gathering")
+    }
+    let failed = w.failed.swap(0, RELAXED)
+    if failed > 0 { lines.push("warning: $failed products failed on the NPU, the last with status ${w.code.load(RELAXED)}, and were computed on the CPU${if w.streak.load(RELAXED) < PATIENCE { "" } else { "; after $PATIENCE in a row it was left alone" }}") }
+    lines
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// What [[check]] found.
+@derive(Copy)
+pub struct Found {
+    /// The root-mean-square error against `f64`, relative to the output, of batches that the NPU had a part in.
+    pub error: f64 = 0.0
+    /// The same for the rest, whose rows the CPU read from the NPU's memory.
+    pub few_error: f64 = 0.0
+    /// The CPU's own by the same measure.
+    pub cpu_error: f64 = 0.0
+    /// Outputs that aren't finite, or that nobody wrote.
+    pub bad: u64 = 0
+    /// Products that the NPU had a part in, and those that failed there.
+    pub products: u64 = 0
+    pub failed: u64 = 0
+    pub allocs: u64 = 0
+}
+
+/// Three random matrices, the first two of format `form` and the last of `other`, times batches of each size.
+pub fn check(form: gguf_runner.quant.Form, other: gguf_runner.quant.Form, split: Split, cols: u64, sizes: [u64]) -> Found
+    needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue, gguf_runner.npu.Win32, gguf_runner.npu.Abi, gguf_runner.npu.Calls, gguf_runner.memory.Win32, gguf_runner.memory.Copies, std.Unsafe, std.tasks.Tasks }
+    fails { gguf_runner.vulkan.Error, gguf_runner.npu.Error }
+{
+    let parts = [(form, 230u64), (form, 128), (other, 165)]
+    let rows: u64 = 523
+    let seed: u64 = 33
+    let file: Vec<u8> = []
+    let slots: Vec<gguf_runner.quant.Slot> = []
+    for (f, r) in parts {
+        let bytes = gguf_runner.quant.random_matrix(f, r, cols, 1.0, mut seed)
+        slots.push(gguf_runner.quant.Slot { form: f, rows: r, cols, at: file.len(), len: bytes.len() })
+        file.append_move(move bytes)
+    }
+    let ws: Vec<gguf_runner.quant.Weight> = []
+    for m in slots { ws.push(m.weight(file)) }
+    let t = Tri.open(file, [slots.clone()], split, 0)?
+    defer Tri.close(move t)
+    let s = gguf_runner.quant.Scratch.new(BATCH, cols, rows)
+    let x = gguf_runner.quant.random_floats(mut seed, BATCH * cols, 2.0)
+    let found = Found {}
+    for n in sizes {
+        let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(n * rows, std.f32.NAN), Vec.filled(n * rows, 0.0))
+        let xs = x.view_of()[0..n * cols]
+        let before = std.perf.heap_allocs()
+        t.work.mul(mut a, ws, xs, n, mut s)?
+        found.allocs += std.perf.heap_allocs() - before
+        gguf_runner.quant.mul(mut b, ws, xs, n, mut s)
+        for v in a { if !(std.f32.abs(v) < 1.0e30) { found.bad += 1 } }
+        let e = gguf_runner.quant.rms_error(a, ws, xs, n)
+        if n >= FROM { found.error = std.f64.max(found.error, e) } else { found.few_error = std.f64.max(found.few_error, e) }
+        found.cpu_error = std.f64.max(found.cpu_error, gguf_runner.quant.rms_error(b, ws, xs, n))
+    }
+    found.products = t.work.clocks.products.load(RELAXED)
+    found.failed = t.work.failed.load(RELAXED)
+    found
+}
+
+/// How many products the NPU had a part in, and how many failed there.
+pub fn Work.count(w: Work) -> (u64, u64) { (w.clocks.products.load(RELAXED), w.failed.load(RELAXED)) }
+
+test "buffers are as few as the DSP allows, and hold their calls apart" {
+    for (count, bytes) in [(1u64, 100u64), (40, 1 << 24), (300, 9_000_001), (15, 160_000_000), (31, 80_000_000)] {
+        let calls: Vec<Call> = []
+        for i in 0..count { calls.push(Call { group: i, form: .Q8_0, bytes: bytes + i * 34, slab: 0, at: 0 }) }
+        let sizes = pack(mut calls)
+        assert sizes.len() <= SLABS
+        let ends: Vec<u64> = Vec.filled(sizes.len(), 0)
+        for c in calls {
+            assert c.at == ends[c.slab]
+            ends[c.slab] += c.bytes
+        }
+        assert ends == sizes
+    }
+}
+
+test "the NPU's share shrinks to its memory" {
+    let slots: Vec<Vec<gguf_runner.quant.Slot>> = []
+    // The shape of a Llama 7B in Q8_0, some 7 GB, over a file that nobody reads.
+    for _ in 0..32u64 { slots.push([gguf_runner.quant.Slot { form: .Q8_0, rows: 22016, cols: 4096, at: 0, len: 22016 * 4352 }, gguf_runner.quant.Slot { form: .Q8_0, rows: 20480, cols: 4096, at: 0, len: 20480 * 4352 }]) }
+    let sum: u64 = 0
+    let all: u64 = 0
+    for g in slots { for m in g { all += m.len } }
+    let most: u64 = 64 * STEP * 4352
+    let part = (MOST - most).to_f64() / all.to_f64()
+    let s = shrunk(all, most, DEFAULT)
+    assert s.cpu + s.gpu + s.npu == 1_000_000 && (s.npu.to_f64() / 1.0e6 - part).abs() < 1.0e-5
+    for g in slots { for m in g { sum += s.rows(m).npu * 4352 } }
+    assert sum <= MOST && sum > MOST / 10 * 9
+    assert shrunk(1_000_000, 1000, DEFAULT) == DEFAULT
+}

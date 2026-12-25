@@ -1,0 +1,631 @@
+/// The Hexagon NPU, through the Qualcomm driver's own `libcdsprpc.dll` and the DSP library in
+/// `blood-npu/dsp_hmx`, whose `README.md` describes every structure here. The library multiplies on the NPU's
+/// HMX unit, many vectors at once, and reads the weights as [[puli.ternary.Tern]] keeps them.
+///
+/// The DSP's process has 32-bit addresses, so not all of the model's weights can be mapped at once. They don't
+/// have to be: mapping a buffer that the driver already knows takes 0.2 ms. [[Session.prepare]] maps what a
+/// call needs and unmaps something else when there is no room.
+///
+/// The driver's library lives in the driver store, so it is loaded by path and every export is called
+/// through its `GetProcAddress` pointer. The DSP library is found by the driver, in the directory that the
+/// environment variable `ADSP_LIBRARY_PATH` names; [[set_library_dir]] sets that.
+namespace puli.npu
+
+/// The DSP library, and the variable that tells the driver where it is.
+pub const SKEL: str = "libblood_hmx_v73.so"
+pub const PATH_VARIABLE: str = "ADSP_LIBRARY_PATH"
+const SKEL_URI: str = "file:///libblood_hmx_v73.so?blood_hmx_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+
+const DRIVER_SERVICE: str = "qcnspmcdm"
+const DRIVER_LIBRARY: str = "libcdsprpc.dll"
+
+const CDSP_DOMAIN: i32 = 3
+/// `DSPRPC_CONTROL_UNSIGNED_MODULE`.
+const CONTROL_UNSIGNED_MODULE: u32 = 2
+const RPCMEM_HEAP_ID_SYSTEM: i32 = 25
+const RPCMEM_DEFAULT_FLAGS: u32 = 1
+/// `FASTRPC_MAP_FD_DELAYED`: mapped when the DSP asks for it.
+const MAP_FD_DELAYED: u32 = 3
+
+const AEE_EFAILED: u32 = 0x01
+const AEE_ENOMEMORY: u32 = 0x02
+const AEE_EUNABLETOLOAD: u32 = 0x06
+
+// REMOTE_SCALARS_MAKEX(0, method, inputs, outputs, 0, 0)
+const SC_PROBE: u32 = 0x0200_0100
+const SC_EXEC: u32 = 0x0301_0100
+const SC_MAP_BUF: u32 = 0x0401_0100
+const SC_UNMAP_BUF: u32 = 0x0501_0100
+
+const OP_HMX_TERN_PULI: u32 = 6
+/// `W_CLEAN`: the CPU hasn't written the weights since the DSP last looked at them.
+const F_WEIGHTS_CLEAN: u32 = 2
+
+/// The most buffers the DSP library keeps mapped at once, and the most bytes this program does. The DSP was seen
+/// to map 3.58 GiB and to refuse 3.75.
+pub const MAX_MAPS: u64 = 16
+pub const MAPPED_MOST: u64 = 2_800_000_000
+/// The most buffers a session can share.
+pub const MAX_SHARED: u64 = 96
+/// Alignment of the arrays in a matrix, for the DSP's streaming.
+const ALIGN: u64 = 256
+
+const SC_MANAGER_CONNECT: u32 = 0x1
+const SERVICE_QUERY_CONFIG: u32 = 0x1
+/// `QueryServiceConfigW` never needs more than 8 KiB.
+const SERVICE_CONFIG_MAX: u32 = 8192
+/// `QUERY_SERVICE_CONFIGW.lpBinaryPathName`, after three DWORDs and their padding.
+const SERVICE_CONFIG_BINARY_PATH: u64 = 16
+/// `WIN32_FIND_DATAW`: 592 bytes, with `cFileName: [u16; 260]` at 44.
+const FIND_DATA_NAME: u64 = 44
+const FIND_DATA_NAME_UNITS: u64 = 260
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A refused call. `code` is the driver's AEE result, or a Win32 code when loading failed.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: u32
+}
+
+// --- Foreign calls -----------------------------------------------------------------------------
+
+pub shareable extern service Win32 {
+    fn load_library_w(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn get_windows_directory_w(@ptr mut buf: [u16], units: u32) -> u32 = "GetWindowsDirectoryW";
+    fn get_module_file_name_w(module: u64, @ptr mut buf: [u16], units: u32) -> u32 = "GetModuleFileNameW";
+    fn get_full_path_name_w(@ptr path: [u16], units: u32, @ptr mut buf: [u16], part: u64) -> u32 = "GetFullPathNameW";
+    fn find_first_file_w(@ptr pattern: [u16], data: u64) -> u64 = "FindFirstFileW";
+    fn find_next_file_w(find: u64, data: u64) -> i32 = "FindNextFileW";
+    fn find_close(find: u64) -> i32 = "FindClose";
+    fn set_environment_variable_a(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SetEnvironmentVariableA";
+    /// The driver reads the C runtime's copy of the environment, which the call above doesn't change.
+    fn putenv_s(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "_putenv_s";
+    fn open_sc_manager_w(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn open_service_w(scm: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn query_service_config_w(service: u64, config: u64, bytes: u32, mut needed: u32) -> i32 = "QueryServiceConfigW";
+    fn close_service_handle(handle: u64) -> i32 = "CloseServiceHandle";
+}
+
+/// `struct remote_rpc_control_unsigned_module`
+@repr(C) @derive(Copy)
+pub struct UnsignedModule {
+    pub domain: i32
+    pub enable: i32
+}
+
+/// Every driver entry point in use. The first argument is the export's address; the rest is the C
+/// signature.
+pub shareable extern service Abi {
+    @indirect
+    fn session_control(fp: u64, req: u32, mut data: UnsignedModule, bytes: u32) -> i32;
+    @indirect
+    fn open(fp: u64, uri: std.ffi.CStr, mut handle: u64) -> i32;
+    @indirect
+    fn invoke(fp: u64, handle: u64, scalars: u32, args: u64) -> i32;
+    @indirect
+    fn close(fp: u64, handle: u64) -> i32;
+    @indirect
+    fn mem_alloc(fp: u64, heap: i32, flags: u32, bytes: u64) -> u64;
+    @indirect
+    fn mem_free(fp: u64, addr: u64);
+    @indirect
+    fn mem_to_fd(fp: u64, addr: u64) -> i32;
+    @indirect
+    fn map(fp: u64, domain: i32, fd: i32, addr: u64, offset: i32, bytes: u64, flags: u32) -> i32;
+    @indirect
+    fn unmap(fp: u64, domain: i32, fd: i32, addr: u64, bytes: u64) -> i32;
+}
+
+/// A call on its own, for tasks and for layers made after `main`, which can't have [[Abi]] and
+/// `std.Unsafe`. Whoever holds `std.Unsafe` must have laid out the arguments, and nobody may touch them
+/// until this returns the driver's status.
+pub shareable service Calls { fn invoke(d: Driver, handle: u64, scalars: u32, args: u64) -> u32; }
+
+pub layer Calls.Live: Calls needs { Abi } {
+    fn invoke(d: Driver, handle: u64, scalars: u32, args: u64) -> u32 { Abi.invoke(d.invoke, handle, scalars, args).to_u32() }
+}
+
+/// The loaded driver library's exports.
+@derive(Copy)
+pub struct Driver {
+    module: u64
+    session_control: u64
+    open: u64
+    invoke: u64
+    close: u64
+    mem_alloc: u64
+    mem_free: u64
+    mem_to_fd: u64
+    map: u64
+    unmap: u64
+}
+
+priv fn check(op: str, rc: i32) fails { Error } { if rc != 0 { fail Error { op: op.clone(), code: rc.to_u32() } } }
+
+// --- Finding the libraries ---------------------------------------------------------------------
+
+/// Tells the driver to look for [[SKEL]] in `dir`. It reads the variable once, so this goes before
+/// [[Driver.load]].
+pub fn set_library_dir(dir: str) needs { Win32, puli.vulkan.Win32 } fails { Error } {
+    let set = provide { std.mem.Arena } {
+        try {
+            let (name, value) = (std.ffi.CStr.from_str(PATH_VARIABLE)?, std.ffi.CStr.from_str(dir)?)
+            Win32.set_environment_variable_a(name, value) != 0 && Win32.putenv_s(name, value) == 0
+        } catch { std.Malformed { .. } => false }
+    }
+    if !set { fail last_error("set $PATH_VARIABLE") }
+}
+
+/// The directory of this program.
+pub fn program_dir() -> str needs { Win32 } {
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let n = Win32.get_module_file_name_w(0, mut buf, 1024).to_u64()
+    let path = std.utf16.utf16_to_utf8_lossy(buf[0..n])
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { cut = i } }
+    path[0..cut].clone()
+}
+
+/// `path` without `..`, from the root.
+pub fn full_path(path: str) -> str needs { Win32 } {
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let n = Win32.get_full_path_name_w(to_wide(path), 1024, mut buf, 0).to_u64()
+    if n == 0 || n >= 1024 { path.clone() } else { std.utf16.utf16_to_utf8_lossy(buf[0..n]) }
+}
+
+priv fn last_error(op: str) -> Error needs { puli.vulkan.Win32 } {
+    let code = puli.vulkan.Win32.get_last_error()
+    Error { op: op.clone(), code }
+}
+
+/// Loads the library from the installed NPU driver's directory: the one its service runs from, else any
+/// package of the same driver in the driver store that loads.
+pub fn Driver.load() -> Driver needs { Win32, puli.vulkan.Win32, std.Unsafe } fails { Error } {
+    let buf: [u16; 260] = [0; 260]
+    let n = Win32.get_windows_directory_w(mut buf, 260).to_u64()
+    if n == 0 || n >= 260 { fail last_error("GetWindowsDirectoryW") }
+    let windows = std.utf16.utf16_to_utf8_lossy(buf[0..n])
+    let scratch = puli.vulkan.alloc_pages(SERVICE_CONFIG_MAX.to_u64()) catch { puli.vulkan.Error { code, .. } => fail Error { op: "VirtualAlloc", code: code.to_u32() } }
+    defer puli.vulkan.free_pages(scratch)
+    if driver_dir(service_image(scratch), windows) is .Some(dir) {
+        let module = Win32.load_library_w(to_wide("$dir\\$DRIVER_LIBRARY"))
+        if module != 0 { return resolve_all(module)? }
+    }
+    let store = "$windows\\System32\\DriverStore\\FileRepository"
+    let find = Win32.find_first_file_w(to_wide("$store\\$DRIVER_SERVICE*"), scratch)
+    if find == INVALID_HANDLE { fail last_error("find the NPU driver") }
+    defer { let _ = Win32.find_close(find) }
+    loop {
+        let name = read_wide(scratch + FIND_DATA_NAME, FIND_DATA_NAME_UNITS)
+        let module = Win32.load_library_w(to_wide("$store\\$name\\$DRIVER_LIBRARY"))
+        if module != 0 { return resolve_all(module)? }
+        if Win32.find_next_file_w(find, scratch) == 0 { break }
+    }
+    fail Error { op: "load $DRIVER_LIBRARY", code: AEE_EUNABLETOLOAD }
+}
+
+/// The path of the driver service's image as the service manager stores it, or nothing.
+priv fn service_image(scratch: u64) -> str needs { Win32, std.Unsafe } {
+    let scm = Win32.open_sc_manager_w(0, 0, SC_MANAGER_CONNECT)
+    if scm == 0 { return "" }
+    defer { let _ = Win32.close_service_handle(scm) }
+    let service = Win32.open_service_w(scm, to_wide(DRIVER_SERVICE), SERVICE_QUERY_CONFIG)
+    if service == 0 { return "" }
+    defer { let _ = Win32.close_service_handle(service) }
+    let needed: u32 = 0
+    if Win32.query_service_config_w(service, scratch, SERVICE_CONFIG_MAX, mut needed) == 0 { return "" }
+    let at: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(scratch + SERVICE_CONFIG_BINARY_PATH)
+    read_wide(at.read(), SERVICE_CONFIG_MAX.to_u64() / 2)
+}
+
+/// Directory of service image `image` as a Win32 path. The service manager stores kernel paths:
+/// `\SystemRoot\...`, `\??\C:\...`, or relative to the Windows directory.
+priv fn driver_dir(image: str, windows: str) -> Option<str> {
+    let cut: u64 = 0
+    for i in 0..image.len() { if image.byte(i) == '\\' { cut = i } }
+    if cut == 0 { return .None }
+    let dir = image[0..cut]
+    let root = "\\SystemRoot\\"
+    if dir.starts_with(root) { return .Some("$windows\\${dir[root.len()..]}") }
+    if dir.starts_with("\\??\\") { return .Some("${dir[4..]}") }
+    if dir.len() > 1 && dir.byte(1) == ':' { return .Some(dir.clone()) }
+    .Some("$windows\\$dir")
+}
+
+priv fn resolve_all(module: u64) -> Driver needs { puli.vulkan.Win32 } fails { Error } {
+    Driver {
+        module
+        session_control: symbol(module, c"remote_session_control")?
+        open: symbol(module, c"remote_handle64_open")?
+        invoke: symbol(module, c"remote_handle64_invoke")?
+        close: symbol(module, c"remote_handle64_close")?
+        mem_alloc: symbol(module, c"rpcmem_alloc2")?
+        mem_free: symbol(module, c"rpcmem_free")?
+        mem_to_fd: symbol(module, c"rpcmem_to_fd")?
+        map: symbol(module, c"fastrpc_mmap")?
+        unmap: symbol(module, c"fastrpc_munmap")?
+    }
+}
+
+priv fn symbol(module: u64, name: std.ffi.CStr) -> u64 needs { puli.vulkan.Win32 } fails { Error } {
+    let addr = puli.vulkan.Win32.get_proc_address(module, name)
+    if addr == 0 { fail Error { op: "resolve ${name.to_str() ?? "?"}", code: AEE_EUNABLETOLOAD } }
+    addr
+}
+
+/// `s` as NUL-terminated UTF-16.
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// The NUL-terminated UTF-16 text at `addr`, reading at most `max` units.
+priv fn read_wide(addr: u64, max: u64) -> str needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u16> = std.ffi.Ptr.from_raw(addr)
+    let units: Vec<u16> = []
+    for i in 0..max {
+        let u = p.read_at(i)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+// --- Requests ----------------------------------------------------------------------------------
+
+/// `remote_arg`.
+@repr(C) @derive(Copy)
+struct Arg {
+    ptr: u64 = 0
+    len: u64 = 0
+}
+
+/// The start of `Probe`, whose 128 bytes also hold the results of taking and returning each resource.
+@repr(C) @derive(Copy)
+struct Probe {
+    magic: u32 = 0
+    arch: u32 = 0
+    n_hvx: u32 = 0
+    vtcm: u32 = 0
+}
+
+const PROBE_BYTES: u64 = 128
+const PROBE_MAGIC: u32 = 0x584d_4831
+
+/// A place in one of a session's buffers.
+@derive(Copy)
+pub struct Place {
+    pub buffer: u64 = 0
+    pub off: u64 = 0
+}
+
+/// `Req`: `m` vectors of `k` values at `a` times the `n` rows of `w`. The `n` outputs of each vector follow one another.
+@repr(C) @derive(Copy)
+struct Request {
+    op: u32 = OP_HMX_TERN_PULI
+    flags: u32 = 0
+    m: u32 = 0
+    k: u32 = 0
+    n: u32 = 0
+    reps: u32 = 1
+    threads: u32 = 0
+    reserved0: u32 = 0
+    a_buf: u32 = 0
+    a_off: u32 = 0
+    w_buf: u32 = 0
+    w_off: u32 = 0
+    out_buf: u32 = 0
+    out_off: u32 = 0
+    reserved1: u64 = 0
+}
+
+/// `Rsp`. Only what is read here has a name of its own.
+@repr(C) @derive(Copy)
+struct Response {
+    status: i32 = 0
+    vtcm: u32 = 0
+    us: u64 = 0
+    pcycles: u64 = 0
+    macs: u64 = 0
+    /// Waiting for VTCM and HMX, which other processes may hold. Part of `us`.
+    lock_us: u64 = 0
+    multiply: [u64; 4] = [0; 4]
+    dma_stops: u32 = 0
+    dma_state: u32 = 0
+    stuck_line: u32 = 0
+    rest: [u32; 11] = [0; 11]
+}
+
+@repr(C) @derive(Copy)
+struct MapRequest {
+    fd: i32 = 0
+    size: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct MapResponse {
+    buf_id: u32 = 0
+    status: i32 = 0
+}
+
+/// One product with a matrix, as [[write_call]] lays it out: two `remote_arg`s, the buffer of the weights, the
+/// request and the response.
+pub const CALL_BYTES: u64 = 256
+const CALL_BUFFER: u64 = 40
+const CALL_REQUEST: u64 = 64
+const CALL_RESPONSE: u64 = 128
+
+/// The first `count` calls of the list at `at`, ready to run.
+@derive(Copy)
+pub struct Prepared { at: u64, count: u64 }
+
+/// Offsets of the arrays in a ternary matrix, whose weights are at 0, and the size of the whole.
+@derive(Copy, Eq)
+pub struct Layout {
+    pub gain: u64
+    pub scale: u64
+    pub row: u64
+    pub bytes: u64
+}
+
+priv fn round_up(x: u64) -> u64 { (x + ALIGN - 1) / ALIGN * ALIGN }
+
+pub fn layout(rows: u64, cols: u64) -> Layout requires cols % 128 == 0 {
+    let gain = round_up(rows * cols / 4)
+    let scale = round_up(gain + rows * cols / 64)
+    let row = round_up(scale + rows * cols / 128)
+    Layout { gain, scale, row, bytes: round_up(row + rows * 4) }
+}
+
+/// Writes call `i` of the list at `list`: the product with the ternary matrix of `rows` rows at `w`, laid out by
+/// [[layout]]. `x`, rotated already, and `out` are offsets in the session's first buffer.
+pub fn write_call(list: u64, i: u64, rows: u64, cols: u64, w: Place, x: u64, out: u64) needs { std.Unsafe } {
+    let at = list + i * CALL_BYTES
+    write_arg(at, 0, at + CALL_REQUEST, std.mem.size_of<Request>())
+    write_arg(at, 1, at + CALL_RESPONSE, std.mem.size_of<Response>())
+    let buffer: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(at + CALL_BUFFER)
+    buffer.write(w.buffer)
+    let q: std.ffi.MutPtr<Request> = std.ffi.MutPtr.from_raw(at + CALL_REQUEST)
+    q.write(Request { k: cols.to_u32(), n: rows.to_u32(), a_off: x.to_u32(), w_off: w.off.to_u32(), out_off: out.to_u32() })
+}
+
+// --- A session ---------------------------------------------------------------------------------
+
+/// Memory that the CPU always and the DSP sometimes addresses, for as long as the session lives.
+@derive(Copy)
+pub struct Shared {
+    pub addr: u64
+    pub bytes: u64
+    /// Its number in the session.
+    pub index: u64
+    fd: i32
+}
+
+/// Where a buffer is on the DSP: `buf` is 0 if it isn't mapped. The last to be used has the largest `used`.
+@repr(C) @derive(Copy)
+struct Mapping {
+    buf: u32 = 0
+    pad: u32 = 0
+    used: u64 = 0
+}
+
+/// The DSP library, running. End it with [[Session.close]].
+pub struct Session {
+    pub driver: Driver
+    handle: u64
+    /// Our own page: the arguments of calls, the counters, and from [[MAPPINGS]] on a [[Mapping]] for each buffer.
+    page: u64
+    pub arch: u32
+    pub hvx: u32
+    held: Vec<Shared>
+}
+
+const PROBE_AT: u64 = 256
+const CLOCK_AT: u64 = 512
+const SWAPS_AT: u64 = 520
+const MAPPINGS: u64 = 1024
+const PAGE_BYTES: u64 = 4096
+
+/// Starts the DSP library.
+pub fn Session.open() -> Session needs { Win32, puli.vulkan.Win32, Abi, std.Unsafe } fails { Error } {
+    let d = Driver.load()?
+    let unsigned = UnsignedModule { domain: CDSP_DOMAIN, enable: 1 }
+    check("allow unsigned DSP modules", Abi.session_control(d.session_control, CONTROL_UNSIGNED_MODULE, mut unsigned, 8))?
+    let handle: u64 = 0
+    let rc = provide { std.mem.Arena } {
+        try { Abi.open(d.open, std.ffi.CStr.from_str(SKEL_URI)?, mut handle) } catch { std.Malformed { .. } => -1 }
+    }
+    check("open $SKEL", rc)?
+    errdefer { let _ = Abi.close(d.close, handle) }
+    let page = puli.vulkan.alloc_pages(PAGE_BYTES) catch { puli.vulkan.Error { code, .. } => fail Error { op: "VirtualAlloc", code: code.to_u32() } }
+    errdefer puli.vulkan.free_pages(page)
+    let s = Session { driver: d, handle, page, arch: 0, hvx: 0, held: [] }
+    write_arg(page, 0, page + PROBE_AT, PROBE_BYTES)
+    check("ask the DSP what it is", Abi.invoke(d.invoke, handle, SC_PROBE, page))?
+    let info: std.ffi.Ptr<Probe> = std.ffi.Ptr.from_raw(page + PROBE_AT)
+    if info.read().magic != PROBE_MAGIC { fail Error { op: "recognize $SKEL", code: info.read().magic } }
+    s.arch = info.read().arch
+    s.hvx = info.read().n_hvx
+    s
+}
+
+/// Unmaps and frees all shared memory, and ends the DSP's side. The driver's library stays loaded: it
+/// has threads of its own.
+pub fn Session.close(move s: Session) needs { puli.vulkan.Win32, Abi, std.Unsafe } {
+    for b in s.held {
+        let buf = s.mappings().read_at(b.index).buf
+        if buf != 0 {
+            let req: std.ffi.MutPtr<MapResponse> = std.ffi.MutPtr.from_raw(s.page + 64)
+            req.write(MapResponse { buf_id: buf })
+            let _ = Abi.invoke(s.driver.invoke, s.handle, SC_UNMAP_BUF, s.page)
+        }
+        let _ = Abi.unmap(s.driver.unmap, CDSP_DOMAIN, b.fd, b.addr, b.bytes)
+        Abi.mem_free(s.driver.mem_free, b.addr)
+    }
+    let _ = Abi.close(s.driver.close, s.handle)
+    puli.vulkan.free_pages(s.page)
+}
+
+priv fn write_arg(base: u64, i: u64, ptr: u64, len: u64) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<Arg> = std.ffi.MutPtr.from_raw(base)
+    p.write_at(i, Arg { ptr, len })
+}
+
+priv fn Session.mappings(s: Session) -> std.ffi.MutPtr<Mapping> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(s.page + MAPPINGS) }
+
+/// Allocates `bytes` of memory that [[Session.prepare]] can map on the DSP. The first buffer is the one for inputs
+/// and outputs, and is never unmapped.
+pub fn Session.share(mut s: Session, bytes: u64) -> Shared needs { Abi, std.Unsafe } fails { Error } {
+    let d = s.driver
+    let index = s.held.len()
+    if index == MAX_SHARED { fail Error { op: "share more than $MAX_SHARED buffers", code: AEE_ENOMEMORY } }
+    let addr = Abi.mem_alloc(d.mem_alloc, RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, bytes)
+    if addr == 0 { fail Error { op: "allocate $bytes shared bytes, buffer $index", code: AEE_ENOMEMORY } }
+    errdefer Abi.mem_free(d.mem_free, addr)
+    let fd = Abi.mem_to_fd(d.mem_to_fd, addr)
+    if fd < 0 { fail Error { op: "rpcmem_to_fd", code: AEE_EFAILED } }
+    check("fastrpc_mmap $bytes bytes, buffer $index", Abi.map(d.map, CDSP_DOMAIN, fd, addr, 0, bytes, MAP_FD_DELAYED))?
+    s.mappings().write_at(index, Mapping {})
+    // For [[Session.close]] and [[Session.change]].
+    write_arg(s.page, 0, s.page + 64, 8)
+    write_arg(s.page, 1, s.page + 128, 8)
+    let b = Shared { addr, bytes, index, fd }
+    s.held.push(b)
+    b
+}
+
+/// Maps or unmaps a buffer on the DSP, and returns the buffer's id there if it is mapped then.
+priv fn Session.change(s: Session, scalars: u32, first: u32, second: u32) -> u32 needs { Calls, std.Unsafe } fails { Error } {
+    let req: std.ffi.MutPtr<MapRequest> = std.ffi.MutPtr.from_raw(s.page + 64)
+    let rsp: std.ffi.MutPtr<MapResponse> = std.ffi.MutPtr.from_raw(s.page + 128)
+    req.write(MapRequest { fd: first.to_i32(), size: second })
+    rsp.write(MapResponse { status: 1 })
+    let what = if scalars == SC_MAP_BUF { "map" } else { "unmap" }
+    let code = Calls.invoke(s.driver, s.handle, scalars, s.page)
+    if code != 0 { fail Error { op: "$what a buffer on the DSP", code } }
+    let r = rsp.read()
+    // Unmapping answers with the status first.
+    let status = if scalars == SC_MAP_BUF { r.status.to_u32() } else { r.buf_id }
+    if status != 0 { fail Error { op: "$what a buffer on the DSP", code: status } }
+    r.buf_id
+}
+
+/// Makes room for buffer `index` on the DSP and maps it. The first buffer and those that the calls `p` need stay.
+///
+/// Prompts go through the layers from first to last again and again. So the one to unmap is the last one used: that
+/// keeps all but one of the mapped buffers in place, where giving up the oldest would unmap every one before its turn.
+priv fn Session.fetch(s: Session, index: u64, p: Prepared) needs { Calls, std.Unsafe } fails { Error } {
+    let m = s.mappings()
+    let b = s.held[index]
+    loop {
+        let (count, bytes): (u64, u64) = (0, 0)
+        let victim: Option<u64> = .None
+        for i in 0..s.held.len() {
+            if m.read_at(i).buf == 0 { continue }
+            count += 1
+            bytes += s.held[i].bytes
+            if i == 0 || p.uses(i) { continue }
+            if victim is .Some(v) { if m.read_at(v).used > m.read_at(i).used { continue } }
+            victim = .Some(i)
+        }
+        if count < MAX_MAPS && bytes + b.bytes <= MAPPED_MOST { break }
+        let .Some(v) = victim else { fail Error { op: "make room for ${b.bytes} bytes on the DSP", code: AEE_ENOMEMORY } }
+        let _ = s.change(SC_UNMAP_BUF, m.read_at(v).buf, 0)?
+        m.write_at(v, Mapping {})
+        let swaps: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(s.page + SWAPS_AT)
+        swaps.write(swaps.read() + 1)
+    }
+    m.write_at(index, Mapping { buf: s.change(SC_MAP_BUF, b.fd.to_u32(), b.bytes.to_u32())? })
+}
+
+priv fn Prepared.uses(p: Prepared, buffer: u64) -> bool needs { std.Unsafe } {
+    for i in 0..p.count {
+        let used: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(p.at + i * CALL_BYTES + CALL_BUFFER)
+        if used.read() == buffer { return true }
+    }
+    false
+}
+
+/// Gets the first `count` calls of the list at `list` ready for `n` vectors, and their buffers mapped. Nobody may be
+/// running calls of this session.
+pub fn Session.prepare(s: Session, list: u64, count: u64, n: u64) -> Prepared needs { Calls, std.Unsafe } fails { Error } requires count > 0 {
+    let p = Prepared { at: list, count }
+    let m = s.mappings()
+    let clock: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(s.page + CLOCK_AT)
+    if m.read_at(0).buf == 0 { s.fetch(0, p)? }
+    let io = m.read_at(0).buf
+    for i in 0..count {
+        let at = list + i * CALL_BYTES
+        let buffer: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(at + CALL_BUFFER)
+        let index = buffer.read()
+        if m.read_at(index).buf == 0 { s.fetch(index, p)? }
+        clock.write(clock.read() + 1)
+        m.write_at(index, Mapping { buf: m.read_at(index).buf, used: clock.read() })
+        let q: std.ffi.MutPtr<Request> = std.ffi.MutPtr.from_raw(at + CALL_REQUEST)
+        q.write(Request { m: n.to_u32(), a_buf: io, w_buf: m.read_at(index).buf, out_buf: io, ..q.read() })
+        let r: std.ffi.MutPtr<Response> = std.ffi.MutPtr.from_raw(at + CALL_RESPONSE)
+        r.write(Response { status: 1 })
+    }
+    p
+}
+
+/// Runs what [[Session.prepare]] prepared, one call after another, and waits for it. A task may call this.
+pub fn Session.run(s: Session, p: Prepared, i: u64) -> u32 needs { Calls } {
+    if i < p.count { Calls.invoke(s.driver, s.handle, SC_EXEC, p.at + i * CALL_BYTES) } else { 0 }
+}
+
+/// The DSP's own time in ns, and what it waited of that for other processes.
+@derive(Copy)
+pub struct Spent {
+    pub ns: u64
+    pub lock_ns: u64
+}
+
+/// Checks calls that [[Session.run]] ended with `code`. From then on the DSP needn't look for changes in their weights.
+pub fn Session.finish(s: Session, p: Prepared, code: u32) -> Spent needs { std.Unsafe } fails { Error } {
+    if code != 0 { fail Error { op: "call the NPU", code } }
+    let spent = Spent { ns: 0, lock_ns: 0 }
+    for i in 0..p.count {
+        let at = p.at + i * CALL_BYTES
+        let rsp: std.ffi.Ptr<Response> = std.ffi.Ptr.from_raw(at + CALL_RESPONSE)
+        let r = rsp.read()
+        if r.status != 0 { fail Error { op: "run product $i on the NPU (stuck at line ${r.stuck_line})", code: r.status.to_u32() } }
+        spent.ns += r.us * 1000
+        spent.lock_ns += r.lock_us * 1000
+        let q: std.ffi.MutPtr<Request> = std.ffi.MutPtr.from_raw(at + CALL_REQUEST)
+        q.write(Request { flags: F_WEIGHTS_CLEAN, ..q.read() })
+    }
+    spent
+}
+
+/// How often a buffer was unmapped to make room for another.
+pub fn Session.swaps(s: Session) -> u64 needs { std.Unsafe } {
+    let swaps: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(s.page + SWAPS_AT)
+    swaps.read()
+}
+
+test "structs have their C sizes" {
+    assert std.mem.size_of<Arg>() == 16 && std.mem.size_of<Mapping>() == 16
+    assert std.mem.size_of<Request>() == 64 && std.mem.size_of<Response>() == 128
+    assert CALL_REQUEST + 64 <= CALL_RESPONSE && CALL_RESPONSE + 128 <= CALL_BYTES && MAPPINGS + MAX_SHARED * 16 <= PAGE_BYTES
+    assert std.mem.size_of<MapRequest>() == 8 && std.mem.size_of<MapResponse>() == 8
+}
+
+test "service images become Win32 directories" {
+    assert driver_dir("\\SystemRoot\\System32\\x\\a.sys", "C:\\W") == .Some("C:\\W\\System32\\x")
+    assert driver_dir("\\??\\D:\\x\\a.sys", "C:\\W") == .Some("D:\\x")
+    assert driver_dir("System32\\a.sys", "C:\\W") == .Some("C:\\W\\System32")
+    assert driver_dir("", "C:\\W").is_none()
+}
+
+test "a matrix's arrays are aligned and apart" {
+    for rows in [32u64, 128, 4352] {
+        for cols in [512u64, 4096, 6656, 19968] {
+            let l = layout(rows, cols)
+            assert l.gain % ALIGN == 0 && l.scale % ALIGN == 0 && l.row % ALIGN == 0 && l.bytes % ALIGN == 0
+            assert l.gain >= rows * cols / 4 && l.scale >= l.gain + rows * cols / 64 && l.row >= l.scale + rows * cols / 128 && l.bytes >= l.row + rows * 4
+        }
+    }
+}

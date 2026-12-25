@@ -23,40 +23,169 @@ pub fn best(logits: [f32]) -> u32 {
 }
 
 @derive(Copy)
-struct Candidate { id: u32, logit: f64 }
+struct Candidate {
+    id: u32
+    logit: f64
+    weight: f64 = 0.0
+}
 
-/// Draws a token. `cap` is the model's final squashing of a logit, which must be increasing.
-pub fn draw(logits: [f32], s: Settings, mut rng: std.rand.Rng, cap: |f32| -> f32) -> u32 requires logits.len() > 0 {
+/// The tokens that may be drawn and their weights, likeliest first. Reusing one keeps its memory.
+pub struct Dist {
+    kept: Vec<Candidate> = []
+    /// The sum of the weights.
+    sum: f64 = 0.0
+}
+
+/// One with room for all `vocab` tokens: at higher temperatures nearly all of them are candidates.
+pub fn Dist.new(vocab: u64) -> Dist { Dist { kept: Vec.with_capacity(vocab) } }
+
+test "working out a distribution over a whole vocabulary allocates nothing" {
+    let seed = std.rand.seeded(4)
+    let logits: Vec<f32> = Vec.from_fn(20000) { _ => (seed.unit() * 9.0).to_f32() }
+    let d = Dist.new(logits.len())
+    let start = std.perf.heap_allocs()
+    d.fill(logits, Settings { temperature: 0.8, top_k: 0 }) { x => x }
+    let more = std.perf.heap_allocs() - start
+    assert more == 0 && d.kept.len() > 4096
+    for i in 1..d.kept.len() { assert before(d.kept[i - 1], d.kept[i]) }
+    // Nothing likelier was left out, and top_k agrees on the start.
+    let last = d.kept[d.kept.len() - 1]
+    let above: u64 = 0
+    for x in logits { if x.to_f64() > last.logit { above += 1 } }
+    assert above < d.kept.len()
+    let few = Dist.new(logits.len())
+    few.fill(logits, Settings { temperature: 0.8, top_k: 50, top_p: 1.0 }) { x => x }
+    assert few.kept.len() >= 49 && few.kept.len() <= 50
+    for i in 0..few.kept.len() { assert few.kept[i].id == d.kept[i].id }
+}
+
+/// Works out the distribution that `s` makes of `logits`. `cap` is the model's final squashing of a logit,
+/// which must be increasing.
+pub fn Dist.fill(mut d: Dist, logits: [f32], s: Settings, cap: |f32| -> f32) requires logits.len() > 0 {
+    d.kept.clear()
+    d.sum = 1.0
     let top = best(logits)
-    if s.temperature <= 0.0 { return top }
+    if s.temperature <= 0.0 { return d.kept.push(Candidate { id: top, logit: 0.0, weight: 1.0 }) }
     let peak = cap(logits[top.to_u64()]).to_f64()
     // The squashing is dear, so it runs only on logits above a bound below which none can be drawn.
     let floor = lowest(logits[top.to_u64()], peak - REACH * s.temperature, cap)
-    let kept: Vec<Candidate> = []
     for i in 0..logits.len() {
-        if logits[i] >= floor { kept.push(Candidate { id: i.to_u32(), logit: cap(logits[i]).to_f64() }) }
+        if logits[i] >= floor { d.kept.push(Candidate { id: i.to_u32(), logit: cap(logits[i]).to_f64() }) }
     }
-    kept.sort_by { a, b => if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { .Equal } }
-    let count = if s.top_k == 0 { kept.len() } else { std.num.min(s.top_k, kept.len()) }
-    let weights: Vec<f64> = Vec.with_capacity(count)
+    let n = d.kept.len()
+    for i in 0..n / 2 { sink(mut d.kept, n / 2 - 1 - i, n) }
+    let count = if s.top_k == 0 { n } else { std.num.min(s.top_k, n) }
+    if count < n { for i in 0..count { take(mut d.kept, i) } }
     let total: f64 = 0.0
     for i in 0..count {
-        let w = std.f64.exp((kept[i].logit - peak) / s.temperature)
-        weights.push(w)
+        let w = std.f64.exp((d.kept[i].logit - peak) / s.temperature)
+        d.kept[i].weight = w
         total += w
     }
     let used: u64 = 0
     let sum: f64 = 0.0
     while used < count && (used == 0 || sum < s.top_p * total) {
-        sum += weights[used]
+        if count == n { take(mut d.kept, used) }
+        sum += d.kept[used].weight
         used += 1
     }
-    let left = rng.unit() * sum
-    for i in 0..used {
-        left -= weights[i]
-        if left < 0.0 { return kept[i].id }
+    d.kept.truncate(used)
+    d.sum = sum
+}
+
+// The candidates are put in order in place, and only as far as wanted: a heap with its root, the likeliest, at the end
+// of the list gives them to the front one by one.
+
+/// Whether `a` comes before `b`: by logit, then by number.
+priv fn before(a: Candidate, b: Candidate) -> bool { a.logit > b.logit || (a.logit == b.logit && a.id < b.id) }
+
+/// Moves entry `at` of a heap of `size` down to its place.
+priv fn sink(mut c: Vec<Candidate>, at: u64, size: u64) {
+    let end = c.len() - 1
+    let i = at
+    while 2 * i + 1 < size {
+        let child = 2 * i + 1
+        if child + 1 < size && before(c[end - child - 1], c[end - child]) { child += 1 }
+        if !before(c[end - child], c[end - i]) { return }
+        let x = c[end - i]
+        c[end - i] = c[end - child]
+        c[end - child] = x
+        i = child
     }
-    kept[used - 1].id
+}
+
+/// Puts the likeliest candidate from `at` on at `at`, where those before it are already in order.
+priv fn take(mut c: Vec<Candidate>, at: u64) {
+    let end = c.len() - 1
+    let x = c[end]
+    c[end] = c[at]
+    c[at] = x
+    if at < end { sink(mut c, 0, end - at) }
+}
+
+/// Draws a token.
+pub fn Dist.pick(d: Dist, mut rng: std.rand.Rng) -> u32 requires d.kept.len() > 0 {
+    let left = rng.unit() * d.sum
+    for c in d.kept {
+        left -= c.weight
+        if left < 0.0 { return c.id }
+    }
+    d.kept[d.kept.len() - 1].id
+}
+
+/// The chance that [[Dist.pick]] gives `id`.
+pub fn Dist.chance(d: Dist, id: u32) -> f64 {
+    for c in d.kept { if c.id == id { return c.weight / d.sum } }
+    0.0
+}
+
+/// Decides about `guess`, which was drawn from `q`, so that the outcome is distributed as a draw from `p`:
+/// it stays with a chance of `p / q`, and otherwise a token drawn from what `p` has over `q` takes its place.
+/// Returns that token, or nothing if the guess stays. (Leviathan et al., "Fast inference from transformers
+/// via speculative decoding".) `table` holds a zero per token of the vocabulary, and is left that way.
+pub fn replace(p: Dist, q: Dist, guess: u32, mut table: Vec<f64>, mut rng: std.rand.Rng) -> Option<u32> {
+    if rng.unit() * q.chance(guess) < p.chance(guess) { return .None }
+    for c in q.kept { table[c.id.to_u64()] = c.weight / q.sum }
+    let total: f64 = 0.0
+    for c in p.kept { total += std.f64.max(c.weight / p.sum - table[c.id.to_u64()], 0.0) }
+    let left = rng.unit() * total
+    let pick = p.kept[0].id
+    for c in p.kept {
+        let over = c.weight / p.sum - table[c.id.to_u64()]
+        if over <= 0.0 { continue }
+        pick = c.id
+        left -= over
+        if left < 0.0 { break }
+    }
+    for c in q.kept { table[c.id.to_u64()] = 0.0 }
+    .Some(pick)
+}
+
+/// Draws a token from `logits`.
+pub fn draw(logits: [f32], s: Settings, mut rng: std.rand.Rng, cap: |f32| -> f32) -> u32 requires logits.len() > 0 {
+    let d = Dist {}
+    d.fill(logits, s, cap)
+    d.pick(mut rng)
+}
+
+/// The share of `id` in the softmax of `logits`.
+@overflow(wrap)
+pub fn share(logits: [f32], id: u32) -> f32 {
+    let at = logits[id.to_u64()]
+    let lanes: [f32; 8] = [0.0; 8]
+    let whole = logits.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        for l in 0..8u64 { lanes[l] += dory2.gdp.exp(logits[i + l] - at) }
+        i += 8
+    }
+    let sum: f32 = 0.0
+    for l in lanes { sum += l }
+    while i < logits.len() {
+        sum += dory2.gdp.exp(logits[i] - at)
+        i += 1
+    }
+    1.0 / sum
 }
 
 /// A logit at or just below which `cap` falls to `target`, searched down from `high`.
@@ -95,6 +224,41 @@ priv fn shares_of(logits: [f32], s: Settings) -> [f64; 4] {
     for _ in 0..10_000u64 { out[draw(logits, s, mut rng) { x => x }.to_u64()] += 1.0e-4 }
     for x in mut out { if x > 0.9999 { x = 1.0 } }
     out
+}
+
+/// Whether guesses from one distribution, kept or replaced, end up distributed like draws from another.
+pub fn lossless() -> bool {
+    let p = Dist {}
+    let q = Dist {}
+    let rng = std.rand.seeded(11)
+    let table: Vec<f64> = Vec.filled(5, 0.0)
+    // The likeliest guesses are wrong, and each distribution cuts off a token that the other allows.
+    p.fill([0.3f32, 2.0, 1.1, -0.4, -3.0], Settings { temperature: 0.8, top_p: 1.0, top_k: 4 }) { x => x }
+    q.fill([1.9f32, 0.2, 1.5, -9.0, 0.7], Settings { temperature: 0.8, top_p: 1.0, top_k: 4 }) { x => x }
+    let counts: [f64; 5] = [0.0; 5]
+    let kept: u64 = 0
+    for _ in 0..40_000u64 {
+        let guess = q.pick(mut rng)
+        let new = replace(p, q, guess, mut table, mut rng)
+        if new.is_none() { kept += 1 }
+        counts[(new ?? guess).to_u64()] += 1.0 / 40_000.0
+    }
+    let overlap: f64 = 0.0
+    for i in 0..5u32 {
+        overlap += std.f64.min(p.chance(i), q.chance(i))
+        if (counts[i.to_u64()] - p.chance(i)).abs() > 0.01 || table[i.to_u64()] != 0.0 { return false }
+    }
+    // The share of guesses that stay is what the two have in common.
+    (kept.to_f64() / 40_000.0 - overlap).abs() < 0.01 && counts[4] == 0.0
+}
+
+test "replacing guesses is lossless" { assert lossless() }
+
+test "a token's share of the softmax" {
+    let x: [f32; 9] = [0.0, 1.0, 2.0, -1.0, 0.5, 0.0, 3.0, 1.0, 2.5]
+    let sum: f64 = 0.0
+    for v in x { sum += std.f64.exp(v.to_f64()) }
+    assert (share(x, 6).to_f64() - std.f64.exp(3.0) / sum).abs() < 1.0e-6
 }
 
 test "draws follow temperature, top-k and top-p" { assert self_check() }

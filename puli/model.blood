@@ -172,6 +172,21 @@ pub fn Matrix.release(mut m: Matrix) {
     m.scale = []
 }
 
+/// Frees all rows but the first `rows`. What is left is a matrix of its own, with the same diagonal in the
+/// same place.
+pub fn Matrix.keep(mut m: Matrix, rows: u64) requires rows <= m.rows {
+    if rows == m.rows { return }
+    let codes = m.codes.len() / m.rows * rows
+    let scale = m.scale.len() / m.rows * rows
+    m.codes = m.codes[0..codes].to_vec()
+    m.scale = m.scale[0..scale].to_vec()
+    if m.ternary {
+        m.gain = m.gain[0..rows * m.cols / 64].to_vec()
+        m.row = m.row[0..rows].to_vec()
+    }
+    m.rows = rows
+}
+
 pub fn Matrix.view_of(m: Matrix) -> puli.ternary.Weight {
     let (codes, scale, diag) = (m.codes.view_of(), m.scale.view_of(), m.diag.view_of())
     if m.ternary {
@@ -378,6 +393,7 @@ pub struct State {
     mixed: Vec<f32>
     /// The MLP's gate and up outputs, laid end to end.
     wide: Vec<f32>
+    gated: Vec<f32>
     delta: Vec<f32>
     cos: Vec<f32>
     sin: Vec<f32>
@@ -414,7 +430,7 @@ pub fn State.sizes(c: Config, context: u64, batch: u64, format: puli.kv.Format) 
         if c.local[l] { s.local += n } else { s.global += n }
     }
     // As many as [[State.new]] makes, in its order.
-    let floats = c.vocab + batch * (3 * c.dim + 2 * (c.heads + c.kv_heads) * HEAD + c.heads * HEAD + 2 * c.hidden + HEAD)
+    let floats = c.vocab + batch * (3 * c.dim + 2 * (c.heads + c.kv_heads) * HEAD + c.heads * HEAD + 3 * c.hidden + HEAD)
     s.buffers = 4 * floats + puli.kv.cache_size(format, c.kv_heads, batch) + puli.kv.parts_size(batch, c.heads, c.kv_heads)
         + puli.ternary.Scratch.size(batch, 4, c.widest(), c.group_rows())
     s
@@ -439,6 +455,7 @@ pub fn State.new(c: Config, context: u64, batch: u64, format: puli.kv.Format) ->
         qgkv: zeros(batch * (2 * q + 2 * kv))
         mixed: zeros(batch * q)
         wide: zeros(batch * 2 * c.hidden)
+        gated: zeros(batch * c.hidden)
         delta: zeros(batch * c.dim)
         cos: zeros(batch * HEAD / 2)
         sin: zeros(batch * HEAD / 2)
@@ -530,11 +547,11 @@ priv fn angles(mut cos: [f32], mut sin: [f32], theta: f64, pos: u64) requires co
 
 priv fn attention(mut s: State, c: Config, w: Layer, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
     let q_dim = c.heads * HEAD
-    for t in 0..n { rms(mut s.h[t * c.dim..(t + 1) * c.dim], s.x[t * c.dim..(t + 1) * c.dim], w.attn_norm, c.norm_eps) }
+    rms_all(mut s.h[0..n * c.dim], s.x[0..n * c.dim], w.attn_norm, c.norm_eps)
     LinearBackend.mul(mut s.qgkv[0..2 * n * (q_dim + c.kv_heads * HEAD)], w.inputs(), s.h[0..n * c.dim], n, mut s.scratch)?
     mix(mut s, c, w, l, n)
     LinearBackend.mul(mut s.delta[0..n * c.dim], w.output(), s.mixed[0..n * q_dim], n, mut s.scratch)?
-    for t in 0..n { add_rms(mut s.x[t * c.dim..(t + 1) * c.dim], s.delta[t * c.dim..(t + 1) * c.dim], w.attn_post_norm, c.post_norm_eps) }
+    add_rms_all(mut s.x[0..n * c.dim], s.delta[0..n * c.dim], w.attn_post_norm, c.post_norm_eps)
 }
 
 /// Attention itself, from the queries, gates, keys and values in `s.qgkv` to the gated mix in `s.mixed`.
@@ -545,14 +562,18 @@ priv fn mix(mut s: State, c: Config, w: Layer, l: u64, n: u64) needs { std.tasks
     let gates = n * q_dim
     let keys = 2 * n * q_dim
     let values = keys + n * kv_dim
+    // By value, as a task may not reach into `s`.
+    let (cosines, sines) = (s.cos.view_of(), s.sin.view_of())
+    if n == 1 {
+        turn_heads(mut s.qgkv[0..q_dim], cosines, sines, c, w.local)
+    } else {
+        std.tasks.par_for_chunks_mut(mut s.qgkv[0..n * q_dim], q_dim) { t, mut q =>
+            turn_heads(mut q, cosines[t * HEAD / 2..(t + 1) * HEAD / 2], sines[t * HEAD / 2..(t + 1) * HEAD / 2], c, w.local)
+        }
+    }
     for t in 0..n {
         let cos = s.cos[t * HEAD / 2..(t + 1) * HEAD / 2]
         let sin = s.sin[t * HEAD / 2..(t + 1) * HEAD / 2]
-        for h in 0..c.heads {
-            let at = t * q_dim + h * HEAD
-            normalize_head(mut s.qgkv[at..at + HEAD], c.norm_eps, c.qk_scale)
-            if w.local { rotate_head(mut s.qgkv[at..at + HEAD], cos, sin) }
-        }
         for h in 0..c.kv_heads {
             let from = t * kv_dim + h * HEAD
             normalize_head(mut s.qgkv[keys + from..keys + from + HEAD], c.norm_eps, 1.0)
@@ -564,16 +585,16 @@ priv fn mix(mut s: State, c: Config, w: Layer, l: u64, n: u64) needs { std.tasks
     puli.kv.attend(mut s.mixed[0..n * q_dim], mut s.parts, s.qgkv[0..n * q_dim], c.heads, s.caches[l], s.stage, s.pos, window)
     // Only now: the batch's last tokens may take the slots of positions its first ones still see.
     s.caches[l].commit(s.stage, s.pos, n)
-    gate_by_sigmoid(mut s.mixed[0..n * q_dim], s.qgkv[gates..gates + n * q_dim])
+    sigmoid_all(mut s.mixed[0..n * q_dim], s.qgkv[gates..gates + n * q_dim])
 }
 
-priv fn feed_forward(mut s: State, c: Config, w: Layer, n: u64) needs { LinearBackend } fails { BackendError } {
-    for t in 0..n { rms(mut s.h[t * c.dim..(t + 1) * c.dim], s.x[t * c.dim..(t + 1) * c.dim], w.mlp_norm, c.norm_eps) }
+priv fn feed_forward(mut s: State, c: Config, w: Layer, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    rms_all(mut s.h[0..n * c.dim], s.x[0..n * c.dim], w.mlp_norm, c.norm_eps)
     let half = n * c.hidden
     LinearBackend.mul(mut s.wide[0..2 * half], w.widen(), s.h[0..n * c.dim], n, mut s.scratch)?
-    gate_by_silu(mut s.wide[0..2 * half])
-    LinearBackend.mul(mut s.delta[0..n * c.dim], w.narrow(), s.wide[0..half], n, mut s.scratch)?
-    for t in 0..n { add_rms(mut s.x[t * c.dim..(t + 1) * c.dim], s.delta[t * c.dim..(t + 1) * c.dim], w.mlp_post_norm, c.post_norm_eps) }
+    silu_all(mut s.gated[0..half], s.wide[0..half], s.wide[half..2 * half])
+    LinearBackend.mul(mut s.delta[0..n * c.dim], w.narrow(), s.gated[0..half], n, mut s.scratch)?
+    add_rms_all(mut s.x[0..n * c.dim], s.delta[0..n * c.dim], w.mlp_post_norm, c.post_norm_eps)
 }
 
 // --- Vector pieces -----------------------------------------------------------------------------
@@ -628,11 +649,52 @@ priv fn gate_by_sigmoid(mut x: [f32], g: [f32]) requires x.len() == g.len() {
     for i in 0..x.len() { x[i] = x[i] / (1.0 + puli.kv.exp(-g[i])) }
 }
 
-/// Multiplies the first half of `x` by the SiLU of the second.
+/// `out = x * silu(g)`.
 @overflow(wrap)
-priv fn gate_by_silu(mut x: [f32]) requires x.len() % 2 == 0 {
-    let n = x.len() / 2
-    for i in 0..n { x[i] = x[i] * x[n + i] / (1.0 + puli.kv.exp(-x[n + i])) }
+priv fn gate_by_silu(mut out: [f32], x: [f32], g: [f32]) requires x.len() == out.len() && g.len() == out.len() {
+    for i in 0..out.len() { out[i] = x[i] * g[i] / (1.0 + puli.kv.exp(-g[i])) }
+}
+
+/// Normalizes the query heads of one token and turns them by its angles.
+priv fn turn_heads(mut q: [f32], cos: [f32], sin: [f32], c: Config, turn: bool) {
+    for h in 0..c.heads {
+        normalize_head(mut q[h * HEAD..(h + 1) * HEAD], c.norm_eps, c.qk_scale)
+        if turn { rotate_head(mut q[h * HEAD..(h + 1) * HEAD], cos[0..HEAD / 2], sin[0..HEAD / 2]) }
+    }
+}
+
+// The same for all tokens of a batch, on the task pool where that beats waking it up.
+
+/// Values of an elementwise function that are worth a task.
+const PIECE: u64 = 4096
+
+priv fn rms_all(mut out: [f32], x: [f32], w: [f32], eps: f32) needs { std.tasks.Tasks } {
+    let dim = w.len()
+    if out.len() == dim { return rms(mut out, x, w, eps) }
+    std.tasks.par_for_chunks_mut(mut out, dim) { t, mut part => rms(mut part, x[t * dim..(t + 1) * dim], w, eps) }
+}
+
+priv fn add_rms_all(mut x: [f32], y: [f32], w: [f32], eps: f32) needs { std.tasks.Tasks } {
+    let dim = w.len()
+    if x.len() == dim { return add_rms(mut x, y, w, eps) }
+    std.tasks.par_for_chunks_mut(mut x, dim) { t, mut part => add_rms(mut part, y[t * dim..(t + 1) * dim], w, eps) }
+}
+
+priv fn silu_all(mut out: [f32], x: [f32], g: [f32]) needs { std.tasks.Tasks } {
+    let n = out.len()
+    let chunk = std.num.max(n / (2 * std.tasks.Tasks.width()) / 16 * 16, PIECE)
+    if n <= chunk { return gate_by_silu(mut out, x, g) }
+    std.tasks.par_for_chunks_mut(mut out, chunk) { i, mut part =>
+        let (from, to) = (i * chunk, i * chunk + part.len())
+        gate_by_silu(mut part, x[from..to], g[from..to])
+    }
+}
+
+priv fn sigmoid_all(mut x: [f32], g: [f32]) needs { std.tasks.Tasks } {
+    let n = x.len()
+    let chunk = std.num.max(n / (2 * std.tasks.Tasks.width()) / 16 * 16, PIECE)
+    if n <= 2 * chunk { return gate_by_sigmoid(mut x, g) }
+    std.tasks.par_for_chunks_mut(mut x, chunk) { i, mut part => gate_by_sigmoid(mut part, g[i * chunk..i * chunk + part.len()]) }
 }
 
 /// The model's final squashing of a logit. It keeps their order, so greedy decoding skips it.
@@ -706,6 +768,21 @@ pub fn Tiny.model(t: Tiny) -> Model {
         layers: move layers
         head: Head { norm: Vec.filled(dim, 1.0), out: Matrix.sample(false, t.config.vocab, dim, 8) }
     }
+}
+
+/// The released model's shape with random weights, but one layer and 64 words, for timing.
+pub fn Tiny.wide() -> Tiny {
+    let c = Config.released()
+    c.layers = 1
+    c.vocab = 64
+    let (vocab, dim) = (c.vocab, c.dim)
+    Tiny { config: move c, embedding: puli.ternary.Sample.new(false, vocab, dim, 7), embedding_size: vocab * dim * 3 / 8 }
+}
+
+/// Copies the only layer, each time to memory of its own.
+pub fn Model.repeat(mut m: Model, layers: u64) requires m.layers.len() == 1 && layers > 0 {
+    while m.layers.len() < layers { m.layers.push(m.layers[0].clone()) }
+    m.config.layers = layers
 }
 
 /// The logits after `tokens`, fed `step` at a time with room for `batch`.
@@ -865,14 +942,21 @@ priv fn rotated_dot(theta: f64, q: [f32], k: [f32], at: u64, from: u64) -> f64 {
 /// `std.tasks.Tasks.Deterministic` every task runs on this thread, so all of them count.
 pub fn count_allocations(format: puli.kv.Format) -> (u64, u64) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
     let source = Tiny.new()
-    let m = source.model()
-    let s = State.new(m.config, 32, 8, format)
-    forward(mut s, m, TOKENS[0..8])?
+    source.model().count_allocations(format, 8)?
+}
+
+/// The same for a tiny model that a backend has planned, and `many` tokens at once.
+pub fn Model.count_allocations(m: Model, format: puli.kv.Format, many: u64) -> (u64, u64) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let s = State.new(m.config, 2 * many + 2, many, format)
+    let tokens: Vec<u32> = Vec.from_fn(2 * many) { i => TOKENS[i % TOKENS.len()] }
+    // One of each size first, because the driver of a device may allocate on first use.
+    forward(mut s, m, tokens[0..many])?
+    forward(mut s, m, TOKENS[17..18])?
     let a = std.perf.heap_allocs()
     // Shows that the counter runs.
     let live: Vec<u64> = Vec.filled(100, a)
     let b = std.perf.heap_allocs()
-    forward(mut s, m, TOKENS[8..16])?
+    forward(mut s, m, tokens[many..2 * many])?
     let c = std.perf.heap_allocs()
     forward(mut s, m, TOKENS[16..17])?
     let d = std.perf.heap_allocs()

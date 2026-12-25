@@ -1,0 +1,51 @@
+Package {
+    name: "blood_infer"
+    version: "0.1.0"
+    entry: "blood_infer.main"
+    ffi: Ffi {
+        symbols: [
+            // kernel32: processes, pipes, jobs and memory (win32_proc.blood).
+            "CreatePipe"
+            "SetHandleInformation"
+            "CreateProcessW"
+            "InitializeProcThreadAttributeList"
+            "UpdateProcThreadAttribute"
+            "DeleteProcThreadAttributeList"
+            "CreateJobObjectW"
+            "SetInformationJobObject"
+            "TerminateJobObject"
+            "PeekNamedPipe"
+            "ReadFile"
+            "WriteFile"
+            "WaitForSingleObject"
+            "GetExitCodeProcess"
+            "OpenProcess"
+            "CloseHandle"
+            "VirtualAlloc"
+            "VirtualFree"
+            "RtlMoveMemory"
+            "SetEnvironmentVariableW"
+            "GlobalMemoryStatusEx"
+            "GetLastError"
+            "Sleep"
+            // ws2_32: sockets (win32_net.blood).
+            "WSAStartup"
+            "WSACleanup"
+            "WSAGetLastError"
+            "WSAPoll"
+            "socket"
+            "setsockopt"
+            "bind"
+            "listen"
+            "accept"
+            "connect"
+            "getsockname"
+            "ioctlsocket"
+            "recv"
+            "send"
+            "shutdown"
+            "closesocket"
+        ]
+        windows: Link { libs: ["ws2_32"] }
+    }
+}

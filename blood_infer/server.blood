@@ -1,0 +1,659 @@
+/// The HTTP server: routes requests, runs one engine at a time, and streams what it says.
+namespace blood_infer.server
+
+/// What a server knows from its start.
+pub struct App {
+    pub models: Vec<blood_infer.registry.Model>
+    /// The index of the model for requests that name none.
+    pub default_model: Option<u64>
+    pub defaults: blood_infer.openai.Params
+    /// Keep a chat engine loaded between requests.
+    pub warm: bool
+    pub check_memory: bool = true
+    pub quiet: bool = false
+    /// The chat page's file, for `GET /`. Empty if there is none.
+    pub page: str = ""
+    /// Seconds since 1970.
+    pub started: u64 = 0
+}
+
+/// What `/health` says about the engine.
+pub struct Status {
+    model: str = ""
+    pid: u32 = 0
+    warm: bool = false
+    busy: bool = false
+    served: u64 = 0
+}
+
+/// The warm worker, if there is one. Whoever holds this lock has the only engine.
+pub fn new_slot() -> std.sync.Mutex<Option<blood_infer.runner.Worker>> {
+    let none: Option<blood_infer.runner.Worker> = .None
+    std.sync.Mutex.new(move none)
+}
+
+pub fn new_board() -> std.sync.Mutex<Status> { std.sync.Mutex.new(Status {}) }
+
+/// Ends the warm worker, once no thread needs the lock any more.
+pub fn close(move slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, move board: std.sync.Mutex<Status>) needs { blood_infer.win32_proc.Kernel32 } {
+    let left = std.sync.Mutex.into_inner(move slot)
+    match move left {
+        .Some(w) => w.end()
+        .None => {}
+    }
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+/// Counters and the stop signal, shared by the threads.
+pub struct Live {
+    waiting: std.sync.Atomic<u64>
+    count: std.sync.Atomic<u64>
+    stopping: std.sync.Atomic<bool>
+}
+
+pub fn Live.new() -> Live { Live { waiting: Atomic.new(0), count: Atomic.new(0), stopping: Atomic.new(false) } }
+
+/// Makes every thread finish: running replies are cut short.
+pub fn Live.stop(l: Live) { l.stopping.store(true, .SeqCst) }
+
+pub fn Live.is_stopping(l: Live) -> bool { l.stopping.load(.SeqCst) }
+
+/// Requests that may wait for the engine besides the one it is serving. The rest are turned away at once,
+/// which also keeps threads free for `/health`.
+const MOST_WAITING: u64 = 4
+/// Threads that serve requests. More than can wait for the engine.
+pub const THREADS: u64 = 8
+/// Memory left for Windows beside a model's weights.
+const SPARE: u64 = 1 << 30
+const MS: u64 = 1_000_000
+
+/// Serves requests until the server stops. Several threads run this on one listener.
+pub fn work(app: App, l: blood_infer.win32_net.Acceptor, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, board: std.sync.Mutex<Status>, live: Live)
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    while !live.is_stopping() {
+        let next = l.accept(200) catch {
+            _ => {
+                blood_infer.win32_proc.sleep_ms(50)
+                .None
+            }
+        }
+        match move next {
+            .Some(conn) => {
+                handle(app, slot, board, live, conn)
+                conn.finish()
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Reads one request and answers it. A connection that breaks needs no answer.
+priv fn handle(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream)
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    let began = std.perf.now_ns()
+    let line = try {
+        conn.set_timeouts(10000, 30000)?
+        let r = read_request(conn)?
+        if r.method.is_empty() { return }
+        let status = route(app, slot, board, live, conn, r)?
+        "${r.method} ${r.path} $status"
+    } catch {
+        blood_infer.http.Bad { status, why } => {
+            let _ = try send_json(conn, status, blood_infer.openai.error_json(blood_infer.openai.Refusal { status, why }))
+            "bad request $status"
+        }
+        blood_infer.win32_net.Error { op, code } => "connection lost: $op $code"
+    }
+    if !app.quiet { std.sys.Stdio.eprintln("$line, ${(std.perf.now_ns() - began) / MS} ms") }
+}
+
+/// Waits for a whole request, for at most half a minute. Gives an empty one if the client sent nothing.
+priv fn read_request(conn: blood_infer.win32_net.TcpStream) -> blood_infer.http.Request
+    needs { blood_infer.win32_net.Winsock } fails { blood_infer.http.Bad, blood_infer.win32_net.Error }
+{
+    let r = blood_infer.http.Reader {}
+    let began = std.perf.now_ns()
+    let piece = std.bytes.Bytes.new()
+    loop {
+        piece.clear()
+        let n = conn.recv(mut piece, 65536) catch {
+            e => {
+                if e.code != blood_infer.win32_net.TIMED_OUT { fail e }
+                if r.started() { fail blood_infer.http.Bad { status: 408, why: "the request took too long" } }
+                return blood_infer.http.Request {}
+            }
+        }
+        if n == 0 {
+            if r.started() { fail blood_infer.http.Bad { status: 400, why: "the request ends early" } }
+            return blood_infer.http.Request {}
+        }
+        match r.feed(piece)? {
+            .Done => return r.finish()
+            .Continue => conn.send("HTTP/1.1 100 Continue\r\n\r\n")?
+            .More => {}
+        }
+        if std.perf.now_ns() - began > 30_000 * MS { fail blood_infer.http.Bad { status: 408, why: "the request took too long" } }
+    }
+}
+
+priv fn send_json(conn: blood_infer.win32_net.TcpStream, status: u64, body: str) needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    conn.send(blood_infer.http.answer(status, "application/json", "", body))?
+}
+
+priv fn seconds_now() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+/// Answers `r` and returns the status.
+priv fn route(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, r: blood_infer.http.Request) -> u64
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { blood_infer.win32_net.Error }
+{
+    if r.method == "OPTIONS" {
+        conn.send(blood_infer.http.preflight(r))?
+        return 204
+    }
+    // Some programs leave out the /v1, some add it twice.
+    let path = r.path.trim_matches("/").replace("v1/", "")
+    let is_ask = path == "chat/completions" || path == "completions"
+    let wanted = if is_ask { "POST" } else { "GET" }
+    // The chat page, if there is one. Without it `/` gives what `/health` does.
+    let html: Option<std.bytes.Bytes> = if path == "" || path == "index.html" { read_page(app.page) } else { .None }
+    let is_page = html.is_some() || path == "" || path == "health" || path == "models" || path.starts_with("models/")
+    if !is_ask && !is_page {
+        return refuse(conn, blood_infer.openai.Refusal { status: 404, why: "nothing at ${r.path}", code: "not_found" })?
+    }
+    if r.method != wanted {
+        let body = blood_infer.openai.error_json(blood_infer.openai.Refusal { status: 405, why: "${r.path} takes $wanted" })
+        conn.send(blood_infer.http.answer(405, "application/json", "Allow: $wanted, OPTIONS\r\n", body))?
+        return 405
+    }
+    if is_ask {
+        return try {
+            let a = blood_infer.openai.parse_ask(r.body, path == "chat/completions")?
+            ask(app, slot, board, live, conn, a)?
+        } catch {
+            blood_infer.openai.Refusal { status, why, param, code } => refuse(conn, blood_infer.openai.Refusal { status, why, param, code })?
+            blood_infer.win32_net.Error { op, code } => fail blood_infer.win32_net.Error { op, code }
+        }
+    }
+    if html is .Some(h) {
+        conn.send(blood_infer.http.answer(200, "text/html; charset=utf-8", blood_infer.http.PAGE_HEADERS, h))?
+        return 200
+    }
+    let body = if path == "" || path == "health" { health(app, board, live) } else if path == "models" { models_json(app) } else {
+        let name: str = path[7..]
+        let .Some(i) = blood_infer.registry.find(app.models, name) else { return refuse(conn, no_model(name))? }
+        model_json(app, app.models[i])
+    }
+    send_json(conn, 200, body)?
+    200
+}
+
+priv fn refuse(conn: blood_infer.win32_net.TcpStream, r: blood_infer.openai.Refusal) -> u64 needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    // Waiting doesn't bring a missing program.
+    let extra = if r.status == 503 && r.code != "no_engine" { "Retry-After: 5\r\n" } else { "" }
+    conn.send(blood_infer.http.answer(r.status, "application/json", extra, blood_infer.openai.error_json(r)))?
+    r.status
+}
+
+priv fn no_model(name: str) -> blood_infer.openai.Refusal {
+    blood_infer.openai.Refusal { status: 404, why: "there is no model '$name'; GET /v1/models lists them", param: "model", code: "model_not_found" }
+}
+
+// --- Pages -------------------------------------------------------------------------------------
+
+/// The chat page's text, or `.None` if it isn't there any more.
+priv fn read_page(file: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    if file.is_empty() { return .None }
+    (try std.sys.Fs.read_regular_bounded(file, 16 << 20)).ok()
+}
+
+priv fn health(app: App, board: std.sync.Mutex<Status>, live: Live) -> str needs { blood_infer.win32_proc.Kernel32, std.sys.Clock } {
+    let m = blood_infer.win32_proc.memory()
+    let engines: Vec<str> = []
+    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf] {
+        let ready = false
+        for x in app.models { if x.kind == kind && x.engine.is_some() { ready = true } }
+        if ready { engines.push("\"${kind.name()}\"") }
+    }
+    let s = board.with { mut s => s.clone() }
+    let loaded = if s.model.is_empty() { "null" } else { "{\"id\":${blood_infer.openai.quoted(s.model)},\"pid\":${s.pid},\"warm\":${s.warm},\"busy\":${s.busy}}" }
+    let preset = if app.default_model is .Some(i) { blood_infer.openai.quoted(app.models[i].id) } else { "null" }
+    "{\"status\":\"ok\",\"uptime_s\":${seconds_now() - app.started},\"memory\":{\"free_bytes\":${m.free},\"total_bytes\":${m.total}},\"engines\":[${std.text.join(engines, ",")}],\"models\":${app.models.len()},\"default_model\":$preset,\"loaded_model\":$loaded,\"waiting\":${live.waiting.load(.SeqCst)},\"served\":${s.served}}"
+}
+
+priv fn models_json(app: App) -> str {
+    let all = [model_json(app, m) for m in app.models]
+    "{\"object\":\"list\",\"data\":[${std.text.join(all, ",")}]}"
+}
+
+priv fn model_json(app: App, m: blood_infer.registry.Model) -> str {
+    let q = blood_infer.openai.quoted(m.id)
+    let loops = if m.max_loops > 0 { ",\"max_loops\":${m.max_loops}" } else { "" }
+    "{\"id\":$q,\"object\":\"model\",\"created\":${app.started},\"owned_by\":\"local\",\"engine\":\"${m.kind.name()}\",\"family\":${blood_infer.openai.quoted(m.family)},\"architecture\":${blood_infer.openai.quoted(m.architecture)},\"quantization\":${blood_infer.openai.quoted(m.quant)},\"size_bytes\":${m.size},\"context_length\":${m.context}$loops,\"ready\":${m.engine.is_some()}}"
+}
+
+// --- Generation --------------------------------------------------------------------------------
+
+/// Where a reply goes: out as it comes, or together at the end.
+struct Sink {
+    reply: blood_infer.openai.Reply
+    stream: bool
+    splitter: blood_infer.openai.Splitter
+    /// Whether the event stream has begun, so that the status can't change any more.
+    open: bool = false
+    content: str = ""
+    reasoning: str = ""
+    sent_at: u64
+}
+
+priv fn Sink.is_empty(s: Sink) -> bool { s.content.is_empty() && s.reasoning.is_empty() }
+
+priv fn Sink.begin(mut s: Sink, conn: blood_infer.win32_net.TcpStream) needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    if !s.stream || s.open { return }
+    s.open = true
+    conn.send(blood_infer.http.stream_head())?
+    if s.reply.chat { s.say(conn, s.reply.first_chunk())? }
+    s.sent_at = std.perf.now_ns()
+}
+
+priv fn Sink.say(s: Sink, conn: blood_infer.win32_net.TcpStream, json: str) needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    conn.send(blood_infer.http.event(json))?
+}
+
+priv fn Sink.put(mut s: Sink, conn: blood_infer.win32_net.TcpStream, pieces: Vec<blood_infer.openai.Piece>) needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    for p in pieces {
+        s.begin(conn)?
+        if p.reasoning { s.reasoning.push(p.text) } else { s.content.push(p.text) }
+        if s.stream {
+            s.say(conn, s.reply.text_chunk(p))?
+            s.sent_at = std.perf.now_ns()
+        }
+    }
+}
+
+/// How a turn ended.
+@derive(Copy, Eq)
+enum End {
+    /// By itself.
+    Done
+    /// At a stop string.
+    Stopped
+    /// The client went away.
+    Gone
+    /// The server is stopping.
+    Quit
+}
+
+/// Finds the model, waits for the engine to be free, and answers. Returns the status.
+priv fn ask(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask) -> u64
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio }
+    fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
+{
+    let which = if a.model.is_empty() || a.model == "default" { app.default_model } else { blood_infer.registry.find(app.models, a.model) }
+    let .Some(i) = which else { fail no_model(a.model) }
+    let m = app.models[i]
+    if m.engine.is_none() {
+        fail no_engine(m, "was not found; build it, then restart blood_infer")
+    }
+    let before = live.waiting.fetch_add(1, .SeqCst)
+    defer leave(live)
+    if before > MOST_WAITING { fail blood_infer.openai.Refusal { status: 503, why: "$before requests are already waiting", code: "busy" } }
+    slot.with { mut one => generate(app, board, live, conn, a, m, mut one)? }
+}
+
+priv fn leave(live: Live) { let _ = live.waiting.fetch_sub(1, .SeqCst) }
+
+/// Why `m` can't run: what is wrong with its engine's program.
+priv fn no_engine(m: blood_infer.registry.Model, why: str) -> blood_infer.openai.Refusal {
+    blood_infer.openai.Refusal { status: 503, why: "${m.id} needs ${m.kind.program()}.exe, which $why", param: "model", code: "no_engine" }
+}
+
+priv fn broken(e: blood_infer.win32_proc.Error) -> blood_infer.openai.Refusal {
+    // ERROR_FILENAME_EXCED_RANGE: the command line is too long.
+    if e.code == 206 {
+        return blood_infer.openai.Refusal { why: "the conversation is too long: engines take it on their command line, which Windows limits to 32767 characters", param: "messages", code: "context_length_exceeded" }
+    }
+    blood_infer.openai.Refusal { status: 500, why: "couldn't run the engine: ${e.op} failed with ${e.code}", code: "engine_failed" }
+}
+
+/// Serves one request with the engine to itself.
+priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, m: blood_infer.registry.Model, mut slot: Option<blood_infer.runner.Worker>) -> u64
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio }
+    fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
+{
+    // It may have waited long.
+    if conn.is_gone() { return 499 }
+    if live.is_stopping() { fail stopping() }
+    let .Some(engine) = m.engine else { fail no_model(m.id) }
+    let usage = blood_infer.runner.usage_of(engine) catch {
+        e => {
+            // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND: it was there when the server started.
+            if e.code == 2 || e.code == 3 { fail no_engine(m, "is gone") }
+            fail broken(e)
+        }
+    }
+    if !blood_infer.runner.takes_prompts(usage) { fail no_engine(m, "has no --prompt option yet") }
+    let args = blood_infer.runner.arguments(m, usage, a.params, app.defaults)?
+
+    let n = live.count.fetch_add(1, .SeqCst)
+    let created = seconds_now()
+    let style: blood_infer.openai.Style = match m.kind {
+        .Puli => .Labels
+        // Without the chat format it only continues the text.
+        .Dory2 => if !a.chat || args.contains("--no-think") { .Plain } else { .Think }
+        .Gguf => .Plain
+    }
+    let s = Sink {
+        reply: blood_infer.openai.Reply { id: "${if a.chat { "chatcmpl" } else { "cmpl" }}-$created-$n", created, model: m.id.clone(), chat: a.chat }
+        stream: a.stream
+        splitter: blood_infer.openai.Splitter.new(style, a.stop, !a.chat && style == .Plain)
+        sent_at: std.perf.now_ns()
+    }
+
+    // First with a warm engine, if this conversation can be told to one.
+    if app.warm && a.chat && usage.contains("--chat") {
+        let chat_args = args.clone()
+        chat_args.push("--chat")
+        if plan_turn(slot, blood_infer.runner.key_of(engine, chat_args), a.messages) is .Some(turn) {
+            let end = generate_warm(app, board, live, conn, a, m, engine, chat_args, turn, mut slot, mut s)?
+            if end is .Some(status) { return status }
+            if !app.quiet { std.sys.Stdio.eprintln("the warm engine couldn't answer; starting a new one for this request") }
+        }
+    }
+
+    drop_worker(board, mut slot)
+    check_memory(app, m)?
+    if !a.chat && usage.contains("--raw") { args.push("--raw") }
+    args.push("--prompt")
+    args.push(blood_infer.openai.render(a.messages, "\n\n"))
+    let w = blood_infer.runner.Worker.start(engine, args, false) catch { e => fail broken(e) }
+    mark(board, m.id, w.pid(), false, true)
+    let end = try follow(live, conn, mut w, mut s, false)
+    let notes = std.text.from_utf8_lossy(w.notes)
+    // An engine that is still running is of no use to anyone now.
+    let code = if end is .Ok(e) { if e == .Done { w.exit_code() } else { 0 } } else { 0 }
+    w.end()
+    mark(board, "", 0, false, false)
+    let how = end?
+    conclude(app, conn, a, mut s, how, notes, code)?
+}
+
+priv fn stopping() -> blood_infer.openai.Refusal { blood_infer.openai.Refusal { status: 503, why: "the server is stopping", code: "stopping" } }
+
+priv fn mark(board: std.sync.Mutex<Status>, model: str, pid: u32, warm: bool, busy: bool) {
+    board.with { mut s =>
+        if s.busy && !busy { s.served += 1 }
+        s.model = model.clone()
+        s.pid = pid
+        s.warm = warm
+        s.busy = busy
+    }
+}
+
+/// Ends the warm engine, which frees its memory for the next one.
+priv fn drop_worker(board: std.sync.Mutex<Status>, mut slot: Option<blood_infer.runner.Worker>) needs { blood_infer.win32_proc.Kernel32 } {
+    let none: Option<blood_infer.runner.Worker> = .None
+    let old = std.mem.replace(mut slot, move none)
+    match move old {
+        .Some(w) => {
+            w.end()
+            mark(board, "", 0, false, false)
+        }
+        .None => {}
+    }
+}
+
+priv fn check_memory(app: App, m: blood_infer.registry.Model) needs { blood_infer.win32_proc.Kernel32 } fails { blood_infer.openai.Refusal } {
+    let free = blood_infer.win32_proc.memory().available()
+    if app.check_memory && free > 0 && free < m.size + SPARE {
+        fail blood_infer.openai.Refusal {
+            status: 503
+            why: "${m.id} needs about ${(m.size + SPARE) / 1_000_000} MB of free memory and there are ${free / 1_000_000} MB"
+            code: "insufficient_memory"
+        }
+    }
+}
+
+/// Passes an engine's output on until its turn ends. With `quiet` the output is dropped: that is how the
+/// start of a warm engine is waited for.
+priv fn follow(live: Live, conn: blood_infer.win32_net.TcpStream, mut w: blood_infer.runner.Worker, mut s: Sink, quiet: bool) -> End
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_net.Error }
+{
+    let began = std.perf.now_ns()
+    let looked = began
+    let out = std.bytes.Bytes.new()
+    loop {
+        out.clear()
+        match w.step(mut out) {
+            .Text => {
+                if quiet { continue }
+                s.put(conn, s.splitter.feed(out))?
+                if s.splitter.is_stopped() { return .Stopped }
+            }
+            .Done => return .Done
+            .Idle => {
+                let now = std.perf.now_ns()
+                if now - looked > 100 * MS {
+                    looked = now
+                    if live.is_stopping() { return .Quit }
+                    if conn.is_gone() { return .Gone }
+                    // An engine that refuses its arguments has done so by now, and could still get a status of
+                    // its own. From here on the client sees that the server is at work.
+                    if now - began > 500 * MS { s.begin(conn)? }
+                    // `begin` may just have sent something, after `now`.
+                    let silent = std.perf.now_ns() - s.sent_at
+                    if s.open && silent > 10_000 * MS {
+                        conn.send(": still working\n\n")?
+                        s.sent_at = now
+                    }
+                }
+                blood_infer.win32_proc.sleep_ms(1)
+            }
+        }
+    }
+}
+
+/// Ends the answer. Returns the status, or 499 if there was nobody left to answer.
+priv fn conclude(app: App, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, mut s: Sink, how: End, notes: str, code: u32) -> u64
+    needs { blood_infer.win32_net.Winsock } fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
+{
+    if how == .Gone { return 499 }
+    if how == .Quit || code != 0 {
+        let r = if how == .Quit { stopping() } else {
+            let why = blood_infer.runner.complaint(notes)
+            let status: u64 = if code == 2 { 400 } else if why.contains("free memory") { 503 } else { 500 }
+            blood_infer.openai.Refusal { status, why, code: "engine_failed" }
+        }
+        if !s.open { fail r }
+        s.say(conn, blood_infer.openai.error_json(r))?
+        conn.send(blood_infer.http.event("[DONE]"))?
+        return r.status
+    }
+    s.put(conn, s.splitter.finish())?
+    let stats = blood_infer.openai.read_stats(notes)
+    let most = a.params.max_tokens ?? app.defaults.max_tokens ?? std.u64.MAX
+    let reason = if how == .Done && (stats.context_full || (stats.tokens ?? 0) >= most) { "length" } else { "stop" }
+    if !s.stream {
+        send_json(conn, 200, s.reply.complete(s.content, s.reasoning, reason, stats))?
+        return 200
+    }
+    s.begin(conn)?
+    s.say(conn, s.reply.last_chunk(reason, stats))?
+    if a.include_usage { s.say(conn, s.reply.usage_chunk(stats))? }
+    conn.send(blood_infer.http.event("[DONE]"))?
+    200
+}
+
+// --- Warm engines ------------------------------------------------------------------------------
+
+/// What a chat engine is told for a request. It reads a line at a time and obeys lines that start with a slash.
+struct Turn {
+    /// Whether an engine has to be started for it.
+    fresh: bool
+    /// Whether the engine has the conversation so far in its cache, and only needs the new message.
+    goes_on: bool
+    line: str
+}
+
+/// How a chat engine can be told `asked`, or `.None` if only a new engine's command line can carry it.
+/// `key` is what the engine must have been started as.
+priv fn plan_turn(slot: Option<blood_infer.runner.Worker>, key: str, asked: Vec<blood_infer.openai.Message>) -> Option<Turn> needs { blood_infer.win32_proc.Kernel32 } {
+    if slot is .Some(w) {
+        if w.key == key && !w.has_ended() {
+            let goes_on = continues(w.history, asked)
+            return if tell_line(asked, goes_on) is .Some(line) { .Some(Turn { fresh: false, goes_on, line }) } else { .None }
+        }
+    }
+    if tell_line(asked, false) is .Some(line) { .Some(Turn { fresh: true, goes_on: false, line }) } else { .None }
+}
+
+/// The line that tells an engine the last message if it knows the rest, or else the whole conversation.
+/// Line breaks matter in what people write, code above all, so a new message with any can't be told. Nor can
+/// a conversation the engine doesn't know, if people wrote any in it. The model's own earlier replies nearly
+/// always have some. Those are in the cache already; when they have to be told again, spaces take their place.
+priv fn tell_line(asked: Vec<blood_infer.openai.Message>, goes_on: bool) -> Option<str> {
+    let told: Vec<blood_infer.openai.Message> = []
+    for i in if goes_on { asked.len() - 1 } else { 0 }..asked.len() {
+        let m = asked[i]
+        let text = m.text.trim().clone()
+        if m.role == .Assistant { text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ") }
+        if text.contains("\n") || text.contains("\r") { return .None }
+        told.push(blood_infer.openai.Message { role: m.role, text })
+    }
+    let line = blood_infer.openai.render(told, " ").trim().clone()
+    if line.is_empty() || line.starts_with("/") { .None } else { .Some(line) }
+}
+
+/// Whether two texts of one message are the same. Clients may trim it, or change its line ends.
+priv fn is_same(a: str, b: str) -> bool { a.replace("\r\n", "\n").trim() == b.replace("\r\n", "\n").trim() }
+
+/// Whether `asked` goes on from `known` with exactly one user message.
+priv fn continues(known: Vec<blood_infer.openai.Message>, asked: Vec<blood_infer.openai.Message>) -> bool {
+    if known.is_empty() || asked.len() != known.len() + 1 || asked[known.len()].role != .User { return false }
+    for i in 0..known.len() { if known[i].role != asked[i].role || !is_same(known[i].text, asked[i].text) { return false } }
+    true
+}
+
+/// Answers with the warm engine, starting it if need be. Returns the status, or `.None` if it failed
+/// before it said anything, so that a fresh engine can still answer.
+priv fn generate_warm(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, m: blood_infer.registry.Model, engine: blood_infer.registry.Engine, args: Vec<str>, turn: Turn, mut slot: Option<blood_infer.runner.Worker>, mut s: Sink) -> Option<u64>
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 }
+    fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
+{
+    if turn.fresh {
+        drop_worker(board, mut slot)
+        check_memory(app, m)?
+        let w = blood_infer.runner.Worker.start(engine, args, true) catch { e => fail broken(e) }
+        let _ = put_back(mut slot, move w)
+    }
+    let none: Option<blood_infer.runner.Worker> = .None
+    let taken = std.mem.replace(mut slot, move none)
+    match move taken {
+        .None => .None
+        .Some(w) => {
+            mark(board, m.id, w.pid(), true, true)
+            let end = try warm_turn(live, conn, turn, mut w, mut s)
+            let notes = std.text.from_utf8_lossy(w.notes)
+            let good = end is .Ok(.Done) && !w.has_ended() && blood_infer.openai.read_stats(notes).tokens.is_some()
+            if good {
+                s.put(conn, s.splitter.finish()) catch {
+                    e => {
+                        w.end()
+                        mark(board, "", 0, false, false)
+                        fail e
+                    }
+                }
+                w.history = a.messages.clone()
+                w.history.push(blood_infer.openai.Message { role: .Assistant, text: s.content.clone() })
+                mark(board, m.id, w.pid(), true, false)
+                let _ = put_back(mut slot, move w)
+            } else {
+                // Cut short in the middle of a reply, or broken: its cache no longer matches any conversation.
+                w.end()
+                mark(board, "", 0, false, false)
+            }
+            let how = end?
+            if how == .Done && !good {
+                if s.is_empty() { return .None }
+                return .Some(conclude(app, conn, a, mut s, how, notes, 1)?)
+            }
+            .Some(conclude(app, conn, a, mut s, how, notes, 0)?)
+        }
+    }
+}
+
+/// Puts a worker into an empty slot.
+priv fn put_back(mut slot: Option<blood_infer.runner.Worker>, move w: blood_infer.runner.Worker) -> bool needs { blood_infer.win32_proc.Kernel32 } {
+    let some: Option<blood_infer.runner.Worker> = .Some(move w)
+    let old = std.mem.replace(mut slot, move some)
+    match move old {
+        .Some(x) => {
+            x.end()
+            true
+        }
+        .None => false
+    }
+}
+
+/// Waits for the engine to be ready, tells it what is new, and passes on its answer.
+priv fn warm_turn(live: Live, conn: blood_infer.win32_net.TcpStream, turn: Turn, mut w: blood_infer.runner.Worker, mut s: Sink) -> End
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_net.Error }
+{
+    // A pipe that breaks here shows up as an engine that ended.
+    let reset = !turn.fresh && !turn.goes_on && !w.history.is_empty()
+    if reset { let _ = try w.tell("/reset") }
+    if turn.fresh || reset {
+        let ready = follow(live, conn, mut w, mut s, true)?
+        if ready != .Done || w.has_ended() { return ready }
+    }
+    let _ = try w.tell(turn.line)
+    follow(live, conn, mut w, mut s, false)?
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+test "a conversation goes on only from the same messages" {
+    let u = blood_infer.openai.Message { role: .User, text: "a" }
+    let b = blood_infer.openai.Message { role: .Assistant, text: "b" }
+    let known: Vec<blood_infer.openai.Message> = [u.clone(), b.clone()]
+    let next: Vec<blood_infer.openai.Message> = [u.clone(), blood_infer.openai.Message { role: .Assistant, text: "b " }, u.clone()]
+    assert continues(known, next)
+    assert !continues([], [u.clone()]) && !continues(known, known) && !continues(known, [b.clone(), b.clone(), u.clone()])
+    assert !continues(known, [u.clone(), b.clone(), blood_infer.openai.Message { role: .Tool, text: "c" }])
+}
+
+/// Messages from the user and the assistant in turn.
+priv fn talk(texts: Vec<str>) -> Vec<blood_infer.openai.Message> {
+    [blood_infer.openai.Message { role: if i % 2 == 0 { .User } else { .Assistant }, text: texts[i].clone() } for i in 0..texts.len()]
+}
+
+test "a reply of many lines doesn't keep a conversation from going on" {
+    let known = talk(["how?", "# Steps\n\n- one\n- two\n\n```js\n  x()\n```"])
+    let asked = talk(["how?", "# Steps\r\n\r\n- one\r\n- two\r\n\r\n```js\r\n  x()\r\n```\r\n", " and then?\n"])
+    assert continues(known, asked) && tell_line(asked, true) == .Some("and then?")
+    // Lines that differ in more than their ends are another conversation.
+    assert !continues(known, talk(["how?", "# Steps - one - two", "and then?"]))
+    // An engine that doesn't have it cached is told all of it, on one line.
+    assert tell_line(talk(["a", "b\n\nc\r\nd", "e"]), false) == .Some("This is the conversation so far: User: a Assistant: b  c d Now answer this message from the user: e")
+}
+
+test "what people write is never told with its line breaks lost" {
+    assert tell_line(talk(["hi /x\n"]), false) == .Some("hi /x")
+    assert tell_line(talk(["a\nb"]), false) == .None && tell_line(talk(["a\rb"]), false) == .None && tell_line(talk([" /quit"]), false) == .None
+    let code = talk(["def f():\n  pass", "ok", "go on"])
+    assert tell_line(code, false) == .None && tell_line(code, true) == .Some("go on")
+    assert tell_line(talk(["a", "b", "c\nd"]), true) == .None && tell_line(talk(["a", "b", "/reset"]), true) == .None
+    assert tell_line(talk(["a", "b", "/reset"]), false).is_some()
+}
+
+test "the chat page is read when it is there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-infer")?
+        defer std.r#test.TempDir.close(move t)?
+        let file = std.path.join(t.path(), "index.html")
+        assert read_page("").is_none() && read_page(file).is_none()
+        std.sys.write_text(file, "<p>")?
+        assert if read_page(file) is .Some(h) { h.view_of().eq("<p>") } else { false }
+    }
+}

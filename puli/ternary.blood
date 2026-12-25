@@ -356,8 +356,9 @@ priv fn add_64(sum: simd<i32, 4>, bits: [u8], at: u64, gain: u8, z: [u8], zat: u
 
 /// Rows expanded together by [[tern_rows_many]].
 const TILE_ROWS: u64 = 16
-/// Columns per pass of [[tern_rows_many]]: with 32 activations, a pass stays inside the L1 cache.
+/// Columns per pass of [[tern_rows_many]], and activations: a pass stays inside the L1 cache.
 const TILE_COLS: u64 = 1024
+const TILE_ACTS: u64 = 32
 
 /// Rows of `w` against `n` activations at once: `out[i * n + t] = w[first + i] . acts[t]`. Weights
 /// are expanded to 8 bits once and shared, which is what makes prefill cheaper than decoding.
@@ -376,20 +377,25 @@ pub fn tern_rows_many(mut out: [f32], w: Tern, first: u64, acts: [ActBuf], n: u6
                 let at = (first + i + r) * k + c
                 expand_row(mut tile[r * TILE_COLS..r * TILE_COLS + cols], w.bits[at / 4..(at + cols) / 4], w.gain[at / 64..(at + cols) / 64])
             }
-            for r in 0..rows {
-                let at = (first + i + r) * k + c
-                let row = tile[r * TILE_COLS..r * TILE_COLS + cols]
-                let scale = w.scale[at / BLOCK..(at + cols) / BLOCK]
-                let to = (i + r) * n
-                let t: u64 = 0
-                while t + 4 <= n {
-                    dot_4(mut out[to + t..to + t + 4], row, scale, acts[t..t + 4], c)
-                    t += 4
+            let from: u64 = 0
+            while from < n {
+                let end = std.num.min(from + TILE_ACTS, n)
+                for r in 0..rows {
+                    let at = (first + i + r) * k + c
+                    let row = tile[r * TILE_COLS..r * TILE_COLS + cols]
+                    let scale = w.scale[at / BLOCK..(at + cols) / BLOCK]
+                    let to = (i + r) * n
+                    let t = from
+                    while t + 4 <= end {
+                        dot_4(mut out[to + t..to + t + 4], row, scale, acts[t..t + 4], c)
+                        t += 4
+                    }
+                    while t < end {
+                        out[to + t] += dot_1(row, scale, acts[t].q[c..c + cols], acts[t].scale[c / BLOCK..(c + cols) / BLOCK])
+                        t += 1
+                    }
                 }
-                while t < n {
-                    out[to + t] += dot_1(row, scale, acts[t].q[c..c + cols], acts[t].scale[c / BLOCK..(c + cols) / BLOCK])
-                    t += 1
-                }
+                from = end
             }
             c += cols
         }
@@ -517,7 +523,8 @@ priv fn ActBuf.new(cols: u64) -> ActBuf {
 
 pub fn ActBuf.act(b: ActBuf) -> Act { Act { q: b.q.view_of(), scale: b.scale.view_of(), sum: b.sum.view_of() } }
 
-priv fn ActBuf.fill(mut b: ActBuf, x: [f32], w: Weight) {
+/// Prepares `x` for `w`. `b.z` is then the rotated `x`.
+pub fn ActBuf.fill(mut b: ActBuf, x: [f32], w: Weight) {
     let n = x.len()
     prepare(mut b.q[0..n], mut b.scale[0..n / BLOCK], mut b.sum[0..n / GROUP], mut b.z[0..n], x, w)
 }
@@ -566,10 +573,10 @@ pub fn mul(mut out: [f32], ws: [Weight], x: [f32], n: u64, mut s: Scratch) needs
     let acts = s.acts.view_of()
     let chunk = std.num.max(total / (threads * PAR_SPLIT), 32)
     if n == 1 {
-        std.tasks.par_for_chunks_mut(mut out[0..total], chunk) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, 1) }
+        std.tasks.par_for_chunks_mut(mut out[0..total], chunk) { c, mut part => fill_rows(mut part, ws, [], c * chunk, acts, 1) }
         return
     }
-    std.tasks.par_for_chunks_mut(mut s.rows[0..total * n], chunk * n) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, n) }
+    s.multiply(ws, [], n)
     // From one row per output to one row per token.
     let from: u64 = 0
     for w in ws {
@@ -582,18 +589,33 @@ pub fn mul(mut out: [f32], ws: [Weight], x: [f32], n: u64, mut s: Scratch) needs
     }
 }
 
+/// The middle part of [[mul]]: `s.rows[r * n + t]` becomes the product of vector `t` and row `r` of the matrices laid
+/// end to end, those of `ws` and then those of `more`. `s.acts` holds the vectors prepared for `ws`; matrix `i` of
+/// `more` takes those of matrix `i % 2` of `ws`. Needs a scratch made for more than one vector.
+pub fn Scratch.multiply(mut s: Scratch, ws: [Weight], more: [Weight], n: u64) needs { std.tasks.Tasks } requires n > 0 {
+    let total: u64 = 0
+    for w in ws { total += w.rows() }
+    for w in more { total += w.rows() }
+    if total == 0 { return }
+    let chunk = std.num.max(total / (std.tasks.Tasks.width() * PAR_SPLIT), 32)
+    let acts = s.acts.view_of()
+    std.tasks.par_for_chunks_mut(mut s.rows[0..total * n], chunk * n) { c, mut part => fill_rows(mut part, ws, more, c * chunk, acts, n) }
+}
+
 /// Rows `first..` of the matrices laid end to end, `n` values to a row.
 @overflow(wrap)
-priv fn fill_rows(mut out: [f32], ws: [Weight], first: u64, acts: [ActBuf], n: u64) {
+priv fn fill_rows(mut out: [f32], ws: [Weight], more: [Weight], first: u64, acts: [ActBuf], n: u64) {
     let count = out.len() / n
     let done: u64 = 0
     let base: u64 = 0
-    for i in 0..ws.len() {
-        let rows = ws[i].rows()
+    for at in 0..ws.len() + more.len() {
+        let w = if at < ws.len() { ws[at] } else { more[at - ws.len()] }
+        let rows = w.rows()
         if done < count && first + done < base + rows {
+            let i = if at < ws.len() { at } else { (at - ws.len()) % 2 }
             let from = first + done - base
             let take = std.num.min(rows - from, count - done)
-            weight_rows(mut out[done * n..(done + take) * n], ws[i], from, acts[i * n..(i + 1) * n], n)
+            weight_rows(mut out[done * n..(done + take) * n], w, from, acts[i * n..(i + 1) * n], n)
             done += take
         }
         base += rows

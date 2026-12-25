@@ -1,0 +1,317 @@
+/// The part of HTTP/1.1 this server speaks: one request per connection, and answers that are either
+/// complete or end when the connection does.
+namespace blood_infer.http
+
+/// Limits on what a client may send.
+const LONGEST_HEAD: u64 = 65536
+pub const LONGEST_BODY: u64 = 4 << 20
+
+/// Why a request can't be read, with the status to answer.
+@derive(Show)
+pub struct Bad {
+    pub status: u64
+    pub why: str
+}
+
+pub struct Request {
+    pub method: str = ""
+    /// Without the query.
+    pub path: str = ""
+    pub minor: u8 = 1
+    pub headers: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+}
+
+/// A header's value, or empty. Names are kept in lower case.
+pub fn Request.header(r: Request, name: str) -> str {
+    for (key, value) in r.headers { if key == name { return value.clone() } }
+    ""
+}
+
+/// Where the blank line after the headers ends, if it has come.
+priv fn head_end(b: [u8]) -> Option<u64> {
+    for i in 3..b.len() { if b[i] == '\n' && b[i - 1] == '\r' && b[i - 2] == '\n' && b[i - 3] == '\r' { return .Some(i + 1) } }
+    .None
+}
+
+priv fn is_token(s: str) -> bool {
+    let marks = "!#$%&'*+-.^_`|~"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && !marks.contains(std.text.from_scalar(c.to_u32())) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Parses the request line and headers, blank line included.
+priv fn parse_head(head: [u8]) -> Request fails { Bad } {
+    let text = std.text.from_utf8_slice(head[0..head.len() - 4]) catch { _ => fail Bad { status: 400, why: "the request head isn't UTF-8" } }
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !is_token(words[0]) { fail Bad { status: 400, why: "bad request line" } }
+    let minor: u8 = match words[2] {
+        "HTTP/1.1" => 1
+        "HTTP/1.0" => 0
+        _ => fail Bad { status: if words[2].starts_with("HTTP/") { 505 } else { 400 }, why: "only HTTP/1.1 is spoken here" }
+    }
+    let target = words[1].clone()
+    // A proxy-style target names the server too.
+    if target.starts_with("http://") {
+        let slash = target.find_from("/", 7) ?? target.len()
+        let rest: str = if slash == target.len() { "/" } else { target[slash..].clone() }
+        target = rest
+    }
+    let path = target.splitn("?", 2)[0].clone()
+    let r = Request { method: words[0].clone(), path, minor }
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") catch { _ => fail Bad { status: 400, why: "a header without a colon" } }
+        let name: str = lines[i][0..colon]
+        if !is_token(name) { fail Bad { status: 400, why: "a bad header name" } }
+        let value: view str = lines[i][colon + 1..]
+        r.headers.push((name.lower(), value.trim()))
+    }
+    r
+}
+
+/// How the body's end is marked.
+@derive(Copy, Eq)
+enum Framing { Length(u64), Chunked }
+
+priv fn Request.framing(r: Request) -> Framing fails { Bad } {
+    let coding = r.header("transfer-encoding")
+    let length: Option<u64> = .None
+    for (key, value) in r.headers {
+        if key != "content-length" { continue }
+        let n = std.num.parse_u64(value) catch { _ => fail Bad { status: 400, why: "a bad Content-Length" } }
+        if length is .Some(m) && m != n { fail Bad { status: 400, why: "two different Content-Lengths" } }
+        length = .Some(n)
+    }
+    if !coding.is_empty() {
+        // Both at once is how requests are smuggled past proxies.
+        if length.is_some() { fail Bad { status: 400, why: "both Content-Length and Transfer-Encoding" } }
+        if coding.lower() != "chunked" { fail Bad { status: 501, why: "unknown Transfer-Encoding" } }
+        return .Chunked
+    }
+    let n = length ?? 0
+    if n > LONGEST_BODY { fail Bad { status: 413, why: "the body is over ${LONGEST_BODY} bytes" } }
+    .Length(n)
+}
+
+/// Joins the chunks at the start of `b`, or `.None` if more is to come.
+priv fn join_chunks(b: [u8]) -> Option<Vec<u8>> fails { Bad } {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        let .Some(end) = line_end(b, at) else {
+            // Only the size, some extensions and the line end can come before it.
+            if b.len() - at > 4096 { fail Bad { status: 400, why: "a bad chunk" } }
+            return .None
+        }
+        let size: u64 = 0
+        let digits: u64 = 0
+        for i in at..end {
+            let c = b[i]
+            if c == ';' || c == ' ' { break }
+            if !std.text.is_ascii_hexdigit(c) || digits == 8 { fail Bad { status: 400, why: "a bad chunk size" } }
+            let low = std.text.ascii_lower(c)
+            size = size * 16 + if low >= 'a' { (low - 'a').to_u64() + 10 } else { (low - '0').to_u64() }
+            digits += 1
+        }
+        if digits == 0 { fail Bad { status: 400, why: "a bad chunk size" } }
+        at = end + 2
+        if size == 0 {
+            // Trailers, then an empty line.
+            loop {
+                let .Some(e) = line_end(b, at) else { return .None }
+                if e == at { return .Some(out) }
+                at = e + 2
+            }
+        }
+        if out.len() + size > LONGEST_BODY { fail Bad { status: 413, why: "the body is over ${LONGEST_BODY} bytes" } }
+        if b.len() < at + size + 2 { return .None }
+        out.push_bytes(b[at..at + size])
+        at += size
+        if b[at] != '\r' || b[at + 1] != '\n' { fail Bad { status: 400, why: "a chunk longer than it says" } }
+        at += 2
+    }
+}
+
+/// The index of the next `\r\n` from `at` on.
+priv fn line_end(b: [u8], at: u64) -> Option<u64> {
+    for i in at + 1..b.len() { if b[i] == '\n' && b[i - 1] == '\r' { return .Some(i - 1) } }
+    .None
+}
+
+/// A request that arrives piece by piece.
+pub struct Reader {
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether `request` has its head yet.
+    headed: bool = false
+    request: Request = Request {}
+    body_at: u64 = 0
+    framing: Framing = .Length(0)
+}
+
+/// What to do after some bytes have come.
+@derive(Copy, Eq)
+pub enum Next {
+    More
+    /// The client waits for `100 Continue` before it sends the body.
+    Continue
+    Done
+}
+
+/// Takes in more bytes. After `.Done`, [[Reader.finish]] gives the request.
+pub fn Reader.feed(mut r: Reader, bytes: [u8]) -> Next fails { Bad } {
+    r.got.push_bytes(bytes)
+    let fresh = false
+    if !r.headed {
+        let .Some(end) = head_end(r.got) else {
+            if r.got.len() > LONGEST_HEAD { fail Bad { status: 431, why: "the request head is over $LONGEST_HEAD bytes" } }
+            return .More
+        }
+        if end > LONGEST_HEAD { fail Bad { status: 431, why: "the request head is over $LONGEST_HEAD bytes" } }
+        let q = parse_head(r.got.view_range(0, end))?
+        r.framing = q.framing()?
+        r.body_at = end
+        r.request = move q
+        r.headed = true
+        fresh = true
+    }
+    let body: Option<Vec<u8>> = match r.framing {
+        .Length(n) => if r.got.len() - r.body_at < n { .None } else { .Some(r.got.view_range(r.body_at, r.body_at + n).to_vec()) }
+        .Chunked => {
+            // Chunk headers can't make a body more than this much longer.
+            if r.got.len() - r.body_at > 8 * LONGEST_BODY { fail Bad { status: 413, why: "the body is over ${LONGEST_BODY} bytes" } }
+            join_chunks(r.got.view_range(r.body_at, r.got.len()))?
+        }
+    }
+    if body is .Some(b) {
+        r.request.body = b.clone()
+        return .Done
+    }
+    if fresh && r.request.minor == 1 && r.request.header("expect").lower() == "100-continue" && r.got.len() == r.body_at { .Continue } else { .More }
+}
+
+pub fn Reader.finish(move r: Reader) -> Request { r.request }
+
+/// Whether any of a request has come.
+pub fn Reader.started(r: Reader) -> bool { !r.got.is_empty() }
+
+pub fn status_text(status: u64) -> str {
+    match status {
+        200 => "OK"
+        204 => "No Content"
+        400 => "Bad Request"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        413 => "Content Too Large"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        503 => "Service Unavailable"
+        505 => "HTTP Version Not Supported"
+        _ => "Status"
+    }
+}
+
+/// Lets any web page use the server, as local chat pages need.
+const CORS: str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: *\r\n"
+
+/// A complete answer. `extra` holds whole header lines.
+pub fn answer(status: u64, kind: str, extra: str, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 256)
+    b.push_str("HTTP/1.1 $status ${status_text(status)}\r\n$CORS$extra")
+    if status != 204 { b.push_str("Content-Type: $kind\r\nContent-Length: ${body.len()}\r\n") }
+    b.push_str("Connection: close\r\n\r\n")
+    b.push_bytes(body)
+    b
+}
+
+/// Headers for the chat page. It is one file, so the policy lets nothing else load, nor any other page frame
+/// it. It is read afresh each time, so browsers should ask each time too.
+pub const PAGE_HEADERS: str = "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src http: https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n"
+
+/// The answer to a browser asking whether a page may send its real request.
+pub fn preflight(r: Request) -> std.bytes.Bytes {
+    // `*` doesn't cover Authorization, so the headers asked for are named back.
+    let asked = r.header("access-control-request-headers")
+    let allowed = if asked.is_empty() { "Authorization, Content-Type" } else { asked }
+    answer(204, "", "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: $allowed\r\nAccess-Control-Max-Age: 86400\r\n", [])
+}
+
+/// The start of an event stream. It ends when the connection closes.
+pub fn stream_head() -> str {
+    "HTTP/1.1 200 OK\r\n${CORS}Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
+}
+
+/// One event. `data` must be a single line, as JSON from this program is.
+pub fn event(data: str) -> str { "data: $data\n\n" }
+
+// --- Tests -------------------------------------------------------------------------------------
+
+/// Reads `text` whole, then byte by byte, and checks that both give the same request.
+priv fn read_all(text: str) -> Request fails { Bad } {
+    let slow = Reader {}
+    let b: [u8] = text
+    let next: Next = .More
+    for i in 0..b.len() {
+        if next == .Done { fail Bad { status: 0, why: "done before the end" } }
+        next = slow.feed(b[i..i + 1])?
+    }
+    if next != .Done { fail Bad { status: 0, why: "not done at the end" } }
+    let fast = Reader {}
+    if fast.feed(text)? != .Done { fail Bad { status: 0, why: "not done at once" } }
+    let (p, q) = (slow.finish(), fast.finish())
+    if p.path != q.path || !p.body.view_of().eq(q.body) || p.headers.len() != q.headers.len() { fail Bad { status: 0, why: "pieces matter" } }
+    q
+}
+
+priv fn refusal(text: str) -> u64 { read_all(text) catch { Bad { status, .. } => return status }; 200 }
+
+test "requests parse whole or in pieces" {
+    let r = read_all("POST /v1/x?a=b HTTP/1.1\r\nHost: h\r\nContent-LENGTH:  5 \r\n\r\nhello")?
+    assert r.method == "POST" && r.path == "/v1/x" && r.body.view_of().eq("hello")
+    assert r.header("host") == "h" && r.header("content-length") == "5" && r.header("nope") == ""
+    let g = read_all("GET http://127.0.0.1:8080/health HTTP/1.0\r\n\r\n")?
+    assert g.path == "/health" && g.minor == 0 && g.body.is_empty()
+}
+
+test "chunked bodies are joined" {
+    let r = read_all("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\nA;x=1\r\n0123456789\r\n0\r\nT: 1\r\n\r\n")?
+    assert r.body.view_of().eq("Wiki0123456789")
+}
+
+test "bad requests are refused with the right status" {
+    assert refusal("nonsense\r\n\r\n") == 400
+    assert refusal("GET / HTTP/2.0\r\n\r\n") == 505
+    assert refusal("GET / HTTP/1.1\r\nno colon\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\nbad name: 1\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n") == 413
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n") == 501
+    assert refusal("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n") == 400
+    let r = Reader {}
+    assert if (try r.feed("a".repeat(70000))) is .Err(e) { e.status == 431 } else { false }
+}
+
+test "a client that waits for 100 Continue is told to go on once" {
+    let r = Reader {}
+    assert r.feed("POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")? == .Continue
+    assert r.feed("a")? == .More
+    assert r.feed("b")? == .Done
+}
+
+test "answers carry their length and CORS headers" {
+    let a = answer(200, "application/json", "", "{}").to_str()?
+    assert a.starts_with("HTTP/1.1 200 OK\r\n") && a.contains("Content-Length: 2\r\n") && a.contains("Access-Control-Allow-Origin: *\r\n") && a.ends_with("\r\n\r\n{}")
+    let h = answer(200, "text/html; charset=utf-8", PAGE_HEADERS, "<p>é").to_str()?
+    assert h.contains("Content-Type: text/html; charset=utf-8\r\n") && h.contains("Content-Length: 5\r\n") && h.contains("Cache-Control: no-cache\r\n") && h.contains("frame-ancestors 'none'\r\n")
+    let p = preflight(Request { headers: [("access-control-request-headers", "authorization,x-a")] }).to_str()?
+    assert p.starts_with("HTTP/1.1 204 ") && p.contains("Allow-Headers: authorization,x-a\r\n") && !p.contains("Content-Length")
+    assert stream_head().contains("text/event-stream") && event("{}") == "data: {}\n\n"
+}

@@ -1,0 +1,184 @@
+/// Reads just enough of a GGUF header to say what model a file holds. The engines do their own, full
+/// parsing.
+namespace blood_infer.gguf
+
+/// `GGUF`, little-endian.
+const MAGIC: u32 = 0x4655_4747
+/// `GGML_MAX_DIMS`-style limits don't matter here, but nested arrays do: none are known to exist.
+const ARRAY: u32 = 9
+const STRING: u32 = 8
+
+pub struct Header {
+    pub version: u32 = 0
+    pub tensors: u64 = 0
+    pub keys: u64 = 0
+    pub architecture: str = ""
+    pub name: str = ""
+    pub file_type: Option<u64> = .None
+    pub context: Option<u64> = .None
+    /// `num_loops` and `max_loops` of a looped model.
+    pub loops: Option<u64> = .None
+    pub max_loops: Option<u64> = .None
+}
+
+@derive(Show, Eq)
+pub enum Error { BadMagic, BadVersion { version: u32 }, Truncated { at: u64 }, BadType { kind: u32 } }
+
+struct Reader { at: u64 = 0 }
+
+priv fn Reader.take(mut r: Reader, data: [u8], n: u64) -> u64 fails { Error } {
+    if n > data.len() - r.at { fail Error.Truncated { at: r.at } }
+    let from = r.at
+    r.at += n
+    from
+}
+
+/// A little-endian number of `n` bytes, at most 8.
+priv fn Reader.number(mut r: Reader, data: [u8], n: u64) -> u64 fails { Error } {
+    let from = r.take(data, n)?
+    let x: u64 = 0
+    for i in 0..n { x |= data[from + i].to_u64() << (8 * i) }
+    x
+}
+
+/// Skips a string and says where it was.
+priv fn Reader.text(mut r: Reader, data: [u8]) -> (u64, u64) fails { Error } {
+    let n = r.number(data, 8)?
+    let from = r.take(data, n)?
+    (from, from + n)
+}
+
+/// The size of a value of a fixed-size type.
+priv fn width(kind: u32) -> u64 fails { Error } {
+    match kind {
+        0 | 1 | 7 => 1
+        2 | 3 => 2
+        4 | 5 | 6 => 4
+        10 | 11 | 12 => 8
+        _ => fail Error.BadType { kind }
+    }
+}
+
+priv fn Reader.skip_array(mut r: Reader, data: [u8]) fails { Error } {
+    let kind = r.number(data, 4)?.to_u32()
+    let count = r.number(data, 8)?
+    if kind == STRING {
+        for _ in 0..count { let _ = r.text(data)? }
+        return
+    }
+    let each = width(kind)?
+    if count > data.len() / each { fail Error.Truncated { at: r.at } }
+    let _ = r.take(data, count * each)?
+}
+
+/// Reads the header at the start of `data`, which is the file or at least its metadata.
+pub fn sniff(data: [u8]) -> Header fails { Error } {
+    let h = Header {}
+    let r = Reader {}
+    if data.len() < 4 || r.number(data, 4)?.to_u32() != MAGIC { fail Error.BadMagic }
+    h.version = r.number(data, 4)?.to_u32()
+    // Version 1 had 32-bit counts and is long gone.
+    if h.version != 2 && h.version != 3 { fail Error.BadVersion { version: h.version } }
+    h.tensors = r.number(data, 8)?
+    h.keys = r.number(data, 8)?
+    for _ in 0..h.keys {
+        let (from, to) = r.text(data)?
+        let key = std.text.from_utf8_lossy(data[from..to])
+        let kind = r.number(data, 4)?.to_u32()
+        if kind == ARRAY {
+            r.skip_array(data)?
+            continue
+        }
+        if kind == STRING {
+            let (a, b) = r.text(data)?
+            if key == "general.architecture" { h.architecture = std.text.from_utf8_lossy(data[a..b]) }
+            if key == "general.name" { h.name = std.text.from_utf8_lossy(data[a..b]) }
+            continue
+        }
+        let x = r.number(data, width(kind)?)?
+        // Only unsigned and non-negative signed integers are wanted; a float's bits would mean nothing.
+        if kind == 6 || kind == 7 || kind == 12 { continue }
+        if key == "general.file_type" { h.file_type = .Some(x) }
+        if key.ends_with(".context_length") { h.context = .Some(x) }
+        if key.ends_with(".num_loops") { h.loops = .Some(x) }
+        if key.ends_with(".max_loops") { h.max_loops = .Some(x) }
+    }
+    h
+}
+
+/// llama.cpp's name for a `general.file_type`.
+pub fn quant_name(file_type: u64) -> str {
+    let names = ["F32", "F16", "Q4_0", "Q4_1", "", "", "", "Q8_0", "Q5_0", "Q5_1", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M", "Q5_K_S", "Q5_K_M", "Q6_K"]
+    if file_type < names.len() && !names[file_type].is_empty() { return names[file_type].clone() }
+    if file_type == 32 { return "BF16" }
+    "type $file_type"
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+/// A header with one string array and the given strings and numbers, for tests.
+pub fn sample(texts: Vec<(str, str)>, numbers: Vec<(str, u64)>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MAGIC)
+    b.push_u32_le(3)
+    b.push_u64_le(5)
+    b.push_u64_le(texts.len() + numbers.len() + 2)
+    push_text(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(ARRAY)
+    b.push_u32_le(STRING)
+    b.push_u64_le(3)
+    for t in ["a", "", "ccc"] { push_text(mut b, t) }
+    push_text(mut b, "some.floats")
+    b.push_u32_le(ARRAY)
+    b.push_u32_le(6)
+    b.push_u64_le(2)
+    b.push_u64_le(0)
+    for (key, value) in texts {
+        push_text(mut b, key)
+        b.push_u32_le(STRING)
+        push_text(mut b, value)
+    }
+    for (key, value) in numbers {
+        push_text(mut b, key)
+        b.push_u32_le(4)
+        b.push_u32_le(value.to_u32())
+    }
+    b
+}
+
+priv fn push_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+test "a header gives its architecture, name and sizes" {
+    let h = sniff(sample([("general.architecture", "dory2"), ("general.name", "Dory")], [("general.file_type", 7), ("dory2.context_length", 262144), ("dory2.num_loops", 3), ("dory2.loop_conditioning.max_loops", 4)]))?
+    assert h.version == 3 && h.tensors == 5 && h.keys == 8
+    assert h.architecture == "dory2" && h.name == "Dory"
+    assert h.file_type == .Some(7) && h.context == .Some(262144)
+    assert h.loops == .Some(3) && h.max_loops == .Some(4)
+}
+
+test "every truncated header is refused" {
+    let b = sample([("general.architecture", "llama")], [("general.file_type", 2)])
+    let accepted: u64 = 0
+    for n in 0..b.len() { if (try sniff(b.view_range(0, n))).is_ok() { accepted += 1 } }
+    assert accepted == 0
+    assert (try sniff(b)).is_ok()
+}
+
+test "other files and hostile lengths are refused" {
+    assert if (try sniff("PK\u{3}\u{4}....")) is .Err(e) { e == .BadMagic } else { false }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MAGIC)
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(1)
+    b.push_u64_le(std.u64.MAX)
+    b.push_str("key")
+    assert if (try sniff(b)) is .Err(e) { e == Error.Truncated { at: 32 } } else { false }
+}
+
+test "file types have names" {
+    assert quant_name(7) == "Q8_0" && quant_name(15) == "Q4_K_M" && quant_name(32) == "BF16" && quant_name(5) == "type 5"
+}

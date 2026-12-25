@@ -1,0 +1,241 @@
+/// TCP over IPv4, straight from Winsock 2. SOCKETs cross as `u64`; most calls return -1 on failure.
+namespace blood_infer.win32_net
+
+/// `sockaddr_in`, 16 bytes. The port and address are big-endian.
+@repr(C) @derive(Copy)
+struct SockAddr {
+    family: u16 = 2
+    port: u16 = 0
+    ip: u32 = 0
+    zero: u64 = 0
+}
+
+/// `WSAPOLLFD`, 16 bytes.
+@repr(C) @derive(Copy)
+struct PollFd {
+    socket: u64
+    events: i16
+    happened: i16 = 0
+}
+
+/// Each of these may be called from any thread.
+pub shareable extern service Winsock {
+    fn wsa_startup(version: u16, @ptr mut data: [u64]) -> i32 = "WSAStartup";
+    fn wsa_cleanup() -> i32 = "WSACleanup";
+    fn last_error() -> i32 = "WSAGetLastError";
+    fn poll(mut one: PollFd, count: u32, ms: i32) -> i32 = "WSAPoll";
+    fn socket(family: i32, kind: i32, protocol: i32) -> u64 = "socket";
+    fn setsockopt(s: u64, level: i32, option: i32, mut value: i32, size: i32) -> i32 = "setsockopt";
+    fn bind(s: u64, address: SockAddr, size: i32) -> i32 = "bind";
+    fn listen(s: u64, backlog: i32) -> i32 = "listen";
+    fn accept(s: u64, address: u64, size: u64) -> u64 = "accept";
+    fn connect(s: u64, address: SockAddr, size: i32) -> i32 = "connect";
+    fn getsockname(s: u64, mut address: SockAddr, mut size: i32) -> i32 = "getsockname";
+    fn ioctlsocket(s: u64, command: i32, mut value: u32) -> i32 = "ioctlsocket";
+    fn recv(s: u64, @ptr mut buffer: [u8], size: i32, flags: i32) -> i32 = "recv";
+    fn send(s: u64, @ptr buffer: [u8], size: i32, flags: i32) -> i32 = "send";
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown";
+    fn closesocket(s: u64) -> i32 = "closesocket";
+}
+
+/// A failed Winsock call and its `WSAGetLastError` code.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: i32
+}
+
+const INVALID: u64 = 0xffff_ffff_ffff_ffff
+const SOL_SOCKET: i32 = 0xffff
+/// `~SO_REUSEADDR`. On Windows `SO_REUSEADDR` would let a second program take over a port in use, and
+/// restarting a server needs neither.
+const SO_EXCLUSIVEADDRUSE: i32 = -5
+const SO_SNDTIMEO: i32 = 0x1005
+const SO_RCVTIMEO: i32 = 0x1006
+const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
+/// `0x8004667e`.
+const FIONBIO: i32 = -2147195266
+const POLL_READ: i16 = 0x300
+const MSG_PEEK: i32 = 2
+pub const TIMED_OUT: i32 = 10060
+pub const ADDRESS_IN_USE: i32 = 10048
+
+priv fn last_error(op: str) -> Error needs { Winsock } {
+    let code = Winsock.last_error()
+    Error { op: op.clone(), code }
+}
+
+/// Winsock, started. `linear`: the compiler requires exactly one [[Session.close]].
+pub linear struct Session { priv version: u16 }
+
+pub fn Session.open() -> Session needs { Winsock } fails { Error } {
+    // `WSADATA` is 408 bytes.
+    let data: [u64; 64] = [0; 64]
+    let code = Winsock.wsa_startup(0x0202, mut data)
+    if code != 0 { fail Error { op: "WSAStartup", code } }
+    Session { version: 0x0202 }
+}
+
+pub fn Session.close(move s: Session) needs { Winsock } {
+    let Session { .. } = s
+    let _ = Winsock.wsa_cleanup()
+}
+
+/// An IPv4 address such as `127.0.0.1`, or `localhost`, with its first byte lowest.
+pub fn parse_host(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(0x0100_007f) }
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u32 = 0
+    for i in 0..4u64 {
+        let n = std.num.parse_u64(parts[i]) catch { _ => return .None }
+        if n > 255 { return .None }
+        ip |= n.to_u32() << (8 * i).to_u32()
+    }
+    .Some(ip)
+}
+
+/// A listening socket. `linear`: the compiler requires exactly one [[TcpListener.close]].
+pub linear struct TcpListener {
+    priv socket: u64
+    priv port: u16
+}
+
+/// Listens on `ip`:`port`, or on a free port if `port` is 0.
+pub fn TcpListener.bind(ip: u32, port: u16) -> TcpListener needs { Winsock } fails { Error } {
+    let s = Winsock.socket(2, 1, IPPROTO_TCP)
+    if s == INVALID { fail last_error("socket") }
+    let bound = try listen_on(s, ip, port)
+    match bound {
+        .Ok(at) => TcpListener { socket: s, port: at }
+        .Err(e) => {
+            let _ = Winsock.closesocket(s)
+            fail e
+        }
+    }
+}
+
+priv fn listen_on(s: u64, ip: u32, port: u16) -> u16 needs { Winsock } fails { Error } {
+    set_option(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)?
+    if Winsock.bind(s, SockAddr { port: port.swap_bytes(), ip }, 16) != 0 { fail last_error("bind") }
+    if Winsock.listen(s, 64) != 0 { fail last_error("listen") }
+    // Several threads wait on it; the ones that lose a connection to another must not block.
+    set_blocking(s, false)?
+    let at = SockAddr {}
+    let size: i32 = 16
+    if Winsock.getsockname(s, mut at, mut size) != 0 { fail last_error("getsockname") }
+    at.port.swap_bytes()
+}
+
+pub fn TcpListener.port(l: TcpListener) -> u16 { l.port }
+
+/// What several threads need to share one listener: a `linear` struct can't cross into another thread.
+/// Valid until the listener closes.
+@derive(Copy)
+pub struct Acceptor { priv socket: u64 }
+
+pub fn TcpListener.acceptor(l: TcpListener) -> Acceptor { Acceptor { socket: l.socket } }
+
+pub fn TcpListener.accept(l: TcpListener, ms: i32) -> Option<TcpStream> needs { Winsock } fails { Error } { l.acceptor().accept(ms)? }
+
+/// The next connection, or `.None` if none came within `ms`.
+pub fn Acceptor.accept(l: Acceptor, ms: i32) -> Option<TcpStream> needs { Winsock } fails { Error } {
+    let p = PollFd { socket: l.socket, events: POLL_READ }
+    if Winsock.poll(mut p, 1, ms) <= 0 { return .None }
+    let s = Winsock.accept(l.socket, 0, 0)
+    // Another thread took it, or the client has already gone.
+    if s == INVALID { return .None }
+    // A new socket starts out like its listener.
+    set_blocking(s, true) catch {
+        e => {
+            let _ = Winsock.closesocket(s)
+            fail e
+        }
+    }
+    let _ = try set_option(s, IPPROTO_TCP, TCP_NODELAY, 1)
+    .Some(TcpStream { socket: s })
+}
+
+pub fn TcpListener.close(move l: TcpListener) needs { Winsock } {
+    let TcpListener { socket, .. } = l
+    let _ = Winsock.closesocket(socket)
+}
+
+priv fn set_option(s: u64, level: i32, option: i32, value: i32) needs { Winsock } fails { Error } {
+    let v = value
+    if Winsock.setsockopt(s, level, option, mut v, 4) != 0 { fail last_error("setsockopt") }
+}
+
+priv fn set_blocking(s: u64, on: bool) needs { Winsock } fails { Error } {
+    let v: u32 = if on { 0 } else { 1 }
+    if Winsock.ioctlsocket(s, FIONBIO, mut v) != 0 { fail last_error("ioctlsocket") }
+}
+
+/// A connection. `linear`: the compiler requires exactly one [[TcpStream.close]].
+pub linear struct TcpStream { priv socket: u64 }
+
+pub fn TcpStream.connect(ip: u32, port: u16) -> TcpStream needs { Winsock } fails { Error } {
+    let s = Winsock.socket(2, 1, IPPROTO_TCP)
+    if s == INVALID { fail last_error("socket") }
+    if Winsock.connect(s, SockAddr { port: port.swap_bytes(), ip }, 16) != 0 {
+        let e = last_error("connect")
+        let _ = Winsock.closesocket(s)
+        fail e
+    }
+    let _ = try set_option(s, IPPROTO_TCP, TCP_NODELAY, 1)
+    TcpStream { socket: s }
+}
+
+/// Makes a read or write that takes longer than this fail with [[TIMED_OUT]].
+pub fn TcpStream.set_timeouts(t: TcpStream, read_ms: i32, write_ms: i32) needs { Winsock } fails { Error } {
+    set_option(t.socket, SOL_SOCKET, SO_RCVTIMEO, read_ms)?
+    set_option(t.socket, SOL_SOCKET, SO_SNDTIMEO, write_ms)?
+}
+
+/// Waits for bytes and appends up to `most` of them. Returns how many came, 0 once the peer has finished.
+pub fn TcpStream.recv(t: TcpStream, mut into: std.bytes.Bytes, most: u64) -> u64 needs { Winsock } fails { Error } {
+    let at = into.len()
+    into.resize(at + most, 0)
+    let n = Winsock.recv(t.socket, mut into.slice_mut(at, at + most), most.to_i32(), 0)
+    into.truncate(at + if n > 0 { n.to_u64() } else { 0 })
+    if n < 0 { fail last_error("recv") }
+    n.to_u64()
+}
+
+pub fn TcpStream.send(t: TcpStream, bytes: [u8]) needs { Winsock } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Winsock.send(t.socket, bytes[at..], std.num.min(bytes.len() - at, 1 << 20).to_i32(), 0)
+        if n < 0 { fail last_error("send") }
+        at += n.to_u64()
+    }
+}
+
+/// Whether the peer has closed the connection, or it broke. Doesn't wait and takes no bytes.
+pub fn TcpStream.is_gone(t: TcpStream) -> bool needs { Winsock } {
+    let p = PollFd { socket: t.socket, events: POLL_READ }
+    if Winsock.poll(mut p, 1, 0) == 0 { return false }
+    let one: [u8; 1] = [0]
+    Winsock.recv(t.socket, mut one, 1, MSG_PEEK) <= 0
+}
+
+/// Closes the connection at once.
+pub fn TcpStream.close(move t: TcpStream) needs { Winsock } {
+    let TcpStream { socket } = t
+    let _ = Winsock.closesocket(socket)
+}
+
+/// Closes the connection after the peer has had a chance to read everything. Closing with unread bytes
+/// would reset it, and the peer could lose the end of its answer.
+pub fn TcpStream.finish(move t: TcpStream) needs { Winsock } {
+    let _ = Winsock.shutdown(t.socket, 1)
+    let _ = try t.set_timeouts(500, 500)
+    let rest = std.bytes.Bytes.new()
+    for _ in 0..64u64 {
+        rest.clear()
+        let n = t.recv(mut rest, 65536) ?? 0
+        if n == 0 { break }
+    }
+    t.close()
+}

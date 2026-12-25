@@ -1,0 +1,30 @@
+Package {
+    name: "hmx_probe"
+    version: "0.1.0"
+    entry: "hmx_probe.main"
+    ffi: Ffi {
+        symbols: [
+            "VirtualAlloc"
+            "VirtualFree"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            "LoadLibraryW"
+            "GetProcAddress"
+            "GetLastError"
+            "GetWindowsDirectoryW"
+            "GetModuleFileNameW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "SetEnvironmentVariableA"
+            "_putenv_s"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            // Calls through GetProcAddress pointers (fastrpc.Abi).
+            "@indirect"
+        ]
+        windows: Link { libs: ["advapi32"] }
+    }
+}

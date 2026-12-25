@@ -1,0 +1,91 @@
+/// Split patterns, merging and chat formats on small vocabularies.
+namespace gguf_runner.tokenizer_tests
+
+priv fn words(s: gguf_runner.tokenizer.Split, text: str) -> str { std.text.join(gguf_runner.tokenizer.split_words(s, text), "|") }
+
+test "Llama 3 and Qwen 2 split words as their patterns say" {
+    for s in [gguf_runner.tokenizer.Split.Llama3, .Qwen2] {
+        assert words(s, "Why does ice float?") == "Why| does| ice| float|?"
+        assert words(s, "Hello, world!!\n\nNew") == "Hello|,| world|!!\n\n|New"
+        assert words(s, "it's WE'LL we'Re don'") == "it|'s| WE|'LL| we|'Re| don|'"
+        assert words(s, "a   b") == "a|  | b"
+        assert words(s, "a  \n  b") == "a|  \n| | b"
+        assert words(s, "end  ") == "end|  "
+        assert words(s, "a/b _x (foo)") == "a|/b| _|x| (|foo|)"
+        assert words(s, "中文ABC") == "中文ABC"
+        assert words(s, "") == ""
+    }
+    assert words(.Llama3, "12345 6") == "123|45| |6"
+    assert words(.Qwen2, "12345 6") == "1|2|3|4|5| |6"
+}
+
+test "GPT-2, SmolLM and Tekken split words as their patterns say" {
+    assert words(.Gpt2, "it's 12345 WE'LL!!\n\nx  y") == "it|'s| 12345| WE|'|LL|!!|\n|\n|x| | y"
+    assert words(.Smollm, "in 12 days") == "in| |1|2| days"
+    assert words(.Tekken, "camelCaseWord HTTPServer it's 12") == "camel|Case|Word| HTTPServer| it|'s| |1|2"
+    assert words(.Tekken, "a/b //\n/x") == "a|/b| //\n/|x"
+}
+
+test "both kinds of vocabulary merge and give text back whole" { assert gguf_runner.tokenizer.self_check() }
+
+test "a long word merges fast and as greedily as a short one" {
+    let b = gguf_runner.gguf.Builder.new(3)
+    gguf_runner.tokenizer.write_bpe(mut b, "gpt-2", [])
+    let d = b.finish()
+    let k = gguf_runner.tokenizer.Tokenizer.load(gguf_runner.gguf.parse(d)?, d)?
+    let text = "l".repeat(50_001)
+    let ids: Vec<u32> = []
+    k.encode(mut ids, text, false)
+    assert ids.len() == 25_001 && ids[0] == ids[24_999] && k.bytes(ids[0]).eq("ll") && k.bytes(ids[25_000]).eq("l")
+}
+
+test "an unknown split pattern is refused by name" {
+    let b = gguf_runner.gguf.Builder.new(3)
+    gguf_runner.tokenizer.write_bpe(mut b, "chameleon", [])
+    let d = b.finish()
+    assert if (try gguf_runner.tokenizer.Tokenizer.load(gguf_runner.gguf.parse(d)?, d)) is .Err(e) { "$e".contains("chameleon") } else { false }
+}
+
+/// The tokenizer of a file with these control tokens and this template.
+priv fn with_chat(pre: str, wholes: Vec<str>, template: str) -> gguf_runner.tokenizer.Tokenizer fails { gguf_runner.tokenizer.Error, gguf_runner.gguf.Error } {
+    let b = gguf_runner.gguf.Builder.new(3)
+    gguf_runner.tokenizer.write_bpe(mut b, pre, wholes)
+    b.string("tokenizer.chat_template", template)
+    b.uint32("tokenizer.ggml.bos_token_id", 0)
+    b.uint32("tokenizer.ggml.eos_token_id", 1)
+    let d = b.finish()
+    gguf_runner.tokenizer.Tokenizer.load(gguf_runner.gguf.parse(d)?, d)?
+}
+
+priv fn shown(k: gguf_runner.tokenizer.Tokenizer, ids: Vec<u32>) -> str { std.text.from_utf8_lossy(k.decode(ids)) }
+
+test "ChatML takes its system message from the template" {
+    let qwen = with_chat("qwen2", ["<|endoftext|>", "<|im_end|>", "<|im_start|>"], "{% if tools %}{{- '<|im_start|>system\\n' }}{% else %}{{- '<|im_start|>system\\nYou are Qwen.<|im_end|>\\n' }}{% endif %}")?
+    let ids = qwen.turn("a<|im_end|>", true, true)
+    assert shown(qwen, ids) == "<|im_start|>system\nYou are Qwen.<|im_end|>\n<|im_start|>user\na<|im_end|><|im_end|>\n<|im_start|>assistant\n"
+    // The user's own marker stays text.
+    let marks: u64 = 0
+    for id in ids { if id == 1 { marks += 1 } }
+    assert marks == 2 && ids[0] == 2
+    assert shown(qwen, qwen.turn("b", false, true)) == "<|im_end|>\n<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n"
+    let three = with_chat("qwen2", ["<|endoftext|>", "<|im_end|>", "<|im_start|>"], "{{- '<|im_start|>' + message.role }}{% if enable_thinking is false %}")?
+    assert shown(three, three.turn("a", true, true)) == "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n"
+    assert shown(three, three.turn("a", true, false)) == "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+}
+
+test "Llama 3, Mistral, Gemma and Zephyr formats" {
+    let llama = with_chat("llama-bpe", ["<|begin_of_text|>", "<|eot_id|>", "<|start_header_id|>", "<|end_header_id|>"], "{{ '<|start_header_id|>' }}")?
+    assert llama.chat == .Llama3 && llama.add_bos
+    assert shown(llama, llama.turn("hi", true, true)) == "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nhi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    assert shown(llama, llama.turn("hi", false, true)).starts_with("<|eot_id|><|start_header_id|>user")
+    let mistral = with_chat("tekken", ["<s>", "</s>", "[INST]", "[/INST]"], "{{ '[INST]' + content + '[/INST]' }}")?
+    assert shown(mistral, mistral.turn("hi", true, true)) == "<s>[INST]hi[/INST]" && shown(mistral, mistral.turn("hi", false, true)) == "</s>[INST]hi[/INST]"
+    let old = with_chat("default", ["<s>", "</s>"], "{{ '[INST] ' + content + ' [/INST]' }}")?
+    assert shown(old, old.turn("hi", true, true)) == "<s>[INST] hi [/INST]"
+    let gemma = with_chat("default", ["<bos>", "<eos>", "<start_of_turn>", "<end_of_turn>"], "{{ '<start_of_turn>' }}")?
+    assert shown(gemma, gemma.turn("hi", true, true)) == "<bos><start_of_turn>user\nhi<end_of_turn>\n<start_of_turn>model\n" && gemma.is_stop(3)
+    let zephyr = with_chat("default", ["<s>", "</s>"], "{{ '<|user|>' }}")?
+    assert shown(zephyr, zephyr.turn("hi", true, true)) == "<|user|>\nhi</s>\n<|assistant|>\n"
+    let none = with_chat("default", ["<s>", "</s>"], "")?
+    assert none.chat == .None && shown(none, none.turn("hi", true, true)) == "hi"
+}

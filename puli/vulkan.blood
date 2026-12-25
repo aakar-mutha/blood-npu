@@ -85,9 +85,9 @@ const WHOLE_SIZE: u64 = 0xffff_ffff_ffff_ffff
 
 const EXTERNAL_MEMORY_HOST: str = "VK_EXT_external_memory_host"
 
-/// Dispatches across every recorded [[Program]], and the storage buffers they bind.
-const MAX_SETS: u32 = 16384
-const MAX_DESCRIPTORS: u32 = 98304
+/// Descriptor sets of every recorded [[Program]], and the storage buffers they bind.
+const MAX_SETS: u32 = 32768
+const MAX_DESCRIPTORS: u32 = 196608
 
 const MEM_COMMIT_RESERVE: u32 = 0x3000
 const MEM_RELEASE: u32 = 0x8000
@@ -1206,6 +1206,16 @@ pub fn GpuContext.program(c: GpuContext) -> Program needs { Vk, std.Unsafe } fai
 pub fn GpuContext.dispatch(c: GpuContext, to: Program, p: ComputePipeline, buffers: [Slice], push: [u32], groups: u32) needs { Vk, std.Unsafe } fails { Error }
     requires buffers.len() == p.bindings.to_u64() && push.len() * 4 == p.push_bytes.to_u64()
 {
+    c.dispatch_bound(to, p, c.bind(p, buffers)?, push, groups)
+}
+
+/// Buffers bound for `p`, one per binding. Any number of programs can use them.
+@derive(Copy)
+pub struct Bound { priv set: u64 }
+
+pub fn GpuContext.bind(c: GpuContext, p: ComputePipeline, buffers: [Slice]) -> Bound needs { Vk, std.Unsafe } fails { Error }
+    requires buffers.len() == p.bindings.to_u64()
+{
     for b in buffers {
         if b.offset % c.info.storage_alignment != 0 || b.bytes > c.info.max_storage_range.to_u64() {
             fail Error { op: "bind ${b.bytes} bytes at offset ${b.offset}", code: VK_ERROR_FEATURE_NOT_PRESENT }
@@ -1222,9 +1232,17 @@ pub fn GpuContext.dispatch(c: GpuContext, to: Program, p: ComputePipeline, buffe
         writes.push(WriteDescriptorSet { set, binding: n.to_u32(), buffers: info })
     }
     Vk.update_descriptor_sets(c.vk.update_sets, c.device, p.bindings, s.put_all(writes), 0, 0)
+    Bound { set }
+}
+
+/// [[GpuContext.dispatch]] with buffers bound by [[GpuContext.bind]].
+pub fn GpuContext.dispatch_bound(c: GpuContext, to: Program, p: ComputePipeline, b: Bound, push: [u32], groups: u32) needs { Vk, std.Unsafe }
+    requires push.len() * 4 == p.push_bytes.to_u64()
+{
+    let s = c.scratch()
     let cmd = to.cmd
     Vk.cmd_bind_pipeline(c.vk.bind_pipeline, cmd, BIND_POINT_COMPUTE, p.pipeline)
-    Vk.cmd_bind_descriptor_sets(c.vk.bind_sets, cmd, BIND_POINT_COMPUTE, p.layout, 0, 1, s.put(set), 0, 0)
+    Vk.cmd_bind_descriptor_sets(c.vk.bind_sets, cmd, BIND_POINT_COMPUTE, p.layout, 0, 1, s.put(b.set), 0, 0)
     Vk.cmd_push_constants(c.vk.push_constants, cmd, p.layout, STAGE_COMPUTE, 0, p.push_bytes, push)
     Vk.cmd_dispatch(c.vk.dispatch, cmd, groups, 1, 1)
 }
@@ -1249,32 +1267,87 @@ pub fn GpuContext.finish(c: GpuContext, p: Program) needs { Vk, std.Unsafe } fai
 /// the CPU sees every result. With `spin` the CPU polls the fence instead of sleeping on it, which
 /// burns a core for a faster wake-up.
 pub fn GpuContext.submit(c: GpuContext, p: Program, spin: bool) -> Timing needs { Win32, Vk, std.Unsafe } fails { Error } {
-    let s = c.scratch()
+    let l = c.launcher()
+    let t0 = now_ns()
+    l.start(p)?
+    let t = l.wait(spin)?
+    t.host_ns = now_ns() - t0
+    t
+}
+
+/// What it takes to run programs, without owning anything: usable for as long as its context is open. Unlike
+/// the context it can be part of a layer that starts tasks.
+@derive(Copy)
+pub struct Launcher {
+    priv device: u64
+    priv queue: u64
+    priv query_pool: u64
+    priv fence: u64
+    priv scratch: u64
+    priv timestamp_period: f32
+    priv reset_fences: u64
+    priv queue_submit: u64
+    priv wait_for_fences: u64
+    priv fence_status: u64
+    priv query_results: u64
+}
+
+pub fn GpuContext.launcher(c: GpuContext) -> Launcher {
+    Launcher {
+        device: c.device
+        queue: c.queue
+        query_pool: c.query_pool
+        fence: c.fence
+        scratch: c.scratch
+        timestamp_period: c.info.timestamp_period
+        reset_fences: c.vk.reset_fences
+        queue_submit: c.vk.queue_submit
+        wait_for_fences: c.vk.wait_for_fences
+        fence_status: c.vk.fence_status
+        query_results: c.vk.query_results
+    }
+}
+
+/// Starts `p` and returns while it runs. [[Launcher.wait]] must come before anything else is started.
+pub fn Launcher.start(c: Launcher, p: Program) needs { Win32, Vk, std.Unsafe } fails { Error } {
+    let s = Scratch { at: c.scratch, end: c.scratch + SCRATCH_BYTES }
     let fences = s.put(c.fence)
-    check("vkResetFences", Vk.reset_fences(c.vk.reset_fences, c.device, 1, fences))?
+    check("vkResetFences", Vk.reset_fences(c.reset_fences, c.device, 1, fences))?
     let commands = s.put(p.cmd)
     let info = s.put(SubmitInfo { commands })
+    check("vkQueueSubmit", Vk.queue_submit(c.queue_submit, c.queue, 1, info, c.fence))?
+}
+
+/// Waits for what [[Launcher.start]] started. `host_ns` is only the time spent waiting.
+pub fn Launcher.wait(c: Launcher, spin: bool) -> Timing needs { Win32, Vk, std.Unsafe } fails { Error } {
+    let s = Scratch { at: c.scratch, end: c.scratch + SCRATCH_BYTES }
+    let fences = s.put(c.fence)
     let t0 = now_ns()
-    check("vkQueueSubmit", Vk.queue_submit(c.vk.queue_submit, c.queue, 1, info, c.fence))?
     if spin {
-        while Vk.get_fence_status(c.vk.fence_status, c.device, c.fence) == VK_NOT_READY {}
+        while Vk.get_fence_status(c.fence_status, c.device, c.fence) == VK_NOT_READY {}
     }
-    check("vkWaitForFences", Vk.wait_for_fences(c.vk.wait_for_fences, c.device, 1, fences, 1, WHOLE_SIZE))?
+    check("vkWaitForFences", Vk.wait_for_fences(c.wait_for_fences, c.device, 1, fences, 1, WHOLE_SIZE))?
     let host_ns = now_ns() - t0
     let ticks = s.zeroed(16)
-    check("vkGetQueryPoolResults", Vk.get_query_pool_results(c.vk.query_results, c.device, c.query_pool, 0, 2, 16, ticks, 8, QUERY_RESULT_64_WAIT))?
+    check("vkGetQueryPoolResults", Vk.get_query_pool_results(c.query_results, c.device, c.query_pool, 0, 2, 16, ticks, 8, QUERY_RESULT_64_WAIT))?
     let start: u64 = read_as(ticks)
     let end: u64 = read_as(ticks + 8)
     let span = if end > start { end - start } else { 0 }
-    Timing { gpu_ns: (span.to_f64() * c.info.timestamp_period.to_f64()).to_u64(), host_ns }
+    Timing { gpu_ns: (span.to_f64() * c.timestamp_period.to_f64()).to_u64(), host_ns }
 }
 
 /// Submission on its own. Blood wires a layer that calls through function pointers, as [[Vk]] does,
 /// only in `main` and in tests, so a layer made later, around an open GPU, asks for this instead.
-pub service Queue { fn submit(c: GpuContext, p: Program, spin: bool) -> Timing fails { Error }; }
+pub service Queue {
+    fn submit(c: GpuContext, p: Program, spin: bool) -> Timing fails { Error };
+    fn start(c: Launcher, p: Program) fails { Error };
+    fn wait(c: Launcher, spin: bool) -> Timing fails { Error };
+}
 
 pub layer Queue.Live: Queue needs { Win32, Vk, std.Unsafe } {
     fn submit(c: GpuContext, p: Program, spin: bool) -> Timing fails { Error } { c.submit(p, spin)? }
+    fn start(c: Launcher, p: Program) fails { Error } { c.start(p)? }
+    fn wait(c: Launcher, spin: bool) -> Timing fails { Error } { c.wait(spin)? }
 }
 
 /// Copies `xs` to `to`, which must have room for it, such as inside a buffer from [[GpuContext.alloc]].

@@ -14,6 +14,8 @@
 
 # Hexagon DSP build artifacts & local test-signing catalogs
 dsp/build/
+dsp_hmx/build/
+*.so
 *.cat
 *.pfx
 *.cer

@@ -1,0 +1,408 @@
+// `hmx_probe --llm-prefill`: prompt batches through weights in the byte formats of model files, checked against
+// `f64` decoded here from the format definitions, then timed on the matrices of three models.
+namespace hmx_probe.prefill
+
+const OP_TERN_PULI: u32 = 6
+const OP_Q8_0: u32 = 7
+const OP_Q4_K: u32 = 8
+
+/// Largest error allowed: the `token` of [[Accuracy]].
+const TOLERANCE: f64 = 0.002
+/// Rows compared with `f64`; the others are only checked for being finite.
+const SAMPLED: u64 = 160
+/// Bytes of the reference's scratch: the inputs, one row of weights, the results.
+pub const SCRATCH_BYTES: u64 = 42 * 1024 * 1024
+pub const SHARED_BYTES: u64 = 56 * 1024 * 1024
+
+@derive(Copy, Eq)
+enum Format { Puli, Q8_0, Q4_K }
+
+/// `tokens` inputs of `k` values through `n` rows of weights.
+@derive(Copy)
+struct Load {
+    f: Format
+    k: u64
+    n: u64
+    tokens: u64
+}
+
+fn Format.op(f: Format) -> u32 { match f { .Puli => OP_TERN_PULI, .Q8_0 => OP_Q8_0, .Q4_K => OP_Q4_K } }
+
+fn Format.name(f: Format) -> str { match f { .Puli => "Puli", .Q8_0 => "Q8_0", .Q4_K => "Q4_K" } }
+
+fn Load.row_bytes(l: Load) -> u64 { match l.f { .Puli => l.k / 4, .Q8_0 => l.k / 32 * 34, .Q4_K => l.k / 256 * 144 } }
+
+priv fn section(x: u64) -> u64 { (x + 255) / 256 * 256 }
+
+/// Offsets of Puli's gains, scales and row factors; the trits are at 0.
+fn Load.gains_at(l: Load) -> u64 { section(l.n * l.k / 4) }
+fn Load.scales_at(l: Load) -> u64 { l.gains_at() + section(l.n * l.k / 64) }
+fn Load.rows_at(l: Load) -> u64 { l.scales_at() + section(l.n * l.k / 128) }
+
+fn Load.w_bytes(l: Load) -> u64 { if l.f == .Puli { l.rows_at() + l.n * 4 } else { l.n * l.row_bytes() } }
+
+fn Load.x_at(l: Load) -> u64 { hmx_probe.page_up(l.w_bytes()) }
+
+fn Load.y_at(l: Load) -> u64 { l.x_at() + hmx_probe.page_up(l.tokens * l.k * 4) }
+
+fn Load.end(l: Load) -> u64 { l.y_at() + l.tokens * l.n * 4 }
+
+// ---- Random models ---------------------------------------------------------------------------
+
+/// A number in [0, 1).
+@overflow(wrap) @inline
+priv fn unit(seed: u64, i: u64) -> f64 { (hmx_probe.mix(seed, i) >> 20).to_f64() / 17_592_186_044_416.0 }
+
+/// fp16 bits for 2^-e times 1 to 2. From e = 15 on the number is subnormal.
+@overflow(wrap)
+priv fn small_half(e: u64, fraction: u64) -> u16 {
+    let m = 1024 + (fraction & 1023)
+    if e < 15 { return ((15 - e) * 1024 + m - 1024).to_u16() }
+    (m >> (e - 14)).to_u16()
+}
+
+/// Fills W with random codes and scales, and x with bell-shaped values whose size differs from token to token.
+@overflow(wrap)
+priv fn fill(l: Load, base: u64, wide: bool) needs { std.Unsafe } {
+    let words: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(base)
+    let bytes: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(base)
+    for i in 0..l.w_bytes() / 8 { words.write_at(i, hmx_probe.mix(11, i)) }
+    for i in l.w_bytes() / 8 * 8..l.w_bytes() { bytes.write_at(i, 7) }
+    match l.f {
+        .Puli => {
+            // Trits: 0, or 1 with a sign bit. Half of them are 0.
+            for i in 0..l.gains_at() / 8 {
+                let r = hmx_probe.mix(12, i)
+                let one = r & 0x5555_5555_5555_5555
+                words.write_at(i, one | ((r & (one << 1))))
+            }
+            if !wide { for i in l.scales_at()..l.rows_at() { bytes.write_at(i, (100 + hmx_probe.mix(13, i) % 57).to_u8()) } }
+            let factors: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + l.rows_at())
+            for r in 0..l.n { factors.write_at(r, (0.001 + 0.02 * unit(14, r)).to_f32()) }
+        }
+        .Q8_0 => {
+            for b in 0..l.n * l.k / 32 {
+                let r = hmx_probe.mix(15, b)
+                put_half(bytes, b * 34, small_half(if wide { 9 + (r >> 20) % 8 } else { 10 + (r >> 20) % 3 }, r))
+            }
+        }
+        .Q4_K => {
+            for b in 0..l.n * l.k / 256 {
+                let r = hmx_probe.mix(16, b)
+                put_half(bytes, b * 144, small_half(if wide { 9 + (r >> 20) % 8 } else { 13 + (r >> 20) % 2 }, r))
+                put_half(bytes, b * 144 + 2, small_half(if wide { 6 + (r >> 30) % 8 } else { 10 + (r >> 30) % 2 }, r >> 40))
+            }
+        }
+    }
+    let x: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + l.x_at())
+    for t in 0..l.tokens {
+        let size = [0.02f64, 1.0, 37.0, 0.5, 900.0][t % 5]
+        for k in 0..l.k {
+            let i = t * l.k + k
+            x.write_at(i, (size * (unit(17, i) + unit(18, i) + unit(19, i) - 1.5)).to_f32())
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn put_half(p: std.ffi.MutPtr<u8>, at: u64, bits: u16) needs { std.Unsafe } {
+    p.write_at(at, (bits & 255).to_u8())
+    p.write_at(at + 1, (bits >> 8).to_u8())
+}
+
+// ---- Reference -------------------------------------------------------------------------------
+
+/// Value of any finite fp16 number.
+priv fn half_value(bits: u64) -> f64 {
+    let (e, m) = ((bits >> 10) & 31, bits & 1023)
+    let v = if e == 0 { m.to_f64() / 16_777_216.0 } else { hmx_probe.half((bits & 0x7fff).to_u16()) }
+    if bits & 0x8000 != 0 { 0.0 - v } else { v }
+}
+
+/// 2^((s - 128) / 24) for each scale byte.
+priv fn puli_scales() -> Vec<f64> {
+    let t: Vec<f64> = []
+    let v: f64 = 1.0
+    for _i in 0..128u64 { v /= 1.029_302_236_643_492 }
+    for _i in 0..256u64 { t.push(v); v *= 1.029_302_236_643_492 }
+    t
+}
+
+@inline
+priv fn byte(p: std.ffi.Ptr<u8>, i: u64) -> u64 needs { std.Unsafe } { p.read_at(i).to_u64() }
+
+/// Row `r` of W as `f64`, one element at a time from the definition of its format.
+@overflow(wrap)
+priv fn decode_row(l: Load, base: u64, r: u64, scales: [f64], out: std.ffi.MutPtr<f64>) needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(base)
+    for k in 0..l.k {
+        let v = match l.f {
+            .Puli => {
+                let code = (p.read_at(r * l.row_bytes() + k / 4) >> (k % 4 * 2).to_u8()) & 3
+                let gain = (p.read_at(l.gains_at() + r * (l.k / 64) + k / 64) >> (k / 16 % 4 * 2).to_u8()) & 3
+                let trit = if code == 0 { 0.0 } else if code == 1 { 1.0 } else { -1.0 }
+                trit * [0.62f64, 0.86, 1.12, 1.48][gain.to_u64()] * scales[p.read_at(l.scales_at() + r * (l.k / 128) + k / 128).to_u64()]
+            }
+            .Q8_0 => {
+                let b = r * l.row_bytes() + k / 32 * 34
+                half_value(p.read_at(b).to_u64() | (p.read_at(b + 1).to_u64() << 8)) * p.read_at(b + 2 + k % 32).to_i8().to_f64()
+            }
+            .Q4_K => {
+                let b = p.add(r * l.row_bytes() + k / 256 * 144)
+                let (e, j) = (k % 256, k % 256 / 32)
+                let d = half_value(byte(b, 0) | (byte(b, 1) << 8))
+                let dmin = half_value(byte(b, 2) | (byte(b, 3) << 8))
+                let scale = if j < 4 { byte(b, 4 + j) & 63 } else { (byte(b, 8 + j) & 15) | ((byte(b, j) >> 6) << 4) }
+                let least = if j < 4 { byte(b, 8 + j) & 63 } else { (byte(b, 8 + j) >> 4) | ((byte(b, 4 + j) >> 6) << 4) }
+                let code = (byte(b, 16 + e / 64 * 32 + e % 32) >> (e / 32 % 2 * 4)) & 15
+                d * scale.to_f64() * code.to_f64() - dmin * least.to_f64()
+            }
+        }
+        out.write_at(k, v)
+    }
+}
+
+/// The row of W behind sample `i`: all of them if they are few, else a spread that ends with the last.
+fn Load.sample(l: Load, i: u64) -> u64 { if l.n <= SAMPLED { i } else { i * (l.n - 1) / (SAMPLED - 1) } }
+
+fn Load.samples(l: Load) -> u64 { std.num.min(l.n, SAMPLED) }
+
+/// Where the scratch memory holds x (by input, then token), a row of weights, and the results (by sample, then token)
+/// with the sums of their squared terms.
+@derive(Copy)
+struct Truth {
+    x: u64
+    w: u64
+    y: u64
+    squares: u64
+    pairs: u64
+}
+
+@overflow(wrap)
+priv fn truth(l: Load, base: u64, scratch: u64) -> Truth needs { std.Unsafe } {
+    let pairs = (l.tokens + 1) / 2
+    let y0 = scratch + pairs * 16 * l.k + l.k * 8
+    let at = Truth { x: scratch, w: scratch + pairs * 16 * l.k, y: y0, squares: y0 + l.samples() * pairs * 16, pairs }
+    let from: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(base + l.x_at())
+    let x: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw(at.x)
+    for k in 0..l.k { for t in 0..l.tokens { x.write_at(k * pairs * 2 + t, from.read_at(t * l.k + k).to_f64()) } }
+    let scales = puli_scales()
+    let w: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw(at.w)
+    let xs: std.ffi.Ptr<simd<f64, 2>> = std.ffi.Ptr.from_raw(at.x)
+    let ys: std.ffi.MutPtr<simd<f64, 2>> = std.ffi.MutPtr.from_raw(at.y)
+    let zs: std.ffi.MutPtr<simd<f64, 2>> = std.ffi.MutPtr.from_raw(at.squares)
+    let factors: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(base + (if l.f == .Puli { l.rows_at() } else { 0 }))
+    for i in 0..l.samples() {
+        let r = l.sample(i)
+        decode_row(l, base, r, scales, w)
+        let (y, z) = (ys.add(i * pairs), zs.add(i * pairs))
+        for p in 0..pairs { y.write_at(p, std.simd.f64x2.splat(0.0)); z.write_at(p, std.simd.f64x2.splat(0.0)) }
+        let factor = if l.f == .Puli { factors.read_at(r).to_f64() } else { 1.0 }
+        for k in 0..l.k {
+            let v = std.simd.f64x2.splat(w.read_at(k) * factor)
+            let row = xs.add(k * pairs)
+            for p in 0..pairs {
+                let term = row.read_at(p) * v
+                y.write_at(p, y.read_at(p) + term)
+                z.write_at(p, std.simd.f64x2.fma(term, term, z.read_at(p)))
+            }
+        }
+    }
+    at
+}
+
+/// Errors relative to a token's typical result: the root of the sum of squared terms, averaged over its results.
+/// With random weights that is the rms result, but a lucky cancellation can't make it small.
+@derive(Copy)
+struct Accuracy {
+    bad: u64 = 0      // of all results, not finite
+    rms: f64 = 0.0    // rms error, all tokens weighing the same
+    token: f64 = 0.0  // rms error of the worst token
+    worst: f64 = 0.0  // largest error of any result
+}
+
+/// Compares the results for the first `tokens` tokens with the reference.
+priv fn compare(l: Load, tokens: u64, base: u64, at: Truth) -> Accuracy needs { std.Unsafe } {
+    let got: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(base + l.y_at())
+    let want: std.ffi.Ptr<f64> = std.ffi.Ptr.from_raw(at.y)
+    let terms: std.ffi.Ptr<f64> = std.ffi.Ptr.from_raw(at.squares)
+    let a = Accuracy {}
+    for i in 0..tokens * l.n { if !(std.f32.abs(got.read_at(i)) < 1e30) { a.bad += 1 } }
+    let sum: f64 = 0.0
+    for t in 0..tokens {
+        let (errors, squares, most): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for i in 0..l.samples() {
+            let v = want.read_at(i * at.pairs * 2 + t)
+            let e = std.f64.abs(got.read_at(t * l.n + l.sample(i)).to_f64() - v)
+            errors += e * e
+            squares += terms.read_at(i * at.pairs * 2 + t)
+            if e > most { most = e }
+        }
+        let ratio = errors / squares
+        sum += ratio
+        a.token = std.num.max(a.token, std.f64.sqrt(ratio))
+        a.worst = std.num.max(a.worst, most / std.f64.sqrt(squares / l.samples().to_f64()))
+    }
+    a.rms = std.f64.sqrt(sum / tokens.to_f64())
+    a
+}
+
+// ---- Running ---------------------------------------------------------------------------------
+
+/// Host round trip for a matrix and batch, for the projections.
+@derive(Copy)
+struct Measured {
+    f: Format
+    k: u64
+    n: u64
+    tokens: u64
+    host: f64
+    dsp: f64
+}
+
+/// Fills one matrix, computes its reference once, and runs, checks and times it for every batch size.
+priv fn matrix(s: hmx_probe.Session, mut all: Vec<Measured>, f: Format, k: u64, n: u64, batches: [u64], wide: bool, runs: u64)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, hmx_probe.Failed, std.sys.IoError }
+{
+    let most: u64 = 1
+    for b in batches { most = std.num.max(most, b) }
+    let l = Load { f, k, n, tokens: most }
+    if l.end() > s.shared.bytes || ((most + 1) / 2 * 2 * k + k + 2 * l.samples() * (most + 1)) * 8 > SCRATCH_BYTES {
+        fail hmx_probe.Failed { what: "$k x $n does not fit" }
+    }
+    let base = s.shared.addr
+    fill(l, base, wide)
+    let at = truth(l, base, s.scratch)
+    let cold = true
+    for b in batches {
+        let y: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(base + l.y_at())
+        for i in 0..b * n { y.write_at(i, 0x7fc0_dead) }  // stale results must not pass
+        let q = hmx_probe.Req {
+            op: f.op(), m: b.to_u32(), k: k.to_u32(), n: n.to_u32(), a_buf: s.buf, a_off: l.x_at().to_u32()
+            w_buf: s.buf, out_buf: s.buf, out_off: l.y_at().to_u32(), flags: if cold { 0 } else { hmx_probe.F_W_CLEAN }
+        }
+        cold = false
+        let t = s.time(q, runs)?
+        let a = compare(l, b, base, at)
+        let (us, inner) = (t.r.us.to_f64(), t.r.compute_us.to_f64())
+        let ok = a.bad == 0 && a.token <= TOLERANCE
+        let hmx = t.r.hmx_pcycles.to_f64() * us / t.r.pcycles.to_f64()
+        hmx_probe.say("  ${f.name()} ${hmx_probe.right("${b} x $k x $n", 19)}${hmx_probe.fixed(us, 0, 6)} us (best ${hmx_probe.fixed(t.best, 0, 5)}, host ${hmx_probe.fixed(t.host, 0, 5)}) ${hmx_probe.fixed(hmx_probe.tera(t.r.macs, us), 2, 5)} TFLOP/s | compute ${hmx_probe.fixed(inner, 0, 5)}, HMX busy ${hmx_probe.fixed(hmx, 0, 5)}, unpack ${hmx_probe.left("${t.r.unpack_us}", 4)}, DMA wait ${hmx_probe.left("${t.r.dma_wait_us}", 4)}, ${t.r.n_slots} chunks | rms ${hmx_probe.small(a.rms)}, worst token ${hmx_probe.small(a.token)}, max ${hmx_probe.small(a.worst)}, ${a.bad} NaN ${if ok { "PASS" } else { "FAIL" }}")?
+        if !ok { fail hmx_probe.Failed { what: "results differ from the reference" } }
+        all.push(Measured { f, k, n, tokens: b, host: t.host, dsp: us })
+    }
+}
+
+// Dory2.0-4B's layers by kind, outside the loop and inside it, from `dory2.layer_pattern`.
+const GDP_ONCE: u64 = 12
+const GDP_LOOPED: u64 = 11
+const ATTENTION_ONCE: u64 = 3
+const ATTENTION_LOOPED: u64 = 3
+const MLP_ONCE: u64 = 13
+const MLP_LOOPED: u64 = 10
+
+/// How often one pass through a model uses a K x N matrix.
+@derive(Copy)
+struct Use { k: u64, n: u64, times: u64 }
+
+/// Tokens per second if every matrix in `uses` runs as its own call, by host round trips and by DSP time.
+priv fn project(all: [Measured], f: Format, uses: [Use], b: u64) -> (f64, f64) {
+    let (host, dsp): (f64, f64) = (0.0, 0.0)
+    for u in uses {
+        for m in all {
+            if m.f == f && m.k == u.k && m.n == u.n && m.tokens == b {
+                host += m.host * u.times.to_f64()
+                dsp += m.dsp * u.times.to_f64()
+                break
+            }
+        }
+    }
+    (b.to_f64() * 1e6 / host, b.to_f64() * 1e6 / dsp)
+}
+
+priv fn report(all: [Measured], f: Format, what: str, uses: [Use], batches: [u64], cpu: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let weights: u64 = 0
+    for u in uses { weights += u.k * u.n * u.times }
+    hmx_probe.say("  $what (${hmx_probe.fixed(weights.to_f64() / 1e9, 2, 0)}e9 weights per token; $cpu)")?
+    for b in batches {
+        let (host, dsp) = project(all, f, uses, b)
+        hmx_probe.say("    B = ${hmx_probe.left("$b", 3)}: ${hmx_probe.fixed(host, 0, 5)} tok/s by host round trips, ${hmx_probe.fixed(dsp, 0, 5)} by DSP time")?
+    }
+}
+
+fn run(s: hmx_probe.Session, runs: u64)
+    needs { hmx_probe.fastrpc.Abi, hmx_probe.fastrpc.Win32, std.Unsafe, std.sys.Stdio }
+    fails { hmx_probe.fastrpc.Error, hmx_probe.Failed, std.sys.IoError }
+{
+    let odd = [1u64, 5, 7, 16, 32, 64, 128]
+    let every = [1u64, 5, 7, 16, 32, 64, 128, 256]
+    let ignored: Vec<Measured> = []
+    hmx_probe.say("")?
+    hmx_probe.say("== native formats, against f64 decoded from the same bytes. Odd sizes, scales over a wide range")?
+    for (k, n) in [(128u64, 1u64), (640, 100), (1024, 192)] { matrix(s, mut ignored, .Puli, k, n, every, true, 3)? }
+    matrix(s, mut ignored, .Puli, 19968, 100, [250], true, 3)?  // more tokens than VTCM holds: two passes
+    for (k, n) in [(32u64, 1u64), (416, 100), (1024, 192)] { matrix(s, mut ignored, .Q8_0, k, n, every, true, 3)? }
+    for (k, n) in [(256u64, 1u64), (768, 100), (1024, 192)] { matrix(s, mut ignored, .Q4_K, k, n, every, true, 3)? }
+
+    let all: Vec<Measured> = []
+    let (big, small) = ([16u64, 32, 64, 128], [5u64, 16, 32, 64, 128])
+    hmx_probe.say("")?
+    hmx_probe.say("== Loyal-Puli-1.5-30B matrices")?
+    matrix(s, mut all, .Puli, 6656, 4096, odd, false, runs)?
+    for (k, n) in [(6656u64, 256u64), (4096, 6656), (6656, 19968), (19968, 6656)] { matrix(s, mut all, .Puli, k, n, big, false, runs)? }
+    hmx_probe.say("")?
+    hmx_probe.say("== Q8_0: the shapes of the brief, then those of Dory2.0-4B")?
+    for (k, n) in [(2048u64, 2048u64), (2048, 6144)] { matrix(s, mut all, .Q8_0, k, n, small, false, runs)? }
+    matrix(s, mut all, .Q8_0, 4096, 4096, odd, false, runs)?
+    for (k, n) in [(3072u64, 512u64), (3072, 1024), (3072, 1536), (3072, 3072), (3072, 9216), (3072, 12288), (12288, 3072)] {
+        matrix(s, mut all, .Q8_0, k, n, small, false, runs)?
+    }
+    hmx_probe.say("")?
+    hmx_probe.say("== Q4_K: the matrices of a Llama 7B")?
+    matrix(s, mut all, .Q4_K, 4096, 4096, odd, false, runs)?
+    for (k, n) in [(4096u64, 11008u64), (11008, 4096)] { matrix(s, mut all, .Q4_K, k, n, big, false, runs)? }
+
+    hmx_probe.say("")?
+    hmx_probe.say("== projected prefill, if the big matrices were all the work: no norms, attention, rotations or logits")?
+    report(all, .Puli, "Loyal-Puli-1.5-30B, 52 layers, 8 ternary matrices each"
+        [Use { k: 6656, n: 4096, times: 104 }, Use { k: 6656, n: 256, times: 104 }, Use { k: 4096, n: 6656, times: 52 }
+            Use { k: 6656, n: 19968, times: 104 }, Use { k: 19968, n: 6656, times: 52 }]
+        [16, 32, 64, 128], "CPU measured end to end: 17 tok/s")?
+    for (loops, cpu) in [(1u64, "73 to 90"), (4, "29 to 35")] {
+        let (g, a, p) = (GDP_ONCE + loops * GDP_LOOPED, ATTENTION_ONCE + loops * ATTENTION_LOOPED, MLP_ONCE + loops * MLP_LOOPED)
+        report(all, .Q8_0, "Dory2.0-4B Q8_0, $loops loops, without the rank-256 and smaller matrices"
+            [Use { k: 3072, n: 9216, times: g }, Use { k: 3072, n: 1536, times: g }, Use { k: 3072, n: 512, times: g }
+                Use { k: 3072, n: 3072, times: 2 * g + 2 * a }, Use { k: 3072, n: 1024, times: 2 * a }
+                Use { k: 3072, n: 12288, times: p }, Use { k: 12288, n: 3072, times: p }]
+            [5, 16, 32, 64, 128], "CPU measured end to end: $cpu tok/s")?
+    }
+    report(all, .Q4_K, "Llama 7B Q4_K, 32 layers"
+        [Use { k: 4096, n: 4096, times: 128 }, Use { k: 4096, n: 11008, times: 64 }, Use { k: 11008, n: 4096, times: 32 }]
+        [16, 32, 64, 128], "no CPU figure measured here")?
+}
+
+// ---- Tests -----------------------------------------------------------------------------------
+
+test "small fp16 scales have the value asked for" {
+    assert half_value(small_half(14, 0).to_u64()) == 1.0 / 16384.0
+    assert half_value(small_half(15, 512).to_u64()) == 1.5 / 32768.0
+    assert half_value(small_half(9, 1).to_u64()) == (1.0 + 1.0 / 1024.0) / 512.0
+    assert half_value(0x8001) == -1.0 / 16777216.0
+}
+
+test "Puli scales are powers of the 24th root of two" {
+    let t = puli_scales()
+    assert std.f64.abs(t[128] - 1.0) < 1e-12 && std.f64.abs(t[152] - 2.0) < 1e-12 && std.f64.abs(t[0] * 40.317_473_596_635_9 - 1.0) < 1e-10
+}
+
+test "samples are distinct rows from first to last" {
+    let l = Load { f: .Q8_0, k: 32, n: 1000, tokens: 1 }
+    assert l.sample(0) == 0 && l.sample(l.samples() - 1) == 999
+    for i in 1..l.samples() { assert l.sample(i) > l.sample(i - 1) }
+}
+
+test "the Puli blob is the layout of dsp/ABI.md" {
+    let l = Load { f: .Puli, k: 128, n: 3, tokens: 1 }
+    assert l.gains_at() == 256 && l.scales_at() == 512 && l.rows_at() == 768 && l.w_bytes() == 780
+}

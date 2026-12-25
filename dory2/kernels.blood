@@ -366,17 +366,245 @@ priv fn Weight.dots(w: Weight, mut out: [f32], first: u64, acts: [ActBuf], x: [f
     }
 }
 
+// --- Weights at an address ---------------------------------------------------------------------
+
+/// Rows of a `Q8_0` group that lie end to end from the address `at` on, wherever that is: in the mapped file or in
+/// memory shared with a device. Rows count through the whole group. Whoever makes one answers for the address.
+@derive(Copy)
+pub struct Span {
+    pub first: u64
+    pub last: u64
+    pub at: u64
+}
+
+/// Rows that go through all the vectors before the next ones do, few enough for a core's cache. The vectors go four
+/// at a time, so that these stay in the first level.
+const TILE: u64 = 8
+
+/// One call of [[dory2_tile]].
+@repr(C) @derive(Copy)
+pub struct Tile {
+    /// The address of the first row's weights, and the bytes from row to row.
+    at: u64
+    each: u64
+    rows: u64
+    blocks: u64
+    /// Vectors: 4 or 1.
+    vectors: u64
+    /// Outputs from row to row.
+    stride: u64
+}
+
+/// The products of some rows and vectors. Blood lets a task read raw memory only in a C callback, which this is.
+@c_fn("dory2_tile") @overflow(wrap)
+fn dory2_tile(tile: u64, out: u64, q0: u64, z0: u64, q1: u64, z1: u64, q2: u64, z2: u64, q3: u64, z3: u64) {
+    provide { std.Unsafe } {
+        let from: std.ffi.Ptr<Tile> = std.ffi.Ptr.from_raw(tile)
+        let t = from.read()
+        for r in 0..t.rows {
+            let row = t.at + r * t.each
+            let to: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(out + r * t.stride * 4)
+            if t.vectors == 1 {
+                to.write(dot_at(row, t.blocks, q0, z0))
+            } else {
+                let y = dot_x4_at(row, t.blocks, q0, z0, q1, z1, q2, z2, q3, z3)
+                for i in 0..4u64 { to.write_at(i, y[i]) }
+            }
+        }
+    }
+}
+
+/// Where [[dory2_tile]] is.
+pub extern service Symbols {
+    @c_symbol("dory2_tile")
+    fn tile() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> ()>;
+}
+
+/// Calls it. `f` is its address.
+pub shareable extern service KernelAbi {
+    @indirect
+    fn tile(f: u64, t: Tile, @ptr mut out: [f32], @ptr q0: [u8], @ptr z0: [f32], @ptr q1: [u8], @ptr z1: [f32], @ptr q2: [u8], @ptr z2: [f32], @ptr q3: [u8], @ptr z3: [f32]);
+}
+
+/// [[KernelAbi]] for layers made after `main`, which can't have a service of calls through pointers.
+pub shareable service Kernel {
+    fn tile(f: u64, t: Tile, mut out: [f32], q0: [u8], z0: [f32], q1: [u8], z1: [f32], q2: [u8], z2: [f32], q3: [u8], z3: [f32]);
+}
+
+pub layer Kernel.Live: Kernel needs { KernelAbi } {
+    fn tile(f: u64, t: Tile, mut out: [f32], q0: [u8], z0: [f32], q1: [u8], z1: [f32], q2: [u8], z2: [f32], q3: [u8], z3: [f32]) { KernelAbi.tile(f, t, mut out, q0, z0, q1, z1, q2, z2, q3, z3) }
+}
+
+/// Sixteen values at an address.
+@inline(always)
+priv fn load_at(at: u64) -> simd<i8, 16> needs { std.Unsafe } {
+    let p: std.ffi.Ptr<simd<i8, 16>> = std.ffi.Ptr.from_raw(at)
+    p.read()
+}
+
+/// The scale at the start of a block, read as the low half of an `f32`. Build with `--lto thin`: without it the compiler
+/// leaves the small standard-library reads in this kernel as calls, and it is ten times slower.
+@inline(always)
+priv fn scale_at(row: u64) -> f32 needs { std.Unsafe } {
+    let p: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(row)
+    std.f16.from_bits((p.read_at(0).to_bits() & 0xffff).to_u16()).to_f32()
+}
+
+/// [[step_x4]] for block `i` of the vector whose values are at `q` and whose scales are at `z`.
+@inline(always) @overflow(wrap)
+priv fn step_at(acc: simd<f32, 4>, lo: simd<i8, 16>, hi: simd<i8, 16>, scale: f32, q: u64, z: u64, i: u64) -> simd<f32, 4> needs { std.Unsafe } {
+    let s = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), lo, load_at(q + i * BLOCK))
+    let zs: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(z)
+    std.simd.f32x4.fma(std.simd.i8x16.sdot(s, hi, load_at(q + i * BLOCK + 16)).to_f32(), std.simd.f32x4.splat(scale * zs.read_at(i)), acc)
+}
+
+/// [[dot_q8]], to the bit.
+@inline(always) @overflow(wrap)
+priv fn dot_at(row: u64, blocks: u64, q: u64, z: u64) -> f32 needs { std.Unsafe } {
+    let s = std.simd.f32x4.splat(0.0)
+    for i in 0..blocks { s = step_at(s, load_at(row + i * Q8 + 2), load_at(row + i * Q8 + 18), scale_at(row + i * Q8), q, z, i) }
+    sum4(s)
+}
+
+/// [[dot_q8_x4]], to the bit.
+@inline(always) @overflow(wrap)
+priv fn dot_x4_at(row: u64, blocks: u64, q0: u64, z0: u64, q1: u64, z1: u64, q2: u64, z2: u64, q3: u64, z3: u64) -> [f32; 4] needs { std.Unsafe } {
+    let s0 = std.simd.f32x4.splat(0.0)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    for i in 0..blocks {
+        let scale = scale_at(row + i * Q8)
+        let lo = load_at(row + i * Q8 + 2)
+        let hi = load_at(row + i * Q8 + 18)
+        s0 = step_at(s0, lo, hi, scale, q0, z0, i)
+        s1 = step_at(s1, lo, hi, scale, q1, z1, i)
+        s2 = step_at(s2, lo, hi, scale, q2, z2, i)
+        s3 = step_at(s3, lo, hi, scale, q3, z3, i)
+    }
+    [sum4(s0), sum4(s1), sum4(s2), sum4(s3)]
+}
+
+/// [[mul_rows]] with the same bits for a `Q8_0` group whose weights are read from `spans`, which must cover the rows.
+/// `kernel` is [[Symbols.tile]].
+@overflow(wrap)
+pub fn mul_spans(kernel: u64, mut out: [f32], ws: [Weight], spans: [Span], x: [f32], n: u64, mut s: Scratch, first: u64, last: u64) needs { Kernel, std.tasks.Tasks }
+    requires n > 0 && ws.len() > 0 && first < last
+{
+    let blocks = x.len() / n / BLOCK
+    let total = last - first
+    let acts = s.acts.view_of()
+    let chunk = chunk_rows(total, total * blocks * Q8 * n)
+    if n == 1 {
+        std.tasks.par_for_chunks_mut(mut out[first..last], chunk) { c, mut part => fill_spans(kernel, mut part, spans, first + c * chunk, acts, blocks, 1) }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut s.rows[first * n..last * n], chunk * n) { c, mut part => fill_spans(kernel, mut part, spans, first + c * chunk, acts, blocks, n) }
+    turn(mut out, ws, s.rows, n, first, last)
+}
+
+/// [[fill_rows]] from `spans`.
+@overflow(wrap)
+priv fn fill_spans(kernel: u64, mut out: [f32], spans: [Span], first: u64, acts: [ActBuf], blocks: u64, n: u64) needs { Kernel } {
+    let each = blocks * Q8
+    let end = first + out.len() / n
+    for s in spans {
+        let low = std.num.max(s.first, first)
+        let high = std.num.min(s.last, end)
+        while low < high {
+            let some = std.num.min(TILE, high - low)
+            let at = s.at + (low - s.first) * each
+            let to = (low - first) * n
+            let t: u64 = 0
+            while t < n {
+                let four = t + 4 <= n
+                let step: u64 = if four { 1 } else { 0 }
+                let (a, b, c, d): (view ActBuf, view ActBuf, view ActBuf, view ActBuf) = (acts[t], acts[t + step], acts[t + 2 * step], acts[t + 3 * step])
+                let tile = Tile { at, each, rows: some, blocks, vectors: if four { 4 } else { 1 }, stride: n }
+                Kernel.tile(kernel, tile, mut out[to + t..to + some * n], a.q, a.scale, b.q, b.scale, c.q, c.scale, d.q, d.scale)
+                t += if four { 4 } else { 1 }
+            }
+            low += some
+        }
+    }
+}
+
+/// Whether reading weights by address gives the bits that reading them as slices does, with a row range that starts and
+/// ends inside a span, for one vector and for several.
+pub fn spans_exact(kernel: u64) -> bool needs { Kernel, dory2.memory.Win32, std.tasks.Tasks } {
+    let seed: u64 = 9
+    let cols: u64 = 1536
+    let (a, b) = (random_matrix(.Q8_0, 40, cols, 1.0, mut seed), random_matrix(.Q8_0, 24, cols, 1.0, mut seed))
+    let ws = [Weight { form: .Q8_0, rows: 40, cols, data: a.view_of() }, Weight { form: .Q8_0, rows: 24, cols, data: b.view_of() }]
+    let (p, q) = (dory2.memory.address(a), dory2.memory.address(b))
+    let each = ws[0].form.row_bytes(cols)
+    let spans = [Span { first: 0, last: 17, at: p }, Span { first: 17, last: 40, at: p + 17 * each }, Span { first: 40, last: 64, at: q }]
+    for n in [1u64, 5, 16] {
+        let x = random_floats(mut seed, n * cols, 1.0)
+        let s = Scratch.new(n, cols, 64)
+        let want: Vec<f32> = Vec.filled(n * 64, 0.0)
+        let got = want.clone()
+        s.quantize(x, n)
+        mul_rows(mut want, ws, x, n, mut s, 5, 61)
+        mul_spans(kernel, mut got, ws, spans, x, n, mut s, 5, 61)
+        for i in 0..want.len() { if want[i].to_bits() != got[i].to_bits() { return false } }
+    }
+    true
+}
+
 // --- Threaded products -------------------------------------------------------------------------
 
 /// Working memory for [[mul]], allocated once.
 pub struct Scratch {
     acts: Vec<ActBuf>
     rows: Vec<f32>
+    /// The vectors as the GPU reads them, once [[Scratch.pack]] has run.
+    pub packed: Vec<u32>
+}
+
+/// 32-bit words that [[Scratch.pack]] makes of 64 values.
+const PACKED_PAIR: u64 = 19
+
+/// Words of one packed vector: a multiple of 64 bytes, for the GPU to bind any of them.
+pub fn packed_words(cols: u64) -> u64 { (cols / 64 * PACKED_PAIR + 15) / 16 * 16 }
+
+/// Quantizes the `n` vectors in `x`.
+@overflow(wrap)
+pub fn Scratch.quantize(mut s: Scratch, x: [f32], n: u64) needs { std.tasks.Tasks } {
+    let cols = x.len() / n
+    std.tasks.par_for_chunks_mut(mut s.acts[0..n], if n < 4 { n } else { 1 }) { c, mut part =>
+        for i in 0..part.len() { part[i].fill(x[(c + i) * cols..(c + i + 1) * cols]) }
+    }
+}
+
+/// Writes the first `n` quantized vectors, of `cols` values each, to `s.packed`. Every 64 values lie as they would in
+/// two `Q8_0` blocks, with zeros in the place of the scales, so that each word meets its word of weights; the two
+/// scales follow as `f32`.
+@overflow(wrap)
+pub fn Scratch.pack(mut s: Scratch, cols: u64, n: u64) needs { std.tasks.Tasks } requires cols % 64 == 0 {
+    let each = packed_words(cols)
+    let acts = s.acts.view_of()
+    std.tasks.par_for_chunks_mut(mut s.packed[0..n * each], if n < 4 { n * each } else { each }) { c, mut part =>
+        for t in 0..part.len() / each {
+            for p in 0..cols / 64 { pack_pair(mut part[t * each + p * PACKED_PAIR..t * each + (p + 1) * PACKED_PAIR], acts[c + t], p) }
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn pack_pair(mut out: [u32], a: ActBuf, p: u64) requires out.len() == 19 {
+    let q = a.q[p * 64..p * 64 + 64]
+    out[0] = std.bytes.load_u16_le(q, 0).to_u32() << 16
+    for i in 1..8u64 { out[i] = std.bytes.load_u32_le(q, 4 * i - 2) }
+    out[8] = std.bytes.load_u16_le(q, 30).to_u32()
+    for i in 0..8u64 { out[9 + i] = std.bytes.load_u32_le(q, 32 + 4 * i) }
+    out[17] = a.scale[2 * p].to_bits()
+    out[18] = a.scale[2 * p + 1].to_bits()
 }
 
 /// Room for `n` activations of `cols` values, against matrices with `rows` rows in all.
 pub fn Scratch.new(n: u64, cols: u64, rows: u64) -> Scratch {
-    Scratch { acts: Vec.from_fn(n) { _ => ActBuf.new(cols) }, rows: if n > 1 { Vec.filled(n * rows, 0.0) } else { [] } }
+    Scratch { acts: Vec.from_fn(n) { _ => ActBuf.new(cols) }, rows: if n > 1 { Vec.filled(n * rows, 0.0) } else { [] }, packed: Vec.filled(n * packed_words(cols), 0) }
 }
 
 /// Chunks per worker. More than one lets fast threads take work from slow ones.
@@ -386,33 +614,52 @@ const PAR_MIN: u64 = 1 << 17
 
 /// Multiplies each matrix of `ws` by the same `n` vectors in `x`, on the task pool. The matrices
 /// share a column count. Their outputs follow one another in `out`, each as `[n, rows]`.
-@overflow(wrap)
 pub fn mul(mut out: [f32], ws: [Weight], x: [f32], n: u64, mut s: Scratch) needs { std.tasks.Tasks } requires n > 0 && ws.len() > 0 {
-    let cols = x.len() / n
     let total: u64 = 0
-    let bytes: u64 = 0
-    for w in ws {
-        total += w.rows
-        bytes += w.data.len()
-    }
-    std.tasks.par_for_chunks_mut(mut s.acts[0..n], if n < 4 { n } else { 1 }) { c, mut part =>
-        for i in 0..part.len() { part[i].fill(x[(c + i) * cols..(c + i + 1) * cols]) }
-    }
+    for w in ws { total += w.rows }
+    s.quantize(x, n)
+    mul_rows(mut out, ws, x, n, mut s, 0, total)
+}
+
+/// [[mul]] for rows `first..last` alone, counted through all of `ws`, after [[Scratch.quantize]]. It leaves the other
+/// outputs as they are.
+@overflow(wrap)
+pub fn mul_rows(mut out: [f32], ws: [Weight], x: [f32], n: u64, mut s: Scratch, first: u64, last: u64) needs { std.tasks.Tasks }
+    requires n > 0 && ws.len() > 0 && first < last
+{
+    let cols = x.len() / n
+    let total = last - first
     let acts = s.acts.view_of()
-    let chunk = if bytes * n < PAR_MIN { total } else { std.num.max(total / (std.tasks.Tasks.width() * PAR_SPLIT), 1) }
+    let chunk = chunk_rows(total, total * ws[0].form.row_bytes(cols) * n)
     if n == 1 {
-        std.tasks.par_for_chunks_mut(mut out[0..total], chunk) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, x, 1) }
+        std.tasks.par_for_chunks_mut(mut out[first..last], chunk) { c, mut part => fill_rows(mut part, ws, first + c * chunk, acts, x, 1) }
         return
     }
-    std.tasks.par_for_chunks_mut(mut s.rows[0..total * n], chunk * n) { c, mut part => fill_rows(mut part, ws, c * chunk, acts, x, n) }
+    std.tasks.par_for_chunks_mut(mut s.rows[first * n..last * n], chunk * n) { c, mut part => fill_rows(mut part, ws, first + c * chunk, acts, x, n) }
+    turn(mut out, ws, s.rows, n, first, last)
+}
+
+/// Rows per task, for `total` rows and `bytes` of weights read.
+priv fn chunk_rows(total: u64, bytes: u64) -> u64 needs { std.tasks.Tasks } {
+    if bytes < PAR_MIN { total } else { std.num.max(total / (std.tasks.Tasks.width() * PAR_SPLIT), 1) }
+}
+
+/// Moves the products of rows `first..last` from `rows`, where each row's `n` values lie together, to `out`, where each
+/// matrix has one row per vector.
+@overflow(wrap)
+priv fn turn(mut out: [f32], ws: [Weight], rows: [f32], n: u64, first: u64, last: u64) needs { std.tasks.Tasks } {
     // From one row per output to one row per token.
     let from: u64 = 0
+    let all = rows
     for w in ws {
         let rows = w.rows
-        let src = s.rows[from * n..(from + rows) * n]
-        std.tasks.par_for_chunks_mut(mut out[from * n..(from + rows) * n], if n * rows < 16384 { n * rows } else { rows }) { c, mut part =>
-            for i in 0..part.len() / rows {
-                for r in 0..rows { part[i * rows + r] = src[r * n + c + i] }
+        let (low, high) = (std.num.clamp(first, from, from + rows) - from, std.num.clamp(last, from, from + rows) - from)
+        if low < high {
+            let src = all[from * n..(from + rows) * n]
+            std.tasks.par_for_chunks_mut(mut out[from * n..(from + rows) * n], if n * rows < 16384 { n * rows } else { rows }) { c, mut part =>
+                for i in 0..part.len() / rows {
+                    for r in low..high { part[i * rows + r] = src[r * n + c + i] }
+                }
             }
         }
         from += rows
@@ -502,6 +749,12 @@ pub fn mul_error(form: Form, rows: u64, cols: u64, n: u64) -> f64 needs { std.ta
     let out: Vec<f32> = Vec.filled((rows + 7) * n, 0.0)
     let s = Scratch.new(n, cols, rows + 7)
     mul(mut out, ws, x, n, mut s)
+    rms_error(out, ws, x, n)
+}
+
+/// The root-mean-square error of `out`, laid out as by [[mul]], against `f64`, relative to the right values.
+pub fn rms_error(out: [f32], ws: [Weight], x: [f32], n: u64) -> f64 {
+    let cols = x.len() / n
     let at: u64 = 0
     let off: f64 = 0.0
     let size: f64 = 0.0
@@ -591,6 +844,10 @@ test "the integer kernels are exact" {
     assert check_exact(.Q8_0)
     assert check_exact(.Q4_0)
     assert check_exact(.Q4_K)
+}
+
+test "weights read by address give the same bits" {
+    provide { std.tasks.PoolTasks, dory2.memory.Win32, Symbols, std.Unsafe } { provide { KernelAbi, Kernel.Live } { assert spans_exact(Symbols.tile().raw()) } }
 }
 
 test "products match f64 for every format, singly and in batches" {

@@ -1,0 +1,388 @@
+/// Generation, with or without speculation.
+///
+/// The model drafts for itself: one loop of its recurrent block is a rough but cheap version of several. So a
+/// second [[dory2.model.State]] over the same weights guesses a few tokens at one loop, and the full loop count
+/// then checks them all in one batch, which reads each weight once however many tokens there are. Guesses
+/// that fail are taken back from both states with [[dory2.model.State.settle]].
+///
+/// The output is what the full loop count alone would give: the same tokens when always taking the likeliest,
+/// and the same distribution when sampling.
+namespace dory2.speculate
+
+/// Most tokens that can be drafted at a time.
+pub const MOST: u64 = 8
+
+@derive(Copy)
+pub struct Settings {
+    /// Tokens to draft at a time, 0 to not speculate.
+    pub drafts: u64 = 0
+    /// Drafting stops early once the chance that all the guesses are right, by the draft's own estimate, falls
+    /// below this. 0 always drafts them all. The last guess is checked in any case, so this doesn't bias
+    /// sampling.
+    pub floor: f64 = 0.0
+}
+
+/// What speculation did, and what the forward passes took.
+@derive(Copy)
+pub struct Stats {
+    pub rounds: u64 = 0
+    pub drafted: u64 = 0
+    pub accepted: u64 = 0
+    /// Rounds by how many guesses they accepted.
+    pub by_length: [u64; 9] = [0; 9]
+    pub draft_ns: u64 = 0
+    pub verify_ns: u64 = 0
+    pub settle_ns: u64 = 0
+    /// Heap allocations in the forward passes and in taking tokens back.
+    pub allocs: u64 = 0
+}
+
+pub struct Talk {
+    pub target: dory2.model.State
+    /// The one that drafts, if any.
+    draft: Vec<dory2.model.State>
+    settings: Settings
+    /// Tokens that the target has taken in and the draft hasn't.
+    lag: Vec<u32>
+    /// The batch to check: the token before the guesses, then those.
+    tokens: Vec<u32>
+    input: Vec<u32>
+    guesses: Vec<dory2.sampler.Dist>
+    truth: dory2.sampler.Dist
+    table: Vec<f64>
+    /// The tokens that the last [[Talk.next]] made.
+    pub out: Vec<u32>
+    pub stats: Stats
+}
+
+pub fn Talk.new(m: dory2.model.Model, loops: u64, context: u64, batch: u64, settings: Settings) -> Talk needs { std.tasks.Tasks }
+    requires settings.drafts <= MOST && settings.drafts < batch
+{
+    let k = settings.drafts
+    let draft: Vec<dory2.model.State> = []
+    // One more than it drafts: after a round that accepts everything, it has the last guess to catch up on.
+    if k > 0 { draft.push(dory2.model.State.with_undo(m, 1, context, batch, .Drafts { depth: k + 1 })) }
+    Talk {
+        target: dory2.model.State.with_undo(m, loops, context, batch, if k > 0 { .Verified { depth: k + 1 } } else { .Nothing })
+        draft: move draft
+        settings
+        lag: Vec.with_capacity(context)
+        tokens: Vec.with_capacity(MOST + 1)
+        input: Vec.with_capacity(MOST + 1)
+        guesses: Vec.from_fn(k) { _ => dory2.sampler.Dist.new(m.config.vocab) }
+        truth: dory2.sampler.Dist.new(m.config.vocab)
+        table: Vec.filled(if k > 0 { m.config.vocab } else { 0 }, 0.0)
+        out: Vec.with_capacity(MOST + 1)
+        stats: Stats {}
+    }
+}
+
+/// Forgets the conversation.
+pub fn Talk.clear(mut t: Talk) {
+    t.target.clear()
+    for d in mut t.draft { d.clear() }
+    t.lag.clear()
+}
+
+/// Bytes of recurrent state, and of attention cache.
+pub fn Talk.memory_size(t: Talk) -> (u64, u64) {
+    let (a, b) = t.target.memory_size()
+    for d in t.draft {
+        let (c, e) = d.memory_size()
+        a += c
+        b += e
+    }
+    (a, b)
+}
+
+/// Takes in tokens that aren't up for debate. The target's logits after them are in `t.target.logits`.
+pub fn Talk.read(mut t: Talk, m: dory2.model.Model, tokens: [u32]) needs { dory2.model.LinearBackend, std.tasks.Tasks }
+    fails { dory2.model.Error, dory2.model.BackendError }
+{
+    dory2.model.forward(mut t.target, m, tokens)?
+    if t.draft.len() == 0 { return }
+    dory2.model.forward(mut t.draft[0], m, t.lag)?
+    t.lag.clear()
+    dory2.model.forward(mut t.draft[0], m, tokens)?
+}
+
+pub fn Talk.speculates(t: Talk) -> bool { t.draft.len() > 0 }
+
+/// What a pass of the target over one token takes: the median of `runs` that are taken back.
+pub fn Talk.plain_step_ns(mut t: Talk, m: dory2.model.Model, token: u32, runs: u64) -> u64 needs { dory2.model.LinearBackend, std.tasks.Tasks }
+    fails { dory2.model.Error, dory2.model.BackendError } requires runs > 0 && t.speculates()
+{
+    if t.target.pos == t.target.context { return 0 }
+    let times: Vec<u64> = []
+    for _ in 0..runs {
+        let start = std.perf.now_ns()
+        dory2.model.verify(mut t.target, m, [token])?
+        times.push(std.perf.now_ns() - start)
+        t.target.settle(m, 0)
+    }
+    times.sort()
+    times[runs / 2]
+}
+
+/// Takes in `last`, the newest token, and leaves one or more new ones in `t.out`, at most `room` of them. All but
+/// the last of those have been taken in too. A token of `stops` is only ever the last.
+pub fn Talk.next(mut t: Talk, m: dory2.model.Model, last: u32, room: u64, how: dory2.sampler.Settings, stops: [u32], mut rng: std.rand.Rng)
+    needs { dory2.model.LinearBackend, std.tasks.Tasks } fails { dory2.model.Error, dory2.model.BackendError } requires room > 0
+{
+    t.out.clear()
+    let left = t.target.context - t.target.pos
+    let most = std.num.min(t.settings.drafts, std.num.min(room, std.num.max(left, 1)) - 1)
+    let allocs = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    if most == 0 {
+        dory2.model.forward(mut t.target, m, [last])?
+        t.stats.verify_ns += std.perf.now_ns() - start
+        t.stats.allocs += std.perf.heap_allocs() - allocs
+        if t.draft.len() > 0 { t.lag.push(last) }
+        t.truth.fill(t.target.logits, how) { x => x }
+        let next = t.truth.pick(mut rng)
+        t.out.push(next)
+        return
+    }
+    t.guess(m, last, most, how, stops, mut rng)?
+    let guesses = t.tokens.len() - 1
+    let drafted = std.perf.now_ns()
+    dory2.model.verify(mut t.target, m, t.tokens)?
+    let verified = std.perf.now_ns()
+    let checked = std.perf.heap_allocs()
+    // How many tokens of the batch are right, and whether that ended at a wrong guess.
+    let keep: u64 = 1
+    let settled = false
+    let right: u64 = 0
+    while !settled && keep <= guesses {
+        let guess = t.tokens[keep]
+        let logits = t.target.rows[(keep - 1) * m.config.vocab..keep * m.config.vocab]
+        let better = if how.temperature <= 0.0 {
+            let best = dory2.sampler.best(logits)
+            if best == guess { Option<u32>.None } else { Option.Some(best) }
+        } else {
+            t.truth.fill(logits, how) { x => x }
+            dory2.sampler.replace(t.truth, t.guesses[keep - 1], guess, mut t.table, mut rng)
+        }
+        t.out.push(better ?? guess)
+        if better.is_none() { right += 1 }
+        settled = better.is_some() || among(stops, guess)
+        if !settled { keep += 1 }
+    }
+    if !settled {
+        t.truth.fill(t.target.rows[guesses * m.config.vocab..keep * m.config.vocab], how) { x => x }
+        let next = t.truth.pick(mut rng)
+        t.out.push(next)
+    }
+    let judged = std.perf.now_ns()
+    let before = std.perf.heap_allocs()
+    t.target.settle(m, keep)
+    // The draft hasn't seen the last guess.
+    t.draft[0].settle(m, t.lag.len() + std.num.min(keep, guesses))
+    t.lag.clear()
+    if keep > guesses { t.lag.push(t.tokens[guesses]) }
+    t.stats.rounds += 1
+    t.stats.drafted += guesses
+    t.stats.accepted += right
+    t.stats.by_length[right] += 1
+    t.stats.draft_ns += drafted - start
+    t.stats.verify_ns += verified - drafted
+    t.stats.settle_ns += std.perf.now_ns() - judged
+    t.stats.allocs += checked - allocs + (std.perf.heap_allocs() - before)
+}
+
+priv fn among(ids: [u32], id: u32) -> bool {
+    for x in ids { if x == id { return true } }
+    false
+}
+
+/// Leaves `last` and one to `most` guesses in `t.tokens`.
+priv fn Talk.guess(mut t: Talk, m: dory2.model.Model, last: u32, most: u64, how: dory2.sampler.Settings, stops: [u32], mut rng: std.rand.Rng)
+    needs { dory2.model.LinearBackend, std.tasks.Tasks } fails { dory2.model.Error, dory2.model.BackendError }
+{
+    if t.lag.len() > 1 {
+        dory2.model.forward(mut t.draft[0], m, t.lag)?
+        t.lag.clear()
+    }
+    t.tokens.clear()
+    t.tokens.push(last)
+    t.input.clear()
+    for x in t.lag { t.input.push(x) }
+    t.input.push(last)
+    let sure: f64 = 1.0
+    loop {
+        dory2.model.draft(mut t.draft[0], m, t.input)?
+        let i = t.tokens.len() - 1
+        t.guesses[i].fill(t.draft[0].logits, how) { x => x }
+        let guess = t.guesses[i].pick(mut rng)
+        t.tokens.push(guess)
+        if i + 1 == most || among(stops, guess) { return }
+        if t.settings.floor > 0.0 {
+            sure *= dory2.sampler.share(t.draft[0].logits, guess).to_f64()
+            if sure < t.settings.floor { return }
+        }
+        t.input.clear()
+        t.input.push(guess)
+    }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+const PROMPT: [u32; 5] = [1, 5, 9, 47, 2]
+
+/// `count` tokens after `prompt`.
+priv fn written(mut t: Talk, m: dory2.model.Model, prompt: [u32], count: u64, how: dory2.sampler.Settings, stops: [u32], seed: u64) -> Vec<u32>
+    needs { dory2.model.LinearBackend, std.tasks.Tasks } fails { dory2.model.Error, dory2.model.BackendError }
+{
+    let rng = std.rand.seeded(seed)
+    t.read(m, prompt)?
+    let out: Vec<u32> = [dory2.sampler.draw(t.target.logits, how, mut rng) { x => x }]
+    while out.len() < count && !among(stops, out[out.len() - 1]) {
+        t.next(m, out[out.len() - 1], count - out.len(), how, stops, mut rng)?
+        for x in t.out { out.push(x) }
+    }
+    out
+}
+
+/// What the greedy checks found.
+@derive(Copy)
+pub struct Found {
+    /// Runs whose tokens or states differ from plain generation's.
+    pub wrong: u64 = 0
+    pub drafted: u64 = 0
+    pub accepted: u64 = 0
+    pub allocs: u64 = 0
+}
+
+/// Greedy speculation against plain greedy generation of `count` tokens on the tiny model, with and without a
+/// floor: the tokens and then every bit of both states must agree.
+pub fn greedy_check(form: dory2.kernels.Form, alpha: f32, loop_counts: [u64], lengths: [u64], count: u64) -> Found needs { std.tasks.Tasks, dory2.model.LinearBackend }
+    fails { dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    let d = dory2.model.tiny_file_with(form, .Some(alpha))
+    greedy_runs(dory2.model.Model.load(dory2.gguf_mmap.parse(d)?, d)?, PROMPT, 12, loop_counts, lengths, count)?
+}
+
+/// [[greedy_check]] for a given model, after a given prompt read in batches of up to `batch`.
+pub fn greedy_runs(m: dory2.model.Model, prompt: [u32], batch: u64, loop_counts: [u64], lengths: [u64], count: u64) -> Found needs { std.tasks.Tasks, dory2.model.LinearBackend }
+    fails { dory2.model.Error, dory2.model.BackendError }
+{
+    let greedy = dory2.sampler.Settings {}
+    let found = Found {}
+    for loops in loop_counts {
+        let plain = Talk.new(m, loops, 64, batch, Settings {})
+        let want = written(mut plain, m, prompt, count, greedy, [], 1)?
+        for k in lengths {
+            for floor in [0.0f64, 0.05] {
+                let t = Talk.new(m, loops, 64, batch, Settings { drafts: k, floor })
+                if written(mut t, m, prompt, count, greedy, [], 1)? != want || !t.target.same(plain.target, m) || !t.draft_follows(m, prompt, want)? { found.wrong += 1 }
+                // The same once more after a reset.
+                t.clear()
+                if written(mut t, m, prompt, count, greedy, [], 1)? != want { found.wrong += 1 }
+                found.drafted += t.stats.drafted
+                found.accepted += t.stats.accepted
+                found.allocs += t.stats.allocs
+            }
+        }
+    }
+    found
+}
+
+/// Whether the drafting state is exactly where a fresh one that reads the same tokens would be.
+priv fn Talk.draft_follows(mut t: Talk, m: dory2.model.Model, prompt: [u32], made: [u32]) -> bool
+    needs { dory2.model.LinearBackend, std.tasks.Tasks } fails { dory2.model.Error, dory2.model.BackendError }
+{
+    let fresh = dory2.model.State.new(m, 1, t.target.context, t.target.batch)
+    dory2.model.forward(mut fresh, m, prompt)?
+    for x in made[0..made.len() - 1 - t.lag.len()] { dory2.model.forward(mut fresh, m, [x])? }
+    fresh.same(t.draft[0], m)
+}
+
+/// Batches taken in with [[dory2.model.verify]] and cut back to every possible length, against a state that only
+/// saw what stayed. Counts the runs that differ in any bit, now or a token later.
+pub fn rollback_check(form: dory2.kernels.Form) -> u64 needs { std.tasks.Tasks, dory2.model.LinearBackend }
+    fails { dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    let d = dory2.model.tiny_file(form)
+    let m = dory2.model.Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    let tokens = dory2.model.TOKENS
+    let wrong: u64 = 0
+    for keep in 0..6u64 {
+        let s = dory2.model.State.with_undo(m, 4, 16, 8, .Verified { depth: 5 })
+        let plain = dory2.model.State.new(m, 4, 16, 8)
+        dory2.model.forward(mut s, m, tokens[0..2])?
+        dory2.model.forward(mut plain, m, tokens[0..2])?
+        dory2.model.verify(mut s, m, tokens[2..7])?
+        s.settle(m, keep)
+        for i in 0..keep {
+            dory2.model.forward(mut plain, m, tokens[2 + i..3 + i])?
+            let row = s.rows[i * m.config.vocab..(i + 1) * m.config.vocab]
+            if dory2.model.spread(plain.logits, row) != 0.0 { wrong += 1 }
+        }
+        if !s.same(plain, m) { wrong += 1 }
+        dory2.model.forward(mut s, m, tokens[8..9])?
+        dory2.model.forward(mut plain, m, tokens[8..9])?
+        if !s.same(plain, m) || dory2.model.spread(plain.logits, s.logits) != 0.0 { wrong += 1 }
+    }
+    wrong
+}
+
+/// The largest difference between how often sampling with and without speculation gives a token as the third
+/// after the prompt. That one depends on two before it, so errors in either step would show.
+pub fn sampling_gap(runs: u64) -> f64 needs { std.tasks.Tasks, dory2.model.LinearBackend }
+    fails { dory2.gguf_mmap.Error, dory2.model.Error, dory2.model.BackendError }
+{
+    let d = dory2.model.tiny_file(.Q8_0)
+    let m = dory2.model.Model.load(dory2.gguf_mmap.parse(d)?, d)?
+    let how = dory2.sampler.Settings { temperature: 1.5, top_p: 0.9, top_k: 6 }
+    let counts: [[f64; 48]; 2] = [[0.0; 48]; 2]
+    for i in 0..2u64 {
+        let t = Talk.new(m, 3, 16, 8, Settings { drafts: 2 * i })
+        for run in 0..runs {
+            t.clear()
+            let made = written(mut t, m, PROMPT, 3, how, [], 1000 * i + run)?
+            counts[i][made[2].to_u64()] += 1.0 / runs.to_f64()
+        }
+    }
+    let worst: f64 = 0.0
+    for t in 0..48u64 { worst = std.f64.max(worst, (counts[0][t] - counts[1][t]).abs()) }
+    worst
+}
+
+test "taking tokens back restores every bit" {
+    provide { std.tasks.PoolTasks, dory2.model.LinearBackend.CpuPool } { assert rollback_check(.Q8_0)? == 0 }
+}
+
+// `--self-test` runs these over many more cases.
+test "greedy speculation gives the same tokens and leaves the same states at two loops" {
+    provide { std.tasks.PoolTasks, dory2.model.LinearBackend.CpuPool } {
+        let f = greedy_check(.Q8_0, -1.0, [2], [1, 4], 14)?
+        assert f.wrong == 0
+        // Both outcomes must have happened for this to mean anything.
+        assert f.accepted > 0 && f.accepted < f.drafted && f.allocs == 0
+    }
+}
+
+test "greedy speculation gives the same tokens and leaves the same states at four loops" {
+    provide { std.tasks.PoolTasks, dory2.model.LinearBackend.CpuPool } { assert greedy_check(.Q8_0, -2.5, [4], [3, 8], 14)?.wrong == 0 }
+}
+
+test "sampling with speculation keeps the distribution" {
+    provide { std.tasks.PoolTasks, dory2.model.LinearBackend.CpuPool } { assert sampling_gap(300)? < 0.14 }
+}
+
+test "a stop token ends a round, and what follows it is taken back" {
+    provide { std.tasks.PoolTasks, dory2.model.LinearBackend.CpuPool } {
+        let d = dory2.model.tiny_file(.Q8_0)
+        let m = dory2.model.Model.load(dory2.gguf_mmap.parse(d)?, d)?
+        let greedy = dory2.sampler.Settings {}
+        let plain = Talk.new(m, 2, 64, 12, Settings {})
+        let all = written(mut plain, m, PROMPT, 12, greedy, [], 1)?
+        for stop in all {
+            plain.clear()
+            let t = Talk.new(m, 2, 64, 12, Settings { drafts: 4 })
+            assert written(mut t, m, PROMPT, 12, greedy, [stop], 1)? == written(mut plain, m, PROMPT, 12, greedy, [stop], 1)?
+            assert t.target.same(plain.target, m)
+        }
+    }
+}

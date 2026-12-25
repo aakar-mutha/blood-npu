@@ -1,0 +1,550 @@
+/// The large matrix products on the Adreno GPU.
+///
+/// [[Gpu.plan]] copies each matrix whose format the shaders know into memory the GPU shares with the CPU,
+/// rearranged as [[gguf_runner.spirv.unit_words]] says, and drops it from this process's view of the file, so that no
+/// weight is resident twice. Matrices of other formats, and groups too small to be worth a submission, stay on the
+/// CPU. When a group has both kinds, the two processors work at the same time.
+///
+/// Vectors are rounded to 8 bits just as for the CPU's kernels, and blocks are summed in another order, so the two agree
+/// to about the precision of `f32`, not to the bit.
+namespace gguf_runner.gpu
+
+/// The most vectors in one product.
+pub const BATCH: u64 = 32
+/// Groups with fewer bytes of weights stay on the CPU: starting the GPU and waiting for it costs more than they do.
+pub const LEAST: u64 = 1 << 20
+/// Vector counts that work is recorded for. Others use the next larger one.
+const COUNTS: [u64; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32]
+/// Weights per dispatch are limited so that they fit Adreno's 128 MiB binding.
+const BINDING: u64 = 1 << 27
+/// Rows per workgroup.
+const ROWS: u32 = 2
+/// The most vectors in one dispatch.
+const MOST: u64 = 4
+/// Words that vectors and outputs are padded to. No device asks for a coarser binding offset than 256 bytes.
+const PAD: u64 = 64
+/// Bytes of weights rearranged at a time.
+const STAGE: u64 = 1 << 23
+
+const RELAXED: std.sync.Ordering = std.sync.Ordering.Relaxed
+
+const FORMS: [gguf_runner.quant.Form; 5] = [.Q8_0, .Q4_0, .Q4_K, .Q5_K, .Q6_K]
+
+priv fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+// --- The parts ---------------------------------------------------------------------------------
+
+/// Matrices that are multiplied by the same vectors.
+struct Group {
+    cols: u64
+    /// Which of them the GPU has.
+    on: Vec<bool>
+    /// Whether any of those takes vectors with a scale per 32, or per 256.
+    small: bool
+    big: bool
+    /// Rows of the GPU's matrices, each padded.
+    strides: u64
+    programs: [Option<gguf_runner.vulkan.Program>; 10]
+}
+
+/// All that a product needs. It owns no device, so a layer may borrow it.
+pub struct Work {
+    launcher: gguf_runner.vulkan.Launcher
+    /// The shared buffer: vectors with a scale per 32, those with one per 256, then the outputs.
+    io: u64
+    big_at: u64
+    y_at: u64
+    groups: Vec<Group>
+    /// Groups by the address of their first weight.
+    index: Map<u64, u64>
+    products: std.sync.Atomic<u64>
+    total_ns: std.sync.Atomic<u64>
+    gpu_ns: std.sync.Atomic<u64>
+}
+
+/// The open device and the products planned on it. `linear`: end it with [[Gpu.close]].
+pub linear struct Gpu {
+    instance: gguf_runner.vulkan.Instance
+    context: gguf_runner.vulkan.GpuContext
+    /// For 1 to [[MOST]] vectors of each format in [[FORMS]] that was asked for.
+    kernels: Vec<gguf_runner.vulkan.ComputePipeline>
+    /// Where each format's kernels start.
+    first: [Option<u64>; 5]
+    io: gguf_runner.vulkan.GpuBuffer
+    y_bytes: u64
+    buffers: Vec<gguf_runner.vulkan.GpuBuffer>
+    least: u64
+    /// Bytes of weights the GPU was given.
+    pub bytes: u64
+    pub work: Work
+}
+
+/// The vendor's own driver: Microsoft's Direct3D 12 layer lists the same GPU a second time.
+priv fn find(i: gguf_runner.vulkan.Instance) -> Option<u64> needs { gguf_runner.vulkan.Vk, std.Unsafe } fails { gguf_runner.vulkan.Error } {
+    for device in i.devices()? {
+        let info = i.describe(device)?
+        if info.is_qualcomm() && info.integer_dot && info.subgroup_pinning { return .Some(device) }
+    }
+    .None
+}
+
+/// Whether there is a GPU for [[Gpu.open]].
+pub fn present() -> bool needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, std.Unsafe } {
+    try {
+        let instance = gguf_runner.vulkan.Instance.open()?
+        defer gguf_runner.vulkan.Instance.close(move instance)
+        find(instance)?.is_some()
+    } catch { gguf_runner.vulkan.Error { .. } => false }
+}
+
+/// Opens the GPU and compiles the kernels that the matrices of `groups` need. Groups with fewer than `least` bytes for
+/// the GPU will stay on the CPU. With `logits`, the last of several groups will only ever get one vector.
+pub fn Gpu.open(groups: Vec<Vec<gguf_runner.quant.Slot>>, least: u64, logits: bool) -> Gpu
+    needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, std.Unsafe } fails { gguf_runner.vulkan.Error }
+{
+    let (cols, rows, most) = (64u64, 64u64, 64u64)
+    let wanted: [bool; 5] = [false; 5]
+    for i in 0..groups.len() {
+        let all: u64 = 0
+        for w in groups[i] {
+            all += round_up(w.rows, PAD)
+            for f in 0..FORMS.len() { if FORMS[f] == w.form { wanted[f] = true } }
+        }
+        cols = std.num.max(cols, groups[i][0].cols)
+        most = std.num.max(most, all)
+        if !logits || i + 1 < groups.len() || groups.len() == 1 { rows = std.num.max(rows, all) }
+    }
+    let instance = gguf_runner.vulkan.Instance.open()?
+    errdefer gguf_runner.vulkan.Instance.close(move instance)
+    let .Some(device) = find(instance)? else { fail gguf_runner.vulkan.Error { op: "find an Adreno GPU with integer dot products", code: -9 } }
+    let context = gguf_runner.vulkan.GpuContext.open(instance, device)?
+    errdefer gguf_runner.vulkan.GpuContext.close(move context)
+    let first: [Option<u64>; 5] = [.None; 5]
+    let count: u64 = 0
+    for f in 0..FORMS.len() {
+        if wanted[f] {
+            first[f] = .Some(count)
+            count += MOST
+        }
+    }
+    let kernels = open_kernels(context, wanted)?
+    errdefer close_kernels(context, move kernels)
+    let big_at = BATCH * gguf_runner.quant.packed_words(cols) * 4
+    let y_bytes = std.num.max(BATCH * rows, most) * 4
+    let io = context.alloc(2 * big_at + y_bytes)?
+    let work = empty(context.launcher(), io.addr(), big_at)
+    Gpu { instance: move instance, context: move context, kernels: move kernels, first, io: move io, y_bytes, buffers: Vec.new_linear<gguf_runner.vulkan.GpuBuffer>(), least, bytes: 0, work: move work }
+}
+
+priv fn empty(launcher: gguf_runner.vulkan.Launcher, io: u64, big_at: u64) -> Work {
+    Work { launcher, io, big_at, y_at: 2 * big_at, groups: [], index: Map.new(), products: std.sync.Atomic.new(0), total_ns: std.sync.Atomic.new(0), gpu_ns: std.sync.Atomic.new(0) }
+}
+
+/// Hands over the planned products, for a backend that has other parts too. They work until [[Gpu.close]].
+pub fn Gpu.take_work(mut g: Gpu) -> Work {
+    let rest = empty(g.work.launcher, g.work.io, g.work.big_at)
+    std.mem.replace(mut g.work, move rest)
+}
+
+pub fn Gpu.close(move g: Gpu) needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, std.Unsafe } {
+    let Gpu { instance, context, kernels, io, buffers, .. } = g
+    context.free(move io)
+    std.Vec.drain_with(move buffers) { move b => context.free(move b) }
+    close_kernels(context, move kernels)
+    gguf_runner.vulkan.GpuContext.close(move context)
+    gguf_runner.vulkan.Instance.close(move instance)
+}
+
+priv fn open_kernels(c: gguf_runner.vulkan.GpuContext, wanted: [bool]) -> Vec<gguf_runner.vulkan.ComputePipeline> needs { gguf_runner.vulkan.Vk, std.Unsafe } fails { gguf_runner.vulkan.Error } {
+    let out = Vec.new_linear<gguf_runner.vulkan.ComputePipeline>()
+    errdefer close_kernels(c, move out)
+    for f in 0..FORMS.len() {
+        if !wanted[f] { continue }
+        for batch in 1..MOST + 1 {
+            let p = c.pipeline(gguf_runner.spirv.product(FORMS[f], ROWS, batch.to_u32()), 3, gguf_runner.spirv.PUSH_BYTES, gguf_runner.spirv.LOCAL_SIZE)?
+            out.push_linear(move p)
+        }
+    }
+    out
+}
+
+priv fn close_kernels(c: gguf_runner.vulkan.GpuContext, move kernels: Vec<gguf_runner.vulkan.ComputePipeline>) needs { gguf_runner.vulkan.Vk } {
+    std.Vec.drain_with(move kernels) { move p => c.destroy_pipeline(move p) }
+}
+
+pub fn Gpu.name(g: Gpu) -> str { g.context.info.name.clone() }
+
+// --- Placing the weights -----------------------------------------------------------------------
+
+/// Bytes of `w` in the GPU's layout.
+priv fn placed_bytes(w: gguf_runner.quant.Weight) -> u64 { w.rows * gguf_runner.spirv.row_words(w.form, w.cols) * 4 }
+
+/// Whether the GPU can multiply by such a matrix at all.
+pub fn takes(f: gguf_runner.quant.Form, cols: u64) -> bool { gguf_runner.spirv.takes(f) && cols % 64 == 0 }
+
+/// Bytes that [[Gpu.plan]] would copy of a group.
+pub fn copied_bytes(ws: [gguf_runner.quant.Weight], least: u64) -> u64 {
+    let n: u64 = 0
+    for w in ws { if takes(w.form, w.cols) { n += placed_bytes(w) } }
+    if n < least { 0 } else { n }
+}
+
+/// Reads the matrices of `ws` that [[Gpu.plan]] leaves in the file, so that the first tokens don't wait for the disk.
+pub fn warm(ws: [gguf_runner.quant.Weight], least: u64) needs { std.tasks.Tasks } {
+    let none = copied_bytes(ws, least) == 0
+    for w in ws { if none || !takes(w.form, w.cols) { let _ = gguf_runner.gguf.warm(w.data).black_box() } }
+}
+
+/// Moves the group `ws`, whose matrices lie in the mapped file, to the GPU as far as it can go there, and prepares its
+/// products.
+pub fn Gpu.plan(mut g: Gpu, ws: [gguf_runner.quant.Weight])
+    needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, std.Unsafe, gguf_runner.memory.Win32, std.tasks.Tasks } fails { gguf_runner.vulkan.Error }
+{
+    if copied_bytes(ws, g.least) == 0 { return }
+    let group = Group { cols: ws[0].cols, on: [], small: false, big: false, strides: 0, programs: [.None; 10] }
+    let placed: Vec<gguf_runner.vulkan.Slice> = []
+    for w in ws {
+        group.on.push(takes(w.form, w.cols))
+        if !takes(w.form, w.cols) { continue }
+        if w.form.is_k() { group.big = true } else { group.small = true }
+        group.strides += round_up(w.rows, PAD)
+        let bytes = placed_bytes(w)
+        let b = g.context.alloc(bytes)?
+        place(b.addr(), w)
+        placed.push(b.slice(0, bytes))
+        g.buffers.push_linear(move b)
+        g.bytes += bytes
+    }
+    for i in 0..COUNTS.len() {
+        if group.strides * COUNTS[i] * 4 <= g.y_bytes { group.programs[i] = .Some(g.record(ws, placed, COUNTS[i])?) }
+    }
+    g.work.index.insert(gguf_runner.memory.address(ws[0].data), g.work.groups.len())
+    g.work.groups.push(move group)
+}
+
+/// Writes `w` to `to` in the GPU's layout, and forgets the file's copy piece by piece.
+priv fn place(to: u64, w: gguf_runner.quant.Weight) needs { gguf_runner.vulkan.Win32, std.Unsafe, gguf_runner.memory.Win32, std.tasks.Tasks } {
+    let each = gguf_runner.spirv.row_words(w.form, w.cols) * 4
+    let old = w.form.row_bytes(w.cols)
+    let most = std.num.max(STAGE / each, 1)
+    let stage = Vec.zeroed_u8(std.num.min(most, w.rows) * each)
+    let done: u64 = 0
+    while done < w.rows {
+        let some = std.num.min(most, w.rows - done)
+        std.tasks.par_for_chunks_mut(mut stage[0..some * each], 8 * each) { c, mut part =>
+            for i in 0..part.len() / each { pack_row(mut part[i * each..(i + 1) * each], w.form, w.row(done + c * 8 + i)) }
+        }
+        gguf_runner.vulkan.copy_bytes(to + done * each, stage.view_of()[0..some * each])
+        gguf_runner.memory.forget(w.data[done * old..(done + some) * old])
+        done += some
+    }
+}
+
+/// Rearranges a row.
+@overflow(wrap)
+priv fn pack_row(mut out: [u8], f: gguf_runner.quant.Form, row: [u8]) {
+    let unit = gguf_runner.spirv.unit_words(f) * 4
+    if !f.is_k() {
+        let two = 2 * f.block_bytes()
+        for i in 0..row.len() / two { pack_pair(mut out[i * unit..(i + 1) * unit], f, row[i * two..(i + 1) * two]) }
+        return
+    }
+    let size = f.block_bytes()
+    for i in 0..row.len() / size {
+        let b = row[i * size..(i + 1) * size]
+        let at = i * (4 * unit + 4)
+        let scales = if f == .Q6_K { 208 } else { 0 }
+        for j in 0..2u64 { out[at + j] = b[scales + j] }
+        for j in 2..4u64 { out[at + j] = if f == .Q6_K { 0 } else { b[j] } }
+        for p in 0..4u64 { pack_quarter(mut out[at + 4 + p * unit..at + 4 + (p + 1) * unit], f, b, p) }
+    }
+}
+
+/// Two blocks with a scale each.
+@overflow(wrap)
+priv fn pack_pair(mut out: [u8], f: gguf_runner.quant.Form, b: [u8]) {
+    let size = f.block_bytes()
+    for j in 0..2u64 {
+        out[j] = b[j]
+        out[2 + j] = b[size + j]
+    }
+    if f == .Q8_0 {
+        for j in 0..32u64 {
+            out[4 + j] = b[2 + j]
+            out[36 + j] = b[36 + j]
+        }
+        return
+    }
+    for j in 0..16u64 {
+        let (x, y) = (b[2 + j] ^ 0x88, b[20 + j] ^ 0x88)
+        out[4 + j] = (x & 15) | (y << 4)
+        out[20 + j] = (x >> 4) | (y & 0xf0)
+    }
+}
+
+/// Values `64 p..` of a K-quant block.
+@overflow(wrap)
+priv fn pack_quarter(mut out: [u8], f: gguf_runner.quant.Form, b: [u8], p: u64) {
+    if f == .Q6_K {
+        for j in 0..4u64 { out[j] = b[192 + p * 4 + j] }
+        let (low, top) = (b[p / 2 * 64..p / 2 * 64 + 64], b[128 + p / 2 * 32..160 + p / 2 * 32])
+        let half = (p % 2 * 4).to_u8()
+        for j in 0..32u64 { out[4 + j] = ((low[j] >> half) & 15) | (((low[32 + j] >> half) & 15) << 4) }
+        for j in 0..16u64 {
+            let (x, y) = (top[j] >> half, top[16 + j] >> half)
+            out[36 + j] = ((x & 3) | ((y & 3) << 2) | ((x & 12) << 2) | ((y & 12) << 4)) ^ 0xaa
+        }
+        return
+    }
+    let (scales, mins) = gguf_runner.quant.k_scales(b)
+    for j in 0..2u64 {
+        out[j] = (scales >> (16 * p + 8 * j)).to_u8()
+        out[2 + j] = (mins >> (16 * p + 8 * j)).to_u8()
+    }
+    let codes = if f == .Q4_K { 16 } else { 48 } + p * 32
+    for j in 0..32u64 { out[4 + j] = b[codes + j] }
+    if f == .Q5_K {
+        for h in 0..2u64 {
+            for j in 0..4u64 {
+                let bits: u8 = 0
+                for i in 0..8u64 { bits |= ((b[16 + 4 * i + j] >> (2 * p + h).to_u8()) & 1) << i.to_u8() }
+                out[36 + 4 * h + j] = bits
+            }
+        }
+    }
+}
+
+/// Element `e` of 64 packed codes, by [[gguf_runner.spirv.unit_words]]'s description.
+@overflow(wrap)
+priv fn unpacked(f: gguf_runner.quant.Form, unit: [u8], e: u64) -> i32 {
+    if f == .Q8_0 { return unit[4 + e].to_i8().to_i32() }
+    let low = ((unit[4 + e % 32] >> (e / 32 * 4).to_u8()) & 15).to_i32()
+    match f {
+        .Q4_0 => (low ^ 8) - 8
+        .Q4_K => low
+        .Q5_K => low | ((unit[36 + e / 32 * 4 + e % 4] >> (e % 32 / 4).to_u8()) & 1).to_i32() << 4
+        _ => ((low | ((unit[36 + e % 16] >> (e / 16 * 2).to_u8()) & 3).to_i32() << 4) ^ 32) - 32
+    }
+}
+
+test "rearranging keeps every code and scale" {
+    let seed: u64 = 3
+    for f in FORMS {
+        let row = gguf_runner.quant.random_matrix(f, 1, 512, 1.0, mut seed)
+        let out = Vec.zeroed_u8(gguf_runner.spirv.row_words(f, 512) * 4)
+        pack_row(mut out, f, row)
+        let unit = gguf_runner.spirv.unit_words(f) * 4
+        for e in 0..512u64 {
+            let from = e / 64 * unit + if f.is_k() { (e / 256 + 1) * 4 } else { 0 }
+            let u = out.view_of()[from..from + unit]
+            let (n, size) = (f.block(), f.block_bytes())
+            let b = row.view_of()[e / n * size..(e / n + 1) * size]
+            assert unpacked(f, u, e % 64) == gguf_runner.quant.code_at(f, b, e % n)
+            let (scales, mins) = if f is .Q4_K | .Q5_K { gguf_runner.quant.k_scales(b) } else { (0u64, 0u64) }
+            let j = e % n / 32
+            match f {
+                .Q8_0 | .Q4_0 => { assert u[e % 64 / 32 * 2] == b[0] && u[e % 64 / 32 * 2 + 1] == b[1] }
+                .Q6_K => { assert u[e % 64 / 16] == b[192 + e % 256 / 16] }
+                _ => { assert u[j % 2].to_u64() == (scales >> (8 * j)) & 255 && u[2 + j % 2].to_u64() == (mins >> (8 * j)) & 255 }
+            }
+        }
+    }
+}
+
+/// Records the group's matrices times `n` vectors. The dispatches write apart, so none waits.
+priv fn Gpu.record(g: Gpu, ws: [gguf_runner.quant.Weight], placed: [gguf_runner.vulkan.Slice], n: u64) -> gguf_runner.vulkan.Program needs { gguf_runner.vulkan.Vk, std.Unsafe } fails { gguf_runner.vulkan.Error } {
+    let c = g.context
+    let p = c.program()?
+    let base: u64 = 0
+    let slot: u64 = 0
+    for w in ws {
+        if !takes(w.form, w.cols) { continue }
+        let (each, stride) = (gguf_runner.spirv.row_words(w.form, w.cols) * 4, round_up(w.rows, PAD))
+        // Whole multiples of 64 rows start at multiples of 256 bytes, in the weights and in the outputs.
+        let most = BINDING / each / PAD * PAD
+        let vector = gguf_runner.quant.packed_words(w.cols) * 4
+        let at = if w.form.is_k() { g.work.big_at } else { 0 }
+        let kernel: u64 = 0
+        for f in 0..FORMS.len() { if FORMS[f] == w.form { kernel = g.first[f] ?? 0 } }
+        let from: u64 = 0
+        while from < n {
+            let take = std.num.min(n - from, MOST)
+            let x = g.io.slice(at + from * vector, take * vector)
+            let done: u64 = 0
+            while done < w.rows {
+                let some = std.num.min(most, w.rows - done)
+                let y = g.io.slice(g.work.y_at + (base * n + from * stride + done) * 4, (take * stride - done) * 4)
+                let push = [some.to_u32(), (w.cols / 64).to_u32(), stride.to_u32(), gguf_runner.quant.packed_words(w.cols).to_u32()]
+                c.dispatch(p, g.kernels[kernel + take - 1], [placed[slot].part(done * each, some * each), x, y], push, ((some + ROWS.to_u64() - 1) / ROWS.to_u64()).to_u32())?
+                done += some
+            }
+            from += take
+        }
+        base += stride
+        slot += 1
+    }
+    c.finish(p)?
+    p
+}
+
+// --- Multiplying -------------------------------------------------------------------------------
+
+/// Writes a quantized vector as the shaders read it.
+@overflow(wrap)
+priv fn pack_vector(mut out: [u32], a: gguf_runner.quant.Act, big: bool) {
+    let q = if big { a.kq } else { a.q }
+    let words = gguf_runner.spirv.X_WORDS
+    for u in 0..q.len() / 64 {
+        for i in 0..16u64 { out[u * words + i] = std.bytes.load_u32_le(q, u * 64 + 4 * i) }
+        let to = u * words + 16
+        if big {
+            out[to] = a.kd[u / 4].to_bits()
+            for h in 0..2u64 { out[to + 1 + h] = (a.bsums[u * 4 + 2 * h].to_i32() + a.bsums[u * 4 + 2 * h + 1].to_i32()).to_u32() }
+        } else {
+            for h in 0..2u64 { out[to + h] = a.scale[2 * u + h].to_bits() }
+        }
+    }
+}
+
+/// Sends the first `n` activations to the GPU.
+priv fn Work.send(w: Work, x: [f32], cols: u64, n: u64, big: bool, mut s: gguf_runner.quant.Scratch) needs { gguf_runner.memory.Copies, std.tasks.Tasks } {
+    let each = gguf_runner.quant.packed_words(cols)
+    let acts = s.acts.view_of()
+    std.tasks.par_for_chunks_mut(mut s.packed[0..n * each], if n < 8 { n * each } else { 4 * each }) { c, mut part =>
+        for i in 0..part.len() / each {
+            let t = 4 * c + i
+            pack_vector(mut part[i * each..(i + 1) * each], acts[t].act(x[t * cols..(t + 1) * cols]), big)
+        }
+    }
+    gguf_runner.memory.Copies.copy_words_out(w.io + if big { w.big_at } else { 0 }, s.packed, n * each * 4)
+}
+
+/// The group whose first matrix's rows lie at `address`.
+pub fn Work.find(w: Work, address: u64) -> Option<u64> { w.index.lookup(address) }
+
+/// Starts group `at` on the `n` vectors in `x`, which [[gguf_runner.quant.Scratch.quantize]] has seen. Returns how many
+/// vectors the outputs have room for, or nothing if no program takes that many. Then [[Work.wait]] must follow.
+pub fn Work.start(w: Work, at: u64, x: [f32], n: u64, mut s: gguf_runner.quant.Scratch) -> Option<u64>
+    needs { gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, std.tasks.Tasks } fails { gguf_runner.vulkan.Error }
+{
+    let g = w.groups[at]
+    let kind: u64 = 0
+    while kind < COUNTS.len() && (COUNTS[kind] < n || g.programs[kind].is_none()) { kind += 1 }
+    if kind == COUNTS.len() { return .None }
+    let .Some(p) = g.programs[kind] else { return .None }
+    if g.small { w.send(x, g.cols, n, false, mut s) }
+    if g.big { w.send(x, g.cols, n, true, mut s) }
+    gguf_runner.vulkan.Queue.start(w.launcher, p)?
+    .Some(COUNTS[kind])
+}
+
+/// Waits for what [[Work.start]] started, and returns the ns the GPU ran.
+pub fn Work.wait(w: Work) -> u64 needs { gguf_runner.vulkan.Queue } fails { gguf_runner.vulkan.Error } { gguf_runner.vulkan.Queue.wait(w.launcher, true)?.gpu_ns }
+
+/// Where the outputs of a group's first matrix are. Those of a matrix take [[stride]] of its rows for each vector.
+pub fn Work.outputs(w: Work) -> u64 { w.io + w.y_at }
+
+pub fn stride(rows: u64) -> u64 { round_up(rows, PAD) }
+
+/// What [[gguf_runner.model.LinearBackend.mul]] asks for. A group that isn't planned goes to the CPU.
+pub fn Work.mul(w: Work, mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch)
+    needs { gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.tasks.Tasks } fails { gguf_runner.vulkan.Error }
+    requires n > 0 && ws.len() > 0
+{
+    let .Some(at) = w.index.lookup(gguf_runner.memory.address(ws[0].data)) else { return gguf_runner.quant.mul(mut out, ws, x, n, mut s) }
+    let g = w.groups[at]
+    let began = std.perf.now_ns()
+    s.quantize(ws, x, n)
+    let .Some(lanes) = w.start(at, x, n, mut s)? else { return gguf_runner.quant.mul(mut out, ws, x, n, mut s) }
+    let base: u64 = 0
+    for i in 0..ws.len() {
+        let rows = ws[i].rows
+        if !g.on[i] { gguf_runner.quant.mul(mut out[base * n..(base + rows) * n], ws[i..i + 1], x, n, mut s) }
+        base += rows
+    }
+    let gpu_ns = w.wait()?
+    base = 0
+    let from = w.outputs()
+    for i in 0..ws.len() {
+        let rows = ws[i].rows
+        if g.on[i] {
+            let stride = round_up(rows, PAD)
+            for t in 0..n { gguf_runner.memory.Copies.copy_in(mut out[base * n + t * rows..base * n + (t + 1) * rows], from + t * stride * 4, rows * 4) }
+            from += stride * lanes * 4
+        }
+        base += rows
+    }
+    let _ = w.products.fetch_add(1, RELAXED)
+    let _ = w.total_ns.fetch_add(std.perf.now_ns() - began, RELAXED)
+    let _ = w.gpu_ns.fetch_add(gpu_ns, RELAXED)
+}
+
+/// Every large product on the GPU.
+pub layer LinearBackend.Gpu(w: Work): gguf_runner.model.LinearBackend
+    needs { gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.tasks.Tasks }
+{
+    fn mul(mut out: [f32], ws: [gguf_runner.quant.Weight], x: [f32], n: u64, mut s: gguf_runner.quant.Scratch) fails { gguf_runner.model.BackendError } {
+        w.mul(mut out, ws, x, n, mut s) catch { gguf_runner.vulkan.Error { code, .. } => fail gguf_runner.model.BackendError { code } }
+    }
+}
+
+/// Where the time of the GPU's products went, for a log, and forgets it. Empty if there were none.
+pub fn Work.report(w: Work) -> str {
+    let n = w.products.swap(0, RELAXED).to_f64()
+    let (total, gpu) = (w.total_ns.swap(0, RELAXED).to_f64(), w.gpu_ns.swap(0, RELAXED).to_f64())
+    if n == 0.0 { return "" }
+    "GPU: ${std.text.fmt_f64_fixed(n, 0)} products, mean ${std.text.fmt_f64_fixed(total / n / 1000.0, 0)} us each from call to result, of which the GPU ran ${std.text.fmt_f64_fixed(gpu / n / 1000.0, 0)}"
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// What [[check]] found.
+@derive(Copy)
+pub struct Found {
+    /// The root-mean-square error against `f64`, relative to the output, and the CPU's own.
+    pub error: f64
+    pub cpu_error: f64
+    /// The root-mean-square difference from the CPU's outputs.
+    pub apart: f64
+    pub products: u64
+    pub allocs: u64
+}
+
+/// Three random matrices, the first two of format `form` and the last of `other`, times batches of each size.
+pub fn check(form: gguf_runner.quant.Form, other: gguf_runner.quant.Form, cols: u64, sizes: [u64]) -> Found
+    needs { gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.Unsafe, std.tasks.Tasks }
+    fails { gguf_runner.vulkan.Error }
+{
+    let parts = [(form, 101u64), (form, 64), (other, 33)]
+    let rows: u64 = 198
+    let seed: u64 = 21
+    let data: Vec<Vec<u8>> = []
+    for (f, r) in parts { data.push(gguf_runner.quant.random_matrix(f, r, cols, 1.0, mut seed)) }
+    let ws: Vec<gguf_runner.quant.Weight> = []
+    for i in 0..3u64 { ws.push(gguf_runner.quant.Weight { form: parts[i].0, rows: parts[i].1, cols, data: data[i].view_of() }) }
+    let g = Gpu.open([[w.slot() for w in ws]], 0, true)?
+    defer Gpu.close(move g)
+    g.plan(ws)?
+    let s = gguf_runner.quant.Scratch.new(BATCH, cols, rows)
+    let x = gguf_runner.quant.random_floats(mut seed, BATCH * cols, 2.0)
+    let found = Found { error: 0.0, cpu_error: 0.0, apart: 0.0, products: 0, allocs: 0 }
+    for n in sizes {
+        let (a, b): (Vec<f32>, Vec<f32>) = (Vec.filled(n * rows, std.f32.NAN), Vec.filled(n * rows, 0.0))
+        let before = std.perf.heap_allocs()
+        g.work.mul(mut a, ws, x.view_of()[0..n * cols], n, mut s)?
+        found.allocs += std.perf.heap_allocs() - before
+        gguf_runner.quant.mul(mut b, ws, x.view_of()[0..n * cols], n, mut s)
+        let (off, size) = (0.0f64, 0.0f64)
+        for i in 0..a.len() {
+            off += (a[i] - b[i]).to_f64() * (a[i] - b[i]).to_f64()
+            size += b[i].to_f64() * b[i].to_f64()
+        }
+        let apart = std.f64.sqrt(off / size)
+        // An output that nobody wrote is still not a number.
+        found.apart = if apart >= 0.0 { std.f64.max(found.apart, apart) } else { std.f64.INFINITY }
+        found.error = std.f64.max(found.error, gguf_runner.quant.rms_error(a, ws, x.view_of()[0..n * cols], n))
+        found.cpu_error = std.f64.max(found.cpu_error, gguf_runner.quant.rms_error(b, ws, x.view_of()[0..n * cols], n))
+    }
+    found.products = g.work.products.load(RELAXED)
+    found
+}

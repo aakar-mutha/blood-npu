@@ -1,0 +1,337 @@
+// The Win32 calls and the FastRPC driver interface that hmx_probe needs, cut down from
+// `npu_transport`. The driver's `libcdsprpc.dll` lives in the driver store, so it is loaded by path and
+// every export is called through its `GetProcAddress` pointer.
+namespace hmx_probe.fastrpc
+
+pub const CDSP_DOMAIN: u32 = 3
+const DSPRPC_CONTROL_UNSIGNED_MODULE: u32 = 2
+const RPCMEM_HEAP_ID_SYSTEM: i32 = 25
+const RPCMEM_DEFAULT_FLAGS: u32 = 1
+/// Mapped when the DSP calls `HAP_mmap`.
+const MAP_FD_DELAYED: u32 = 3
+const AEE_EFAILED: u32 = 0x01
+const AEE_ENOMEMORY: u32 = 0x02
+const AEE_EUNABLETOLOAD: u32 = 0x06
+
+const DRIVER_SERVICE: str = "qcnspmcdm"
+const DRIVER_LIBRARY: str = "libcdsprpc.dll"
+const PATH_VARIABLE: str = "ADSP_LIBRARY_PATH"
+
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 0x04
+const INVALID_HANDLE: u64 = 0xffff_ffff_ffff_ffff
+const SC_MANAGER_CONNECT: u32 = 0x1
+const SERVICE_QUERY_CONFIG: u32 = 0x1
+/// `QueryServiceConfigW` never needs more than 8 KiB.
+const SERVICE_CONFIG_MAX: u32 = 8192
+/// `QUERY_SERVICE_CONFIGW.lpBinaryPathName`, after three DWORDs and their padding.
+const SERVICE_CONFIG_BINARY_PATH: u64 = 16
+/// `WIN32_FIND_DATAW`: 592 bytes, with `cFileName: [u16; 260]` at 44.
+const FIND_DATA_SIZE: u64 = 592
+const FIND_DATA_NAME: u64 = 44
+const FIND_DATA_NAME_UNITS: u64 = 260
+
+/// A refused call. `code` is the raw AEE result, or a Win32 code.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: u32
+}
+
+/// `struct remote_rpc_control_unsigned_module`
+@repr(C) @derive(Copy)
+pub struct UnsignedModule {
+    pub domain: i32
+    pub enable: i32
+}
+
+pub shareable extern service Win32 {
+    fn virtual_alloc(addr: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc";
+    fn virtual_free(addr: u64, size: u64, kind: u32) -> i32 = "VirtualFree";
+    fn query_performance_counter(mut count: i64) -> i32 = "QueryPerformanceCounter";
+    fn query_performance_frequency(mut hz: i64) -> i32 = "QueryPerformanceFrequency";
+    fn load_library_w(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn get_last_error() -> u32 = "GetLastError";
+    fn get_windows_directory_w(@ptr mut buf: [u16], units: u32) -> u32 = "GetWindowsDirectoryW";
+    fn get_module_file_name_w(module: u64, @ptr mut buf: [u16], units: u32) -> u32 = "GetModuleFileNameW";
+    fn find_first_file_w(@ptr pattern: [u16], data: u64) -> u64 = "FindFirstFileW";
+    fn find_next_file_w(find: u64, data: u64) -> i32 = "FindNextFileW";
+    fn find_close(find: u64) -> i32 = "FindClose";
+    fn set_environment_variable_a(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SetEnvironmentVariableA";
+    /// The driver reads the C runtime's copy of the environment, which the call above does not change.
+    fn putenv_s(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "_putenv_s";
+    fn open_sc_manager_w(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn open_service_w(scm: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn query_service_config_w(service: u64, config: u64, bytes: u32, mut needed: u32) -> i32 = "QueryServiceConfigW";
+    fn close_service_handle(handle: u64) -> i32 = "CloseServiceHandle";
+}
+
+/// Every driver entry point in use. The first argument is the export's address; the rest is the C
+/// signature. Pointers the caller owns cross as `u64`.
+pub shareable extern service Abi {
+    @indirect
+    fn session_control(fp: u64, req: u32, mut data: UnsignedModule, bytes: u32) -> i32;
+    @indirect
+    fn open(fp: u64, uri: std.ffi.CStr, mut handle: u64) -> i32;
+    @indirect
+    fn invoke(fp: u64, handle: u64, scalars: u32, args: u64) -> i32;
+    @indirect
+    fn close(fp: u64, handle: u64) -> i32;
+    @indirect
+    fn mem_alloc(fp: u64, heap: i32, flags: u32, bytes: u64) -> u64;
+    @indirect
+    fn mem_free(fp: u64, addr: u64);
+    @indirect
+    fn mem_to_fd(fp: u64, addr: u64) -> i32;
+    @indirect
+    fn map(fp: u64, domain: i32, fd: i32, addr: u64, offset: i32, bytes: u64, flags: u32) -> i32;
+    @indirect
+    fn unmap(fp: u64, domain: i32, fd: i32, addr: u64, bytes: u64) -> i32;
+}
+
+/// The loaded driver library's exports. It stays loaded until the process ends.
+@derive(Copy)
+pub struct Driver {
+    session_control: u64
+    open: u64
+    invoke: u64
+    close: u64
+    mem_alloc: u64
+    mem_free: u64
+    mem_to_fd: u64
+    map: u64
+    unmap: u64
+}
+
+/// Memory shared with the DSP.
+@derive(Copy)
+pub struct Shared {
+    pub addr: u64
+    pub bytes: u64
+    pub fd: i32
+}
+
+priv fn check(op: str, rc: i32) fails { Error } { if rc != 0 { fail Error { op: op.clone(), code: rc.to_u32() } } }
+
+priv fn last_error(op: str) -> Error needs { Win32 } {
+    // Read the code first: building the message must not disturb it.
+    let code = Win32.get_last_error()
+    Error { op: op.clone(), code }
+}
+
+// ---- Memory and time -------------------------------------------------------------------------
+
+/// Zeroed pages.
+pub fn pages(bytes: u64) -> u64 needs { Win32 } fails { Error } {
+    let at = Win32.virtual_alloc(0, bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if at == 0 { fail last_error("VirtualAlloc") }
+    at
+}
+
+pub fn release_pages(at: u64) needs { Win32 } { let _ = Win32.virtual_free(at, 0, MEM_RELEASE) }
+
+/// Microseconds of the monotonic performance counter.
+pub fn now_us() -> f64 needs { Win32 } {
+    let (t, hz): (i64, i64) = (0, 0)
+    let _ = Win32.query_performance_counter(mut t)
+    let _ = Win32.query_performance_frequency(mut hz)
+    t.to_f64() * 1e6 / hz.to_f64()
+}
+
+// ---- Finding the libraries -------------------------------------------------------------------
+
+/// Makes the driver look for DSP modules in `dir` only. It reads the variable once, so this goes before
+/// [[Driver.load]].
+pub fn set_library_dir(dir: str) needs { Win32 } fails { Error } {
+    let set = provide { std.mem.Arena } {
+        try {
+            let (name, value) = (std.ffi.CStr.from_str(PATH_VARIABLE)?, std.ffi.CStr.from_str(dir)?)
+            Win32.set_environment_variable_a(name, value) != 0 && Win32.putenv_s(name, value) == 0
+        } catch { std.Malformed { .. } => false }
+    }
+    if !set { fail last_error("set $PATH_VARIABLE") }
+}
+
+/// The directory of this program.
+pub fn program_dir() -> str needs { Win32 } {
+    let buf: Vec<u16> = Vec.filled(1024, 0)
+    let n = Win32.get_module_file_name_w(0, mut buf, 1024).to_u64()
+    let path = std.utf16.utf16_to_utf8_lossy(buf[0..n])
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { cut = i } }
+    path[0..cut].clone()
+}
+
+/// Loads `libcdsprpc.dll` from the installed NPU driver's directory: the one service `qcnspmcdm`
+/// runs from, else any `qcnspmcdm*` package in the driver store that loads.
+pub fn Driver.load() -> Driver needs { Win32, std.Unsafe } fails { Error } {
+    let windows = windows_directory()?
+    let image = service_image_path(DRIVER_SERVICE) ?? ""
+    if driver_dir(image, windows) is .Some(dir) {
+        let module = load("$dir\\$DRIVER_LIBRARY")
+        if module != 0 { return resolve(module)? }
+    }
+    let store = "$windows\\System32\\DriverStore\\FileRepository"
+    for name in find_names("$store\\$DRIVER_SERVICE*")? {
+        let module = load("$store\\$name\\$DRIVER_LIBRARY")
+        if module != 0 { return resolve(module)? }
+    }
+    fail last_error("load $DRIVER_LIBRARY")
+}
+
+priv fn load(path: str) -> u64 needs { Win32 } { Win32.load_library_w(to_wide(path)) }
+
+/// Directory of service image `image` as a Win32 path. The service manager stores kernel paths:
+/// `\SystemRoot\...`, `\??\C:\...`, or relative to the Windows directory.
+priv fn driver_dir(image: str, windows: str) -> Option<str> {
+    let cut: u64 = 0
+    for i in 0..image.len() {
+        if image.byte(i) == '\\' { cut = i }
+    }
+    if cut == 0 { return .None }
+    let dir = image[0..cut]
+    let root = "\\SystemRoot\\"
+    if dir.starts_with(root) { return .Some("$windows\\${dir[root.len()..]}") }
+    if dir.starts_with("\\??\\") { return .Some("${dir[4..]}") }
+    if dir.len() > 1 && dir.byte(1) == ':' { return .Some(dir.clone()) }
+    .Some("$windows\\$dir")
+}
+
+priv fn resolve(module: u64) -> Driver needs { Win32 } fails { Error } {
+    Driver {
+        session_control: symbol(module, c"remote_session_control")?
+        open: symbol(module, c"remote_handle64_open")?
+        invoke: symbol(module, c"remote_handle64_invoke")?
+        close: symbol(module, c"remote_handle64_close")?
+        mem_alloc: symbol(module, c"rpcmem_alloc2")?
+        mem_free: symbol(module, c"rpcmem_free")?
+        mem_to_fd: symbol(module, c"rpcmem_to_fd")?
+        map: symbol(module, c"fastrpc_mmap")?
+        unmap: symbol(module, c"fastrpc_munmap")?
+    }
+}
+
+priv fn symbol(module: u64, name: std.ffi.CStr) -> u64 needs { Win32 } fails { Error } {
+    let at = Win32.get_proc_address(module, name)
+    if at == 0 { fail Error { op: "resolve ${name.to_str() ?? "?"}", code: AEE_EUNABLETOLOAD } }
+    at
+}
+
+/// The Windows directory, such as `C:\Windows`.
+priv fn windows_directory() -> str needs { Win32 } fails { Error } {
+    let buf: [u16; 260] = [0; 260]
+    let n = Win32.get_windows_directory_w(mut buf, 260).to_u64()
+    if n == 0 || n >= 260 { fail last_error("GetWindowsDirectoryW") }
+    std.utf16.utf16_to_utf8_lossy(buf[0..n])
+}
+
+// ---- Service and file lookup -----------------------------------------------------------------
+
+/// The configured image path of service `name`, exactly as the service manager stores it (often
+/// `\SystemRoot\...`). Needs no elevation.
+priv fn service_image_path(name: str) -> str needs { Win32, std.Unsafe } fails { Error } {
+    let scm = Win32.open_sc_manager_w(0, 0, SC_MANAGER_CONNECT)
+    if scm == 0 { fail last_error("OpenSCManagerW") }
+    defer close_service_quiet(scm)
+    let service = Win32.open_service_w(scm, to_wide(name), SERVICE_QUERY_CONFIG)
+    if service == 0 { fail last_error("OpenServiceW") }
+    defer close_service_quiet(service)
+    // The record points into its own buffer, so it lives in pages whose lifetime is explicit.
+    let scratch = pages(SERVICE_CONFIG_MAX.to_u64())?
+    defer release_pages(scratch)
+    let needed: u32 = 0
+    let ok = Win32.query_service_config_w(service, scratch, SERVICE_CONFIG_MAX, mut needed)
+    if ok == 0 { fail last_error("QueryServiceConfigW") }
+    let at: std.ffi.Ptr<u64> = std.ffi.Ptr.from_raw(scratch + SERVICE_CONFIG_BINARY_PATH)
+    read_wide(at.read(), SERVICE_CONFIG_MAX.to_u64() / 2)
+}
+
+/// Names (not paths) of the entries matching `pattern`, which may hold `*` in its last part.
+priv fn find_names(pattern: str) -> Vec<str> needs { Win32, std.Unsafe } fails { Error } {
+    let names: Vec<str> = []
+    let scratch = pages(FIND_DATA_SIZE)?
+    defer release_pages(scratch)
+    let find = Win32.find_first_file_w(to_wide(pattern), scratch)
+    if find != INVALID_HANDLE {
+        names.push(read_wide(scratch + FIND_DATA_NAME, FIND_DATA_NAME_UNITS))
+        while Win32.find_next_file_w(find, scratch) != 0 {
+            names.push(read_wide(scratch + FIND_DATA_NAME, FIND_DATA_NAME_UNITS))
+        }
+        let _ = Win32.find_close(find)
+    }
+    names
+}
+
+priv fn close_service_quiet(handle: u64) needs { Win32 } { let _ = Win32.close_service_handle(handle) }
+
+// ---- UTF-16 ----------------------------------------------------------------------------------
+
+/// `s` as NUL-terminated UTF-16.
+priv fn to_wide(s: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// The NUL-terminated UTF-16 text at `addr`, reading at most `max` units.
+priv fn read_wide(addr: u64, max: u64) -> str needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u16> = std.ffi.Ptr.from_raw(addr)
+    let units: Vec<u16> = []
+    for i in 0..max {
+        let u = p.read_at(i)
+        if u == 0 { break }
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+// ---- Sessions, calls and shared memory -------------------------------------------------------
+
+/// Lets the compute DSP load unsigned modules. Call it before the first [[Driver.open]], which starts
+/// the DSP process.
+pub fn Driver.enable_unsigned_pd(d: Driver) needs { Abi } fails { Error } {
+    let req = UnsignedModule { domain: CDSP_DOMAIN.to_i32(), enable: 1 }
+    check("remote_session_control(UNSIGNED_MODULE)", Abi.session_control(d.session_control, DSPRPC_CONTROL_UNSIGNED_MODULE, mut req, 8))?
+}
+
+/// Opens a DSP module, such as `file:///libfoo.so?foo_skel_handle_invoke&_modver=1.0&_dom=cdsp`.
+pub fn Driver.open(d: Driver, uri: std.ffi.CStr) -> u64 needs { Abi } fails { Error } {
+    let handle: u64 = 0
+    check("remote_handle64_open", Abi.open(d.open, uri, mut handle))?
+    handle
+}
+
+pub fn Driver.close(d: Driver, handle: u64) needs { Abi } fails { Error } { check("remote_handle64_close", Abi.close(d.close, handle))? }
+
+/// Calls a method. `args` is the address of a `remote_arg` array, inputs before outputs as `scalars`
+/// counts them. `std.Unsafe`: the driver trusts every address in it.
+pub fn Driver.invoke(d: Driver, handle: u64, scalars: u32, args: u64) needs { Abi, std.Unsafe } fails { Error } {
+    check("remote_handle64_invoke", Abi.invoke(d.invoke, handle, scalars, args))?
+}
+
+/// Allocates memory and maps it into the DSP process, which [[Driver.open]] must have started.
+pub fn Driver.share(d: Driver, bytes: u64) -> Shared needs { Abi } fails { Error } {
+    let addr = Abi.mem_alloc(d.mem_alloc, RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, bytes)
+    if addr == 0 { fail Error { op: "rpcmem_alloc2", code: AEE_ENOMEMORY } }
+    errdefer Abi.mem_free(d.mem_free, addr)
+    let fd = Abi.mem_to_fd(d.mem_to_fd, addr)
+    if fd < 0 { fail Error { op: "rpcmem_to_fd", code: AEE_EFAILED } }
+    check("fastrpc_mmap", Abi.map(d.map, CDSP_DOMAIN.to_i32(), fd, addr, 0, bytes, MAP_FD_DELAYED))?
+    Shared { addr, bytes, fd }
+}
+
+pub fn Driver.unshare(d: Driver, s: Shared) needs { Abi } fails { Error } {
+    let rc = Abi.unmap(d.unmap, CDSP_DOMAIN.to_i32(), s.fd, s.addr, s.bytes)
+    Abi.mem_free(d.mem_free, s.addr)
+    check("fastrpc_munmap", rc)?
+}
+
+test "driver_dir resolves every form the service manager stores" {
+    let w = "C:\\Windows"
+    assert driver_dir("\\SystemRoot\\System32\\a\\x.sys", w) == .Some("C:\\Windows\\System32\\a")
+    assert driver_dir("\\??\\D:\\drv\\x.sys", w) == .Some("D:\\drv")
+    assert driver_dir("System32\\drivers\\x.sys", w) == .Some("C:\\Windows\\System32\\drivers")
+    assert driver_dir("", w) == .None
+}

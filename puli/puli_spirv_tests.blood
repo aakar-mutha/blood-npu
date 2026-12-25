@@ -51,6 +51,7 @@ test "every kernel is a well-formed module" {
         for batch in [1u32, BATCH] {
             assert well_formed(shader_tern2_gemv(rows, batch))
             assert well_formed(shader_tern2_gemv_f16(rows, batch))
+            assert well_formed(shader_tern2_gemv_f16_plain(rows, batch))
         }
         assert well_formed(shader_quant4_gemv(rows))
     }

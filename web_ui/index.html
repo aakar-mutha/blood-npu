@@ -1,0 +1,1159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Nothing may load from anywhere but this file; only the engine's own HTTP server may be called. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src http: https:; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<title>blood_infer chat</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#ffffff, #15171a);
+  --side: light-dark(#f4f5f7, #101214);
+  --raise: light-dark(#f4f5f7, #1d2024);
+  --field: light-dark(#ffffff, #1a1d20);
+  --line: light-dark(#dde0e5, #2c3035);
+  --line-strong: light-dark(#8a919b, #6b737d);
+  --ink: light-dark(#17191d, #e8eaed);
+  --soft: light-dark(#565d67, #a1a8b1);
+  --accent: light-dark(#b4232f, #ee5f69);
+  --accent-fill: light-dark(#b4232f, #c23541);
+  --accent-wash: light-dark(#fbeced, #2e1b1f);
+  --good: light-dark(#17803d, #4cc272);
+  --warn: light-dark(#8a5300, #e3a53f);
+  --warn-wash: light-dark(#fdf3e0, #2a2215);
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --mono: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+  --r: 6px;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template-columns: 312px minmax(0, 1fr); height: 100dvh;
+  background: var(--bg); color: var(--ink); font: 15px/1.55 var(--sans); overflow: hidden;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+/* --- Sidebar --- */
+#side { background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain; padding: 16px; scrollbar-width: thin; }
+#side h1 { font: 600 15px/1.3 var(--mono); margin: 0; }
+.side-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+#side section { padding: 16px 0; border-top: 1px solid var(--line); }
+#side h2 { font-size: 13px; font-weight: 600; margin: 0 0 10px; }
+.field { display: block; margin-bottom: 12px; }
+.field:last-child { margin-bottom: 0; }
+.label { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--soft); margin-bottom: 4px; }
+.label output { color: var(--ink); }
+.hint { font-size: 12.5px; line-height: 1.45; color: var(--soft); margin: 6px 0 0; }
+.hint.warn { color: var(--warn); }
+input[type="text"], input[type="number"], select, textarea {
+  width: 100%; background: var(--field); border: 1px solid var(--line-strong); border-radius: var(--r); padding: 6px 9px; font-size: 14px;
+}
+input::placeholder, textarea::placeholder { color: var(--soft); opacity: 1; }
+textarea { resize: vertical; line-height: 1.5; }
+.btn {
+  background: var(--field); border: 1px solid var(--line-strong); border-radius: var(--r); padding: 6px 12px; font-size: 14px; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--raise); border-color: var(--ink); }
+.btn.main { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; font-weight: 600; }
+.btn.main:hover:not(:disabled) { background: var(--accent-fill); filter: brightness(1.12); }
+.btn:disabled { opacity: .5; }
+.link { background: none; border: 0; padding: 4px 6px; margin: -4px -6px; border-radius: 4px; font-size: 13px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+.link:hover:not(:disabled) { color: var(--ink); text-decoration-color: currentColor; }
+.link:disabled { opacity: .5; }
+.row { display: flex; gap: 8px; }
+.row > input { flex: 1; min-width: 0; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 10px; }
+.grid2 .field { margin: 0; }
+
+.state { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 12px 0 0; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--line-strong); flex: none; }
+.state[data-s="on"] .dot { background: var(--good); }
+.state[data-s="off"] .dot { background: none; border: 2px solid var(--warn); }
+.facts { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 10px 0 0; font-size: 13px; }
+.facts dt { color: var(--soft); }
+.facts dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.ram { margin-top: 12px; }
+.ram-bar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line); }
+.ram-bar i { display: block; height: 100%; }
+#ram-used { background: var(--soft); }
+#ram-need { background: var(--accent); }
+.ram-need-over { background: var(--warn) !important; }
+
+/* Rows that pick one of several */
+.pick { position: relative; display: block; }
+.pick input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.pick input:disabled { cursor: not-allowed; }
+.pick > span { display: block; border: 1px solid var(--line-strong); border-radius: var(--r); background: var(--field); padding: 6px 9px; }
+.pick:hover input:enabled + span { border-color: var(--ink); }
+.pick input:checked + span { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-wash); }
+.pick input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pick input:disabled + span { opacity: .5; }
+.models { display: grid; gap: 8px; }
+.models b { display: block; font: 600 13.5px/1.4 var(--mono); overflow-wrap: anywhere; }
+.models small { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 12.5px; color: var(--soft); margin-top: 2px; }
+.models .badge { color: var(--ink); font-weight: 600; }
+.chips { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; border: 0; margin: 0; padding: 0; min-width: 0; }
+.chips.field { margin-bottom: 14px; }
+.chips legend { padding: 0; font-size: 13px; color: var(--soft); margin-bottom: 4px; }
+.chips .pick { grid-column: span 2; }
+.chips .w3 { grid-column: span 3; }
+.chips .w1 { grid-column: span 1; }
+.chips .pick > span { text-align: center; padding: 5px 2px; font-size: 13.5px; line-height: 1.35; height: 100%; }
+.chips small { display: block; font-size: 11.5px; color: var(--soft); }
+.five { grid-template-columns: repeat(5, 1fr); }
+.five .pick { grid-column: span 1; }
+
+.switch { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; align-items: start; margin-bottom: 12px; font-size: 14px; }
+.switch:last-child { margin-bottom: 0; }
+.switch small { grid-column: 1; font-size: 12.5px; line-height: 1.45; color: var(--soft); }
+.switch input { grid-column: 2; grid-row: 1; appearance: none; width: 34px; height: 20px; border-radius: 10px; border: 1px solid var(--line-strong); background: var(--field); margin: 1px 0 0; cursor: pointer; position: relative; }
+.switch input::after { content: ""; position: absolute; left: 3px; top: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--line-strong); transition: transform .12s; }
+.switch input:checked { background: var(--accent-fill); border-color: var(--accent-fill); }
+.switch input:checked::after { background: #fff; transform: translateX(14px); }
+.switch input:disabled { opacity: .5; cursor: not-allowed; }
+input[type="range"] { width: 100%; accent-color: var(--accent-fill); margin: 4px 0 0; display: block; }
+.ticks { display: flex; justify-content: space-between; font-size: 12px; color: var(--soft); padding: 0 4px; }
+
+/* --- Main --- */
+main { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-width: 0; height: 100dvh; }
+#strip { border-bottom: 1px solid var(--line); display: flex; align-items: stretch; overflow-x: auto; scrollbar-width: none; }
+.tile { padding: 9px 16px 10px; border-right: 1px solid var(--line); min-width: 104px; flex: none; }
+.tile .k { font-size: 12px; color: var(--soft); white-space: nowrap; }
+.tile .v { font-size: 19px; font-weight: 600; line-height: 1.3; white-space: nowrap; }
+.tile .v small { font-size: 12px; font-weight: 400; color: var(--soft); margin-left: 3px; }
+.tile .s { font-size: 12px; color: var(--soft); white-space: nowrap; min-height: 1.5em; }
+.tile.chart { min-width: 200px; flex: 1 1 200px; }
+.tile.chart .spark { margin-top: 4px; }
+.tile:last-child { border-right: 0; }
+#menu { display: none; }
+.spark { position: relative; height: 36px; }
+.spark svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.spark .ln { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.spark .ar { fill: var(--accent); opacity: .1; }
+.spark .base { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.spark .end { position: absolute; width: 8px; height: 8px; margin: -4px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg); pointer-events: none; }
+#tip { position: fixed; z-index: 30; pointer-events: none; background: var(--ink); color: var(--bg); font-size: 12.5px; padding: 3px 8px; border-radius: 4px; white-space: nowrap; }
+
+#scroll { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: stable both-edges; }
+#chat { max-width: 800px; margin: 0 auto; padding: 28px 24px 20px; }
+.msg { margin-bottom: 30px; }
+.msg.user { display: flex; justify-content: flex-end; }
+.msg.user .bubble { background: var(--raise); border-radius: 10px; padding: 9px 14px; max-width: 85%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.who { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; font-size: 13px; color: var(--soft); margin-bottom: 6px; }
+.who b { font: 600 13px var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.phase { font-size: 14px; color: var(--soft); }
+.phase::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 8px; animation: beat 1.4s ease-in-out infinite; }
+@keyframes beat { 50% { opacity: .25; } }
+details.think { border: 1px solid var(--line); border-radius: var(--r); margin: 0 0 12px; }
+details.think summary { cursor: pointer; padding: 7px 12px; font-size: 13.5px; color: var(--soft); border-radius: var(--r); }
+details.think summary:hover { color: var(--ink); }
+details.think .body { padding: 2px 14px 12px; font-size: 14px; color: var(--soft); max-height: 340px; overflow-y: auto; }
+.foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 12px; font-size: 13px; color: var(--soft); }
+.foot .spark { width: 96px; height: 22px; }
+.foot .stat b { color: var(--ink); font-weight: 600; }
+.foot .acts { margin-left: auto; display: flex; gap: 16px; }
+.note { border: 1px solid var(--warn); background: var(--warn-wash); border-radius: var(--r); padding: 9px 12px; margin-top: 10px; font-size: 14px; overflow-wrap: anywhere; }
+.note b { color: var(--warn); }
+
+/* Rendered Markdown */
+.md { overflow-wrap: anywhere; }
+.md > .b + .b { margin-top: .8em; }
+.md p, .md ul, .md ol, .md blockquote, .md h1, .md h2, .md h3, .md h4, .md h5, .md h6, .md figure { margin: 0; }
+.md h1 { font-size: 1.4em; line-height: 1.3; } .md h2 { font-size: 1.22em; line-height: 1.35; } .md h3 { font-size: 1.08em; } .md h4, .md h5, .md h6 { font-size: 1em; }
+.md > .b + .b:has(> h1, > h2, > h3) { margin-top: 1.4em; }
+.md ul, .md ol { padding-left: 1.6em; } .md li + li { margin-top: .25em; } .md li > * + * { margin-top: .4em; }
+.md li.task { list-style: none; margin-left: -1.4em; } .md li.task input { margin: 0 .5em 0 0; }
+.md blockquote { border-left: 2px solid var(--line-strong); padding-left: 14px; color: var(--soft); } .md blockquote > * + * { margin-top: .6em; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 0; }
+.md a { color: var(--accent); text-underline-offset: 3px; }
+.md code { font-family: var(--mono); font-size: .88em; background: var(--raise); border-radius: 4px; padding: .12em .36em; }
+.md .code { border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
+.md .code figcaption { display: flex; justify-content: space-between; align-items: center; background: var(--raise); padding: 5px 12px; font-size: 12.5px; color: var(--soft); }
+.md .code pre { margin: 0; padding: 12px; overflow-x: auto; line-height: 1.5; } .md .code code { background: none; padding: 0; font-size: 13px; overflow-wrap: normal; }
+.md .table { overflow-x: auto; } .md table { border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+.md th, .md td { border-bottom: 1px solid var(--line); padding: 6px 14px 6px 0; text-align: left; vertical-align: top; overflow-wrap: normal; } .md th { border-color: var(--line-strong); font-weight: 600; }
+
+#empty { padding: 9vh 0 0; max-width: 560px; }
+#empty h2 { font-size: 24px; line-height: 1.25; margin: 0 0 8px; font-weight: 600; text-wrap: balance; }
+#empty p { margin: 0 0 16px; color: var(--soft); }
+#empty .md { margin-bottom: 16px; }
+#starters { display: grid; gap: 8px; justify-items: start; }
+#starters .btn { white-space: normal; text-align: left; }
+
+#dock { padding: 0 24px 14px; }
+#form { max-width: 752px; margin: 0 auto; }
+.composer { display: flex; align-items: flex-end; gap: 8px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--field); padding: 7px; }
+.composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+#input { border: 0; background: none; resize: none; padding: 6px 8px; font-size: 15px; max-height: 40vh; outline: none; }
+.under { display: flex; justify-content: space-between; gap: 6px 16px; flex-wrap: wrap; font-size: 12.5px; color: var(--soft); margin-top: 7px; padding: 0 4px; }
+kbd { font: 12px var(--mono); }
+#toast { position: fixed; z-index: 25; left: 50%; bottom: 120px; transform: translateX(-50%); background: var(--ink); color: var(--bg); border-radius: var(--r); padding: 9px 14px; font-size: 14px; display: flex; gap: 14px; }
+#toast button { background: none; border: 0; color: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; padding: 0; }
+#shade { display: none; }
+#close { display: none; }
+
+@media (max-width: 900px) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  #side { position: fixed; inset: 0 auto 0 0; width: min(320px, 88vw); z-index: 20; visibility: hidden; transform: translateX(-100%); transition: transform .16s, visibility .16s; }
+  body.open #side { visibility: visible; transform: none; }
+  body.open #shade { display: block; position: fixed; inset: 0; background: rgb(0 0 0 / .45); z-index: 15; }
+  #menu { display: block; position: sticky; left: 0; background: var(--bg); border: 0; border-right: 1px solid var(--line); padding: 0 14px; font-size: 14px; font-weight: 600; z-index: 2; }
+  #close { display: block; }
+  #chat { padding: 20px 16px; } #dock { padding: 0 12px 10px; }
+  .tile { padding: 8px 12px; min-width: 92px; } .tile .v { font-size: 17px; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+
+<aside id="side" aria-label="Engine and hardware settings">
+  <div class="side-top"><h1>blood_infer</h1><button class="link" id="close" type="button">Close</button></div>
+
+  <section aria-label="Server">
+    <label class="label" for="base">Server</label>
+    <form class="row" id="connect"><input id="base" type="text" spellcheck="false" autocomplete="off" inputmode="url"><button class="btn" id="refresh">Connect</button></form>
+    <p class="state" id="state" data-s="wait" role="status"><span class="dot"></span><span id="state-text">Connecting</span></p>
+    <div id="live" hidden>
+      <div class="ram">
+        <div class="label"><span>RAM</span><output class="num" id="ram-text"></output></div>
+        <div class="ram-bar" id="ram-bar" role="img"><i id="ram-used"></i><i id="ram-need"></i></div>
+        <p class="hint" id="ram-hint"></p>
+      </div>
+      <dl class="facts num" id="facts"></dl>
+    </div>
+  </section>
+
+  <section>
+    <h2 id="models-h">Model</h2>
+    <div class="models" id="models" role="radiogroup" aria-labelledby="models-h"></div>
+    <p class="hint" id="models-hint"></p>
+  </section>
+
+  <section>
+    <fieldset class="chips" id="backend"><legend>Backend</legend></fieldset>
+    <p class="hint" id="backend-hint"></p>
+  </section>
+
+  <section id="puli" hidden>
+    <h2>Puli options</h2>
+    <fieldset class="chips five field" id="ctx"><legend>Context window</legend></fieldset>
+    <fieldset class="chips field" id="kv"><legend>KV cache</legend></fieldset>
+    <fieldset class="chips five field" id="effort"><legend>Reasoning effort</legend></fieldset>
+    <label class="switch">GPU in fp16<input type="checkbox" id="fp16" role="switch"><small id="fp16-hint"></small></label>
+  </section>
+
+  <section id="dory2" hidden>
+    <h2>Dory2 options</h2>
+    <div class="field">
+      <label class="label" for="loops"><span>Loop depth</span><output id="loops-out" class="num"></output></label>
+      <input type="range" id="loops" min="1" max="4" step="1">
+      <div class="ticks num" id="loops-ticks" aria-hidden="true"></div>
+      <p class="hint">More loops are slower and more accurate. <button class="link" id="loops-auto" type="button">Use the model's default</button></p>
+    </div>
+    <label class="switch">Self-speculative drafting<input type="checkbox" id="speculate" role="switch"><small>Drafts at 1 loop, then checks at the chosen depth.</small></label>
+    <label class="switch">Skip thinking<input type="checkbox" id="noThink" role="switch"><small>Answers without reasoning first.</small></label>
+  </section>
+
+  <section>
+    <h2>Sampling</h2>
+    <div class="grid2">
+      <label class="field"><span class="label">Temperature</span><input type="number" id="temperature" min="0" max="100" step="0.05"></label>
+      <label class="field"><span class="label">Top-P</span><input type="number" id="topP" min="0" max="1" step="0.01"></label>
+      <label class="field"><span class="label">Top-K</span><input type="number" id="topK" min="0" step="1"></label>
+      <label class="field"><span class="label">Max tokens</span><input type="number" id="maxTokens" min="1" step="1"></label>
+      <label class="field"><span class="label">Seed</span><input type="number" id="seed" min="0" step="1"></label>
+    </div>
+    <p class="hint">Empty fields use the server's defaults. Temperature 0 always takes the likeliest token.</p>
+  </section>
+
+  <section>
+    <label class="label" for="system">System prompt</label>
+    <textarea id="system" rows="4" placeholder="None"></textarea>
+  </section>
+
+  <section>
+    <fieldset class="chips" id="theme"><legend>Theme</legend></fieldset>
+  </section>
+</aside>
+<div id="shade"></div>
+
+<main>
+  <div id="strip" role="group" aria-label="Telemetry for the latest reply">
+    <button id="menu" type="button" aria-controls="side" aria-expanded="false">Settings</button>
+    <div class="tile"><div class="k">First token</div><div class="v num" id="t-ttft">–</div><div class="s num" id="t-ttft-s"></div></div>
+    <div class="tile"><div class="k">Prefill</div><div class="v num" id="t-pre">–</div><div class="s num" id="t-pre-s"></div></div>
+    <div class="tile"><div class="k">Decode</div><div class="v num" id="t-dec">–</div><div class="s num" id="t-dec-s"></div></div>
+    <div class="tile"><div class="k">Tokens</div><div class="v num" id="t-tok">–</div><div class="s num" id="t-tok-s"></div></div>
+    <div class="tile chart"><div class="k">Decode speed, this reply</div><div class="spark" id="t-spark"></div></div>
+    <div class="tile chart"><div class="k num" id="t-ses">Session</div><div class="spark" id="t-spark-s"></div></div>
+  </div>
+
+  <div id="scroll" tabindex="-1">
+    <div id="chat">
+      <div id="empty">
+        <h2 id="empty-h"></h2>
+        <div id="empty-body"></div>
+        <div id="starters"></div>
+      </div>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <div id="dock">
+    <form id="form">
+      <div class="composer">
+        <textarea id="input" rows="1" aria-label="Message" placeholder="Message"></textarea>
+        <button class="btn main" id="send">Send</button>
+      </div>
+      <div class="under"><span><kbd>Enter</kbd> sends, <kbd>Shift+Enter</kbd> adds a line, <kbd>Esc</kbd> stops</span><button class="link" id="clear" type="button">Clear chat</button></div>
+    </form>
+  </div>
+</main>
+<div id="tip" hidden></div>
+<div id="toast" role="status" hidden><span></span><button type="button">Undo</button></div>
+<div class="sr" id="say" role="status"></div>
+
+<script id="core">
+'use strict';
+// Everything here is free of the page, so test_logic.mjs can run it in Node.
+const Core = (() => {
+  const escapeHtml = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  // --- Markdown ------------------------------------------------------------------------------
+  // All text goes through escapeHtml before any tag is added, and only http, https and mailto links
+  // become links. Images are shown as links, so that a reply can't make the page fetch anything.
+
+  function inline(src) {
+    const kept = [];
+    const keep = html => `\uE000${kept.push(html) - 1}\uE001`;
+    let s = src.replace(/[\uE000\uE001]/g, '');
+    s = s.replace(/\\([\\`*_{}[\]()#+\-.!|~<>])/g, (_, c) => keep(escapeHtml(c)));
+    s = s.replace(/(`+)([^\n]*?[^`])\1(?!`)/g, (_, t, code) => keep(`<code>${escapeHtml(/^ .* $/.test(code) && code.trim() ? code.slice(1, -1) : code)}</code>`));
+    s = escapeHtml(s);
+    const open = url => keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">`);
+    s = s.replace(/!?\[([^\]\n]{1,500})\]\(((?:https?:\/\/|mailto:)[^\s()]{1,2000}(?:\([^\s()]{0,500}\)[^\s()]{0,500})?)(?:\s+(?:&quot;|&#39;)[^\n]{0,300}?(?:&quot;|&#39;))?\)/gi, (_, text, url) => open(url) + text + keep('</a>'));
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<\uE000\uE001]{1,2000})/g, (_, lead, url) => {
+      // Entities end in ';', so only a quote or bracket entity counts as trailing punctuation.
+      const tail = /(?:&quot;|&#39;|&gt;|&lt;|[.,:!?*_)])+$/.exec(url)?.[0] ?? '';
+      const bare = url.slice(0, url.length - tail.length);
+      return lead + open(bare) + keep(bare) + keep('</a>') + tail;
+    });
+    s = s.replace(/\*\*(?=\S)((?:(?!\*\*)[^]){1,3000}?)\*\*(?!\*)/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^\w])__(?=\S)((?:(?!__)[^]){1,3000}?)__(?!\w)/g, '$1<strong>$2</strong>');
+    s = s.replace(/(^|[^*])\*(?=[^\s*])([^*]{0,3000}?[^\s*])\*(?!\*)/g, '$1<em>$2</em>');
+    s = s.replace(/(^|[^\w])_(?=[^\s_])([^_]{0,3000}?[^\s_])_(?!\w)/g, '$1<em>$2</em>');
+    s = s.replace(/~~(?=\S)([^~]{1,3000}?)~~/g, '<del>$1</del>');
+    s = s.replace(/ *\n/g, '<br>');
+    return s.replace(/\uE000(\d+)\uE001/g, (_, i) => kept[i]);
+  }
+
+  const FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^`]*)$/;
+  const HEADING = /^ {0,3}(#{1,6})\s+(.*)$/;
+  const RULE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+  const QUOTE = /^ {0,3}> ?/;
+  const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])(?:(\s+)(.*)|)$/;
+  const SEPARATOR = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+  const DEEPEST = 12;
+
+  const cells = line => line.trim().replace(/^\|/, '').replace(/((?:^|[^\\]))\|$/, '$1').split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'));
+  const isTable = (lines, i) => i + 1 < lines.length && lines[i].includes('|') && lines[i + 1].includes('-') && SEPARATOR.test(lines[i + 1]) && cells(lines[i]).length === cells(lines[i + 1]).length;
+  const indent = line => /^\s*/.exec(line)[0].length;
+
+  /** Markdown as a list of HTML blocks. An unclosed fence is an open code block, as while streaming. */
+  function blocks(src, depth = 0) {
+    const lines = Array.isArray(src) ? src : String(src).replace(/\r\n?/g, '\n').replace(/\t/g, '    ').split('\n');
+    const out = [];
+    if (depth > DEEPEST) return [`<p>${escapeHtml(lines.join('\n'))}</p>`];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i++; continue; }
+      let m;
+      if ((m = FENCE.exec(line))) {
+        const [, lead, mark, info] = m;
+        const code = [];
+        const closes = l => { const t = l.trim(); return t.length >= mark.length && t[0] === mark[0] && [...t].every(c => c === mark[0]); };
+        for (i++; i < lines.length && !closes(lines[i]); i++) code.push(lines[i].slice(Math.min(lead.length, indent(lines[i]))));
+        i++;
+        out.push(`<figure class="code"><figcaption><span>${escapeHtml(info.trim().split(/\s+/)[0] || 'text')}</span><button type="button" class="link" data-act="copy-code">Copy</button></figcaption><pre tabindex="0"><code>${escapeHtml(code.join('\n'))}</code></pre></figure>`);
+      } else if ((m = HEADING.exec(line))) {
+        out.push(`<h${m[1].length}>${inline(m[2].replace(/\s+#+\s*$/, ''))}</h${m[1].length}>`);
+        i++;
+      } else if (RULE.test(line)) {
+        out.push('<hr>');
+        i++;
+      } else if (QUOTE.test(line)) {
+        const inner = [];
+        for (; i < lines.length && lines[i].trim() && (QUOTE.test(lines[i]) || !starts(lines, i)); i++) inner.push(lines[i].replace(QUOTE, ''));
+        out.push(`<blockquote>${blocks(inner, depth + 1).join('')}</blockquote>`);
+      } else if (isTable(lines, i)) {
+        const align = cells(lines[i + 1]).map(c => (/^:-+:$/.test(c) ? 'center' : /-:$/.test(c) ? 'right' : ''));
+        const row = (line, tag) => { const c = cells(line); return `<tr>${align.map((a, k) => `<${tag}${a ? ` style="text-align:${a}"` : ''}>${inline(c[k] ?? '')}</${tag}>`).join('')}</tr>`; };
+        const head = row(line, 'th');
+        const body = [];
+        for (i += 2; i < lines.length && lines[i].trim() && lines[i].includes('|'); i++) body.push(row(lines[i], 'td'));
+        out.push(`<div class="table"><table><thead>${head}</thead><tbody>${body.join('')}</tbody></table></div>`);
+      } else if (ITEM.test(line)) {
+        const [html, next] = list(lines, i, depth);
+        out.push(html);
+        i = next;
+      } else {
+        const text = [line.trim()];
+        for (i++; i < lines.length && lines[i].trim() && !starts(lines, i); i++) text.push(lines[i].trim());
+        out.push(`<p>${inline(text.join('\n'))}</p>`);
+      }
+    }
+    return out;
+  }
+
+  /** Whether line `i` ends a paragraph by starting something else. */
+  function starts(lines, i) {
+    const l = lines[i], m = ITEM.exec(l);
+    return FENCE.test(l) || HEADING.test(l) || RULE.test(l) || QUOTE.test(l) || isTable(lines, i) || (m && m[4] && (!/\d/.test(m[2]) || parseInt(m[2]) === 1));
+  }
+
+  function list(lines, i, depth) {
+    const first = ITEM.exec(lines[i]);
+    const base = first[1].length, ordered = /\d/.test(first[2]), kind = first[2].slice(-1);
+    const items = [];
+    while (i < lines.length) {
+      const m = ITEM.exec(lines[i]);
+      if (!m || m[1].length < base || m[1].length > base + 1 || m[2].slice(-1) !== kind || RULE.test(lines[i])) break;
+      const inside = base + m[2].length + 1;
+      const body = [m[4] ?? ''];
+      for (i++; i < lines.length; i++) {
+        const l = lines[i];
+        if (!l.trim()) {
+          const after = lines[i + 1];
+          if (after === undefined || !after.trim() || indent(after) < base + 2) break;
+          body.push('');
+        } else if (indent(l) >= base + 2) body.push(l.slice(Math.min(indent(l), inside)));
+        else if (!ITEM.test(l) && !starts(lines, i)) body.push(l.trim());
+        else break;
+      }
+      // Blank lines between items keep the list going.
+      let next = i;
+      while (next < lines.length && !lines[next].trim()) next++;
+      const follows = next < lines.length && ITEM.exec(lines[next]);
+      if (follows && follows[1].length >= base) i = next;
+      const task = /^\[([ xX])\]\s+/.exec(body[0]);
+      if (task) body[0] = body[0].slice(task[0].length);
+      const inner = blocks(body, depth + 1).map(b => /^<p>[^]*<\/p>$/.test(b) ? `<div>${b.slice(3, -4)}</div>` : b);
+      if (task) items.push(`<li class="task"><input type="checkbox" disabled${task[1] === ' ' ? '' : ' checked'}>${(inner[0] ?? '').replace(/^<div>|<\/div>$/g, '')}${inner.slice(1).join('')}</li>`);
+      else items.push(`<li>${inner.join('')}</li>`);
+    }
+    const from = ordered && parseInt(first[2]) !== 1 ? ` start="${parseInt(first[2])}"` : '';
+    return [`<${ordered ? 'ol' : 'ul'}${from}>${items.join('')}</${ordered ? 'ol' : 'ul'}>`, i];
+  }
+
+  // --- The server's protocol -----------------------------------------------------------------
+
+  /** Splits an event stream into the data of its events. Comments (`: still working`) are dropped. */
+  class Events {
+    constructor() { this.rest = ''; }
+    feed(text) {
+      const lines = (this.rest + text).split('\n');
+      this.rest = lines.pop();
+      return lines.map(l => l.replace(/\r$/, '')).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim());
+    }
+  }
+
+  const BACKENDS = [
+    { id: '', name: 'Auto', sub: 'engine picks', hint: 'Leaves the choice to the server and its engine.' },
+    { id: 'cpu', name: 'CPU', sub: '12t Oryon', hint: 'All matrix work on the 12 Oryon cores.' },
+    { id: 'gpu', name: 'GPU', sub: 'Adreno X1-85', hint: 'Matrix work on the Adreno GPU, through Vulkan.' },
+    { id: 'hybrid', name: 'Hybrid', sub: 'CPU, then GPU', hint: 'Reads the prompt on the CPU and writes the reply on the GPU.' },
+    { id: 'tri', name: 'TRI', sub: 'CPU+GPU+NPU', hint: 'Splits every large matrix between the CPU, the GPU and the Hexagon NPU.' },
+  ];
+  /** What each engine's --backend takes. dory2.exe has no hybrid and would refuse the request. */
+  const ENGINE_BACKENDS = { puli: ['', 'cpu', 'gpu', 'hybrid', 'tri'], dory2: ['', 'cpu', 'gpu', 'tri'] };
+  const CONTEXTS = [4096, 16384, 32768, 131072];
+  const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+  /** Memory the server wants free beside a model's weights (SPARE in server.blood). */
+  const SPARE = 2 ** 30;
+  /** Dory2's effective layers: 52 at one loop, and 24 recurrent ones more for each further loop. */
+  const layers = loops => 52 + 24 * (loops - 1);
+
+  const real = (x, low, high) => { const v = parseFloat(x); return Number.isFinite(v) && v >= low && v <= high ? v : undefined; };
+  const whole = (x, low) => { const v = Number(x); return x !== '' && x != null && Number.isSafeInteger(v) && v >= low ? v : undefined; };
+
+  /** The body for POST /v1/chat/completions. An option the engine lacks would be refused, so each goes only
+   *  to the engine that has it. */
+  function buildRequest(set, model, messages) {
+    const b = { messages, stream: true, stream_options: { include_usage: true } };
+    if (model) b.model = model.id;
+    const put = (key, v) => { if (v !== undefined && v !== '' && v !== false) b[key] = v; };
+    put('temperature', real(set.temperature, 0, 100));
+    put('top_p', real(set.topP, 0, 1));
+    put('top_k', whole(set.topK, 0));
+    put('max_tokens', whole(set.maxTokens, 1));
+    put('seed', whole(set.seed, 0));
+    const engine = model?.engine;
+    const backend = backendFor(set, engine);
+    if (engine === 'puli') {
+      put('backend', backend);
+      put('ctx', whole(set.ctx, 1));
+      put('kv_quant', set.kv);
+      put('reasoning_effort', set.effort);
+      put('fp16', set.fp16 && backend !== 'cpu');
+    } else if (engine === 'dory2') {
+      put('backend', backend);
+      if (set.loops) b.loops = Math.min(set.loops, model.max_loops || 4);
+      put('speculate', !!set.speculate);
+      put('no_think', !!set.noThink);
+    }
+    return b;
+  }
+
+  function backendFor(set, engine) {
+    const b = set.backend?.[engine] ?? '';
+    return ENGINE_BACKENDS[engine]?.includes(b) ? b : '';
+  }
+
+  /** The messages to send: the system prompt, then every turn that has text. Reasoning isn't sent back. */
+  function conversation(system, chat) {
+    const clean = t => t.replace(/\0/g, '');
+    const out = system.trim() ? [{ role: 'system', content: clean(system.trim()) }] : [];
+    for (const m of chat) if (m.role === 'user' || m.text) out.push({ role: m.role, content: clean(m.text) });
+    return out;
+  }
+
+  /** What the last chunk's `timings` and the usage chunk say. Parts the engine didn't report are undefined. */
+  function readTimings(t = {}, u = null) {
+    const out = {
+      loadMs: t.load_ms, promptMs: t.prompt_ms, promptN: t.prompt_n, cacheN: t.cache_n,
+      predictedMs: t.predicted_ms, predictedN: t.predicted_n ?? u?.completion_tokens, decode: t.predicted_per_second,
+    };
+    if (out.promptN > 0 && out.promptMs > 0) out.prefill = out.promptN / (out.promptMs / 1000);
+    if (out.decode === undefined && out.predictedN > 1 && out.predictedMs > 0) out.decode = (out.predictedN - 1) / (out.predictedMs / 1000);
+    const prompt = u?.prompt_tokens ?? (out.promptN === undefined ? undefined : out.promptN + (out.cacheN ?? 0));
+    if (prompt !== undefined) out.promptTotal = prompt;
+    out.total = u?.total_tokens ?? (prompt !== undefined && out.predictedN !== undefined ? prompt + out.predictedN : undefined);
+    for (const k in out) if (out[k] === undefined) delete out[k];
+    return out;
+  }
+
+  // --- Measuring a reply as it comes -----------------------------------------------------------
+
+  const median = xs => { if (!xs.length) return undefined; const s = [...xs].sort((a, b) => a - b), h = s.length >> 1; return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2; };
+
+  /** Times are in ms. The server sends an event as soon as the engine says something, which is one token
+   *  unless it drafts ahead; then the text's length has to do as a guess until the engine's own count comes. */
+  class Meter {
+    constructor(start, drafts) { this.start = start; this.drafts = drafts; this.at = []; this.n = []; this.tokens = 0; this.think = 0; this.gaps = []; this.points = []; }
+    add(now, pieces) {
+      let n = 0;
+      for (const p of pieces) {
+        const k = this.drafts ? Math.max(1, Math.round(p.text.length / 4)) : 1;
+        n += k;
+        if (p.reasoning) { this.think += k; this.thinkFrom ??= now; } else { this.answerAt ??= now; }
+      }
+      if (!n) return;
+      const last = this.at.at(-1);
+      if (last !== undefined && now > last) this.gaps.push(now - last);
+      this.at.push(now); this.n.push(n); this.tokens += n;
+      const from = Math.max(0, this.at.length - 9), span = now - this.at[from];
+      if (span > 0) { let sum = 0; for (let i = from + 1; i < this.n.length; i++) sum += this.n[i]; this.points.push(sum / (span / 1000)); }
+    }
+    get ttft() { return this.at.length ? this.at[0] - this.start : undefined; }
+    get gap() { return median(this.gaps); }
+    /** Tokens after the first, over the time they took. */
+    get rate() { const span = this.at.at(-1) - this.at[0]; return span > 0 ? (this.tokens - this.n[0]) / (span / 1000) : undefined; }
+    get recent() { return this.points.at(-1); }
+    thinkMs(now) { return this.thinkFrom === undefined ? 0 : (this.answerAt ?? now) - this.thinkFrom; }
+  }
+
+  /** At most `most` points, each the mean of those it stands for. */
+  function thin(points, most) {
+    if (points.length <= most) return points.slice();
+    return Array.from({ length: most }, (_, i) => {
+      const part = points.slice(Math.floor(i * points.length / most), Math.floor((i + 1) * points.length / most));
+      return part.reduce((a, b) => a + b, 0) / part.length;
+    });
+  }
+
+  // --- Words -----------------------------------------------------------------------------------
+
+  const gb = n => `${(n / 1e9).toFixed(n < 9.95e9 ? 2 : 1)} GB`;
+  const time = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)} s` : `${Math.floor(ms / 60000)} m ${Math.floor(ms % 60000 / 1000)} s`;
+  const speed = x => x >= 100 ? Math.round(x).toLocaleString('en-US') : x.toFixed(x < 10 ? 2 : 1);
+  function badge(m) {
+    if (m.engine === 'puli') { const size = /(\d+)b\b/i.exec(m.id); return `Puli ${size ? `${size[1]}B ` : ''}Ternary`; }
+    return m.engine === 'dory2' ? 'Dory2 Looped GDP' : 'GGUF';
+  }
+  /** A server address as people type it, without the parts the page adds itself. */
+  function cleanBase(text) {
+    let s = text.trim();
+    if (s && !/^https?:\/\//i.test(s)) s = `http://${s}`;
+    return s.replace(/\/+$/, '').replace(/\/v1$/i, '');
+  }
+
+  return { escapeHtml, inline, blocks, Events, BACKENDS, ENGINE_BACKENDS, CONTEXTS, EFFORTS, SPARE, layers, buildRequest, backendFor, conversation, readTimings, Meter, thin, median, gb, time, speed, badge, cleanBase };
+})();
+</script>
+
+<script id="app">
+'use strict';
+(() => {
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids.filter(k => k != null)); return e; };
+const store = {
+  get(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } },
+  set(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch { /* full, or not allowed */ } },
+};
+
+const LOCAL = 'http://127.0.0.1:8080';
+const set = {
+  base: '', model: '', backend: {}, ctx: '', kv: 'f16', effort: '', fp16: false, loops: 0, speculate: false, noThink: false,
+  temperature: '', topP: '', topK: '', maxTokens: '1024', seed: '', system: '', theme: 'system', ...store.get('blood.settings', {}),
+};
+const save = () => store.set('blood.settings', set);
+
+let base = set.base || (/^https?:$/.test(location.protocol) ? location.origin : LOCAL);
+let health = null, models = [], online = false, attempt = 0;
+/** Messages as { role, text } and, for replies, what was measured. */
+let chat = store.get('blood.chat', []).map(m => m.busy ? { ...m, busy: false, stopped: true } : m);
+let job = null;   // The reply being made: { msg, meter, abort, phase }
+const saveChat = () => store.set('blood.chat', chat);
+const current = () => models.find(m => m.id === set.model) ?? null;
+
+// --- Connection --------------------------------------------------------------------------------
+
+async function getJson(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(5000), cache: 'no-store' });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+async function readHealth(from) {
+  const h = await getJson(`${from}/health`);
+  if (h?.status !== 'ok' || !h.memory || !Array.isArray(h.engines)) throw new Error('not blood_infer');
+  return h;
+}
+
+/** Asks for the server's state, and for its models when it is new, restarted or `anew`. */
+async function poll(anew) {
+  const mine = ++attempt;
+  let why = '';
+  try {
+    let h;
+    try { h = await readHealth(base); } catch (e) {
+      // This page may come from some other web server; the engine is then at its usual place.
+      if (set.base || base === LOCAL) throw e;
+      h = await readHealth(LOCAL);
+      if (mine !== attempt) return;
+      base = LOCAL;
+      $('base').value = base;
+    }
+    const restarted = !health || h.uptime_s < health.uptime_s;
+    const list = anew || !online || restarted ? (await getJson(`${base}/v1/models`)).data : models;
+    if (mine !== attempt) return;
+    const fresh = list !== models;
+    health = h; models = list; online = true;
+    if (fresh) { chooseModel(); drawModels(); drawOptions(); }
+  } catch (e) {
+    if (mine !== attempt) return;
+    online = false;
+    why = e.name === 'TimeoutError' ? 'No answer within 5 s' : e.message === 'not blood_infer' ? 'Something else answers here, not blood_infer' : /^HTTP/.test(e.message) ? `The server answered ${e.message}` : 'Can’t reach the server';
+  }
+  drawState(why);
+  drawEmpty();
+}
+
+function chooseModel() {
+  if (current()) return;
+  set.model = (models.find(m => m.id === health.default_model) ?? models.find(m => m.ready) ?? models[0])?.id ?? '';
+}
+
+let timer = 0;
+async function watch() {
+  clearTimeout(timer);
+  if (!document.hidden) await poll(false);
+  clearTimeout(timer);
+  timer = setTimeout(watch, job ? 2000 : 5000);
+}
+
+let lastWhy = 'Connecting';
+function drawState(why = lastWhy) {
+  lastWhy = why;
+  $('state').dataset.s = online ? 'on' : 'off';
+  const text = online ? 'Connected' : why;
+  if ($('state-text').textContent !== text) $('state-text').textContent = text;
+  $('refresh').textContent = online ? 'Refresh' : 'Connect';
+  $('live').hidden = !online;
+  if (!online) return;
+  const { free_bytes: free, total_bytes: total } = health.memory, m = current(), up = health.loaded_model;
+  const need = m && m.ready && !up ? m.size_bytes + Core.SPARE : 0;
+  $('ram-text').textContent = `${Core.gb(free)} free of ${Core.gb(total)}`;
+  $('ram-used').style.width = `${total ? (total - free) / total * 100 : 0}%`;
+  $('ram-need').style.width = `${total ? Math.min(need, free) / total * 100 : 0}%`;
+  $('ram-need').className = need > free ? 'ram-need-over' : '';
+  $('ram-bar').setAttribute('aria-label', `${Core.gb(total - free)} of ${Core.gb(total)} in use`);
+  $('ram-hint').hidden = !need;
+  $('ram-hint').className = need > free ? 'hint warn' : 'hint';
+  $('ram-hint').textContent = need > free ? `This model needs about ${Core.gb(need)} free. Close something or the server will refuse it.` : `This model will take about ${Core.gb(need)}.`;
+  const queued = health.waiting - (up?.busy ? 1 : 0);
+  const facts = [
+    ['Engine', up ? `${up.id}, ${up.busy ? 'running' : up.warm ? 'kept warm' : 'loaded'}` : 'none loaded'],
+    up && ['Process', `${up.pid}`],
+    queued > 0 && ['Waiting', `${queued} request${queued > 1 ? 's' : ''}`],
+    ['Can run', health.engines.join(', ') || 'no engines found'],
+    ['Models', `${health.models}`],
+    ['Served', `${health.served} in ${Core.time(health.uptime_s * 1000)}`],
+  ].filter(Boolean);
+  $('facts').replaceChildren(...facts.flatMap(([k, v]) => [el('dt', { textContent: k }), el('dd', { textContent: v })]));
+}
+
+// --- Settings ----------------------------------------------------------------------------------
+
+function pick(name, value, checked, disabled, onpick, ...body) {
+  const input = el('input', { type: 'radio', name, value, checked, disabled });
+  input.addEventListener('change', () => { onpick(value); save(); });
+  return el('label', { className: 'pick' }, input, el('span', {}, ...body));
+}
+
+function drawModels() {
+  $('models').replaceChildren(...models.map(m => pick('model', m.id, m.id === set.model, !m.ready, id => { set.model = id; drawOptions(); drawState(); drawEmpty(); },
+    el('b', { textContent: m.id }),
+    el('small', {}, el('span', { className: 'badge', textContent: Core.badge(m) }), el('span', { textContent: m.quantization }), el('span', { className: 'num', textContent: Core.gb(m.size_bytes) }), m.context_length ? el('span', { textContent: `${Math.round(m.context_length / 1024)}K context` }) : null))));
+  $('models-hint').textContent = !models.length ? (online ? 'The server found no models. Start it with --models-dir DIR.' : 'Models show up once the server is connected.') : models.some(m => !m.ready) ? 'Greyed-out models have no engine that can run them.' : '';
+}
+
+function chips(id, options, value, onpick) {
+  $(id).replaceChildren($(id).querySelector('legend'), ...options.map(o => {
+    const p = pick(id, o.id, o.id === value, !!o.off, onpick, o.name, o.sub ? el('small', { textContent: o.sub }) : null);
+    p.classList.add(o.wide ? 'w3' : 'w2');
+    if (o.off) p.title = o.off;
+    return p;
+  }));
+}
+
+function drawOptions() {
+  const m = current(), engine = m?.engine;
+  const allowed = Core.ENGINE_BACKENDS[engine] ?? [''];
+  const backend = Core.backendFor(set, engine);
+  chips('backend', Core.BACKENDS.map((b, i) => ({ ...b, wide: i > 2, off: allowed.includes(b.id) ? '' : m ? `${engine} has no ${b.id} backend` : 'Connect and choose a model first' })), backend, v => { set.backend[engine] = v; drawOptions(); $('backend').querySelector(':checked')?.focus(); });
+  $('backend-hint').textContent = Core.BACKENDS.find(b => b.id === backend).hint + (engine === 'dory2' ? ' Dory2 has no hybrid backend.' : '');
+  $('puli').hidden = engine !== 'puli';
+  $('dory2').hidden = engine !== 'dory2';
+  if (engine === 'puli') {
+    chips('ctx', [{ id: '', name: 'Auto' }, ...Core.CONTEXTS.map(n => ({ id: String(n), name: `${n / 1024}K`, off: m.context_length && n > m.context_length ? 'More than this model takes' : '' }))], set.ctx, v => { set.ctx = v; });
+    chips('kv', [{ id: 'f16', name: 'f16', sub: 'default', wide: true }, { id: 'q8', name: 'q8', sub: 'half the memory', wide: true }], set.kv, v => { set.kv = v; });
+    chips('effort', [{ id: '', name: 'Auto' }, ...Core.EFFORTS.map(e => ({ id: e, name: { medium: 'Med', xhigh: 'X-high' }[e] ?? e[0].toUpperCase() + e.slice(1) }))], set.effort, v => { set.effort = v; });
+    $('fp16').disabled = backend === 'cpu' || backend === 'tri';
+    $('fp16').checked = backend === 'tri' || (set.fp16 && backend !== 'cpu');
+    $('fp16-hint').textContent = backend === 'cpu' ? 'Only for the GPU.' : backend === 'tri' ? 'TRI always runs its GPU part in fp16.' : 'Faster, and off by about 0.1%. It only matters where the GPU runs.';
+  }
+  if (engine === 'dory2') {
+    const most = m.max_loops || 4;
+    $('loops').max = most;
+    $('loops').value = Math.min(set.loops || most, most);
+    $('loops-ticks').replaceChildren(...Array.from({ length: most }, (_, i) => el('span', { textContent: i + 1 })));
+    drawLoops();
+    $('speculate').checked = set.speculate;
+    $('noThink').checked = set.noThink;
+  }
+  // The engines' own defaults, from their usage texts.
+  $('temperature').placeholder = '0';
+  $('topP').placeholder = '0.95';
+  $('topK').placeholder = engine === 'puli' ? '64' : engine === 'dory2' ? '0 (all)' : '';
+  $('maxTokens').placeholder = '512';
+  $('seed').placeholder = 'Random';
+}
+
+function drawLoops() {
+  const n = Math.min(set.loops, +$('loops').max);
+  $('loops-out').textContent = n ? `${n} (${Core.layers(n)} layers)` : 'Model default';
+  $('loops').setAttribute('aria-valuetext', $('loops-out').textContent);
+  $('loops-auto').hidden = !n;
+}
+
+function setTheme() {
+  if (set.theme === 'system') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = set.theme;
+}
+
+function openSide(yes) {
+  document.body.classList.toggle('open', yes);
+  $('menu').setAttribute('aria-expanded', String(yes));
+  (yes ? $('close') : $('menu')).focus();
+}
+
+function wireSettings() {
+  $('base').value = base;
+  $('connect').addEventListener('submit', e => {
+    e.preventDefault();
+    const typed = Core.cleanBase($('base').value);
+    if (typed !== base) { base = typed || LOCAL; set.base = typed; health = null; models = []; online = false; save(); drawModels(); }
+    $('base').value = base;
+    $('state').dataset.s = 'wait';
+    $('state-text').textContent = 'Connecting';
+    poll(true);
+  });
+  for (const key of ['temperature', 'topP', 'topK', 'maxTokens', 'seed']) {
+    const box = $(key);
+    box.value = set[key];
+    box.addEventListener('change', () => {
+      // Whatever the server would refuse goes back to what it was.
+      if (!box.checkValidity()) { box.reportValidity(); box.value = set[key]; return; }
+      set[key] = box.value;
+      save();
+    });
+  }
+  $('system').value = set.system;
+  $('system').addEventListener('input', () => { set.system = $('system').value; save(); });
+  for (const key of ['fp16', 'speculate', 'noThink']) $(key).addEventListener('change', () => { set[key] = $(key).checked; save(); });
+  $('loops').addEventListener('input', () => { set.loops = +$('loops').value; drawLoops(); save(); });
+  $('loops-auto').addEventListener('click', () => { set.loops = 0; drawOptions(); save(); $('loops').focus(); });
+  chips('theme', [{ id: 'system', name: 'System' }, { id: 'light', name: 'Light' }, { id: 'dark', name: 'Dark' }], set.theme, v => { set.theme = v; setTheme(); });
+  $('menu').addEventListener('click', () => openSide(true));
+  $('close').addEventListener('click', () => openSide(false));
+  $('shade').addEventListener('click', () => openSide(false));
+}
+
+// --- Sparklines --------------------------------------------------------------------------------
+
+/** Draws `points` from zero up. `name(i)` says what a point is, for its tooltip. */
+function spark(box, points, name) {
+  box._points = points; box._name = name;
+  if (points.length < 2) { box.replaceChildren(); box.removeAttribute('role'); return; }
+  const top = Math.max(...points) || 1;
+  const x = i => i / (points.length - 1) * 100, y = v => 4 + (1 - v / top) * 92;
+  const line = points.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(2)} ${y(v).toFixed(2)}`).join('');
+  box.innerHTML = `<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><line class="base" x1="0" y1="99" x2="100" y2="99"/><path class="ar" d="${line}L100 99L0 99Z"/><path class="ln" d="${line}"/></svg><span class="end" style="left:100%;top:${y(points.at(-1))}%"></span>`;
+  box.setAttribute('role', 'img');
+  box.setAttribute('aria-label', `Tokens per second: lowest ${Core.speed(Math.min(...points))}, highest ${Core.speed(top)}, last ${Core.speed(points.at(-1))}`);
+}
+
+document.addEventListener('pointermove', e => {
+  const box = e.target.closest?.('.spark'), tip = $('tip');
+  if (!box || !(box._points?.length > 1)) { tip.hidden = true; return; }
+  const r = box.getBoundingClientRect(), n = box._points.length;
+  const i = Math.max(0, Math.min(n - 1, Math.round((e.clientX - r.left) / r.width * (n - 1))));
+  tip.textContent = `${Core.speed(box._points[i])} tok/s${box._name ? `, ${box._name(i)}` : ''}`;
+  tip.hidden = false;
+  tip.style.left = `${Math.max(4, Math.min(innerWidth - tip.offsetWidth - 4, e.clientX - tip.offsetWidth / 2))}px`;
+  tip.style.top = `${r.top - 30 > 4 ? r.top - 30 : r.bottom + 6}px`;
+});
+
+// --- Messages ----------------------------------------------------------------------------------
+
+const views = new WeakMap();
+
+/** Renders Markdown, touching only the blocks that changed, so a selection survives while more text comes. */
+function fill(box, text) {
+  const html = Core.blocks(text), old = box._html ?? [];
+  for (let i = 0; i < html.length; i++) {
+    if (html[i] === old[i]) continue;
+    const b = el('div', { className: 'b' });
+    b.innerHTML = html[i];
+    if (box.children[i]) box.children[i].replaceWith(b); else box.append(b);
+  }
+  while (box.children.length > html.length) box.lastChild.remove();
+  box._html = html;
+}
+
+function view(m) {
+  let v = views.get(m);
+  if (v) return v;
+  v = {};
+  if (m.role === 'user') v.root = el('article', { className: 'msg user' }, el('h3', { className: 'sr', textContent: 'You' }), el('div', { className: 'bubble', textContent: m.text }));
+  else {
+    v.sum = el('summary'); v.why = el('div', { className: 'body md' });
+    v.think = el('details', { className: 'think', hidden: true }, v.sum, v.why);
+    // Once the reader has opened or closed it, it stays that way.
+    v.sum.addEventListener('click', () => { v.touched = true; });
+    v.body = el('div', { className: 'md' }); v.phase = el('div', { className: 'phase num' });
+    v.note = el('div', { className: 'note', hidden: true }); v.foot = el('div', { className: 'foot num', hidden: true });
+    v.root = el('article', { className: 'msg' }, el('div', { className: 'who' }, el('b', { textContent: m.model || 'Default model' }), el('span', { textContent: m.how })), v.think, v.body, v.phase, v.note, v.foot);
+  }
+  views.set(m, v);
+  return v;
+}
+
+const PHASES = { ask: 'Waiting for the server', load: 'Loading the model and reading the prompt', think: 'Thinking', answer: 'Answering' };
+
+function drawReply(m) {
+  const v = view(m), s = m.stats ?? {}, live = job?.msg === m ? job : null, now = performance.now();
+  if (m.reasoning) {
+    const thinking = live && !m.text;
+    if (v.think.hidden) { v.think.hidden = false; v.think.open = !!thinking; }
+    if (!thinking && v.wasThinking && !v.touched) v.think.open = false;
+    v.wasThinking = thinking;
+    const ms = live ? live.meter.thinkMs(now) : s.thinkMs, n = live ? live.meter.think : s.thinkN;
+    v.sum.textContent = `${thinking ? 'Thinking' : 'Thought'} for ${Core.time(ms ?? 0)}, ${live || !s.thinkExact ? '~' : ''}${(n ?? 0).toLocaleString('en-US')} tokens`;
+    if (v.think.open) {
+      const down = v.why.scrollHeight - v.why.scrollTop - v.why.clientHeight < 40;
+      fill(v.why, m.reasoning);
+      if (thinking && down) v.why.scrollTop = v.why.scrollHeight;
+    } else v.think.ontoggle = () => { if (v.think.open) fill(v.why, m.reasoning); };
+  }
+  fill(v.body, m.text);
+  const phase = live && !m.text && !m.reasoning;
+  v.phase.hidden = !phase;
+  if (phase) v.phase.textContent = `${PHASES[live.phase]}, ${Core.time(now - live.meter.start)}`;
+
+  v.note.hidden = !!live || !(m.error || m.finish === 'length');
+  if (!v.note.hidden) {
+    if (m.error) v.note.replaceChildren(el('b', { textContent: 'The reply failed. ' }), m.error);
+    else v.note.replaceChildren(el('b', { textContent: 'Cut short. ' }), 'It reached the token limit. Raise Max tokens or the context window for a longer reply.');
+  }
+  v.foot.hidden = !!live;
+  if (!live) {
+    const last = chat.at(-1) === m, stat = (k, x) => x === undefined ? null : el('span', { className: 'stat' }, `${k} `, el('b', { textContent: x }));
+    const line = el('div', { className: 'spark' }), about = s.exact ? '' : '~';
+    if (s.points?.length > 1) spark(line, s.points);
+    v.foot.replaceChildren(...[
+      m.stopped ? el('span', { textContent: 'Stopped' }) : null,
+      stat('First token', s.ttft === undefined ? undefined : Core.time(s.ttft)),
+      stat('Prefill', s.prefill === undefined ? undefined : `${Core.speed(s.prefill)} tok/s`),
+      stat('Decode', s.decode === undefined ? undefined : `${about}${Core.speed(s.decode)} tok/s`),
+      stat('Tokens', s.predictedN ? `${about}${s.predictedN.toLocaleString('en-US')}` : undefined),
+      stat('Gap', s.gap === undefined ? undefined : Core.time(s.gap)),
+      s.points?.length > 1 ? line : null,
+      el('span', { className: 'acts' },
+        m.text ? el('button', { type: 'button', className: 'link', textContent: 'Copy', onclick: e => copy(m.text, e.target) }) : null,
+        last ? el('button', { type: 'button', className: 'link', textContent: m.error ? 'Try again' : 'Regenerate', onclick: regenerate, disabled: !!job }) : null),
+    ].filter(Boolean));
+  }
+}
+
+function drawChat() {
+  $('log').replaceChildren(...chat.map(m => view(m).root));
+  for (const m of chat) if (m.role === 'assistant') drawReply(m);
+  $('clear').disabled = !chat.length;
+  drawEmpty();
+}
+
+function drawEmpty() {
+  $('empty').hidden = chat.length > 0;
+  if (chat.length) return;
+  const m = current(), key = `${online}|${m?.id}`;
+  if ($('empty')._key === key) return;
+  $('empty')._key = key;
+  if (!online) {
+    $('empty-h').textContent = 'Start the server to chat';
+    const cmd = el('div', { className: 'md' });
+    fill(cmd, '```powershell\n.\\blood_infer\\blood_infer.exe serve --warm\n```');
+    $('empty-body').replaceChildren(el('p', { textContent: 'Run this in the blood-npu folder. The page connects by itself as soon as it is up.' }), cmd);
+    $('starters').replaceChildren();
+  } else {
+    $('empty-h').textContent = m?.ready ? `Chat with ${m.id}` : 'No model can run';
+    $('empty-body').replaceChildren(el('p', { textContent: m?.ready ? 'It runs on this machine. The first reply takes longer, since the model loads first.' : 'The server has no model with an engine beside it. Build puli.exe or dory2.exe, then refresh.' }));
+    $('starters').replaceChildren(...(m?.ready ? ['Explain how a CPU cache works in three short paragraphs.', 'Write a Python function that merges overlapping intervals.', 'Compare TCP and UDP in a table.'] : []).map(t => el('button', { type: 'button', className: 'btn', textContent: t, onclick: () => ask(t) })));
+  }
+}
+
+const near = () => { const s = $('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 80; };
+let stick = true;
+$('scroll').addEventListener('scroll', () => { stick = near(); }, { passive: true });
+const follow = () => { if (stick) $('scroll').scrollTop = $('scroll').scrollHeight; };
+new ResizeObserver(follow).observe($('scroll'));
+
+async function copy(text, button) {
+  let ok = true;
+  try { await navigator.clipboard.writeText(text); } catch {
+    const t = el('textarea', { value: text });
+    document.body.append(t);
+    t.select();
+    ok = document.execCommand('copy');
+    t.remove();
+  }
+  const was = button.dataset.was ??= button.textContent;
+  button.textContent = ok ? 'Copied' : 'Couldn’t copy';
+  setTimeout(() => { button.textContent = was; }, 1500);
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest?.('[data-act="copy-code"]');
+  if (b) copy(b.closest('figure').querySelector('code').textContent, b);
+});
+
+// --- Telemetry ---------------------------------------------------------------------------------
+
+function tile(id, value, unit, sub) {
+  $(id).replaceChildren(value ?? '–', ...(value !== undefined && unit ? [el('small', { textContent: unit })] : []));
+  $(`${id}-s`).textContent = sub ?? '';
+}
+
+function drawStrip() {
+  const last = chat.findLast(m => m.role === 'assistant'), s = last?.stats ?? {};
+  if (job) {
+    const t = job.meter, now = performance.now(), begun = t.ttft !== undefined;
+    tile('t-ttft', Core.time(t.ttft ?? now - t.start), '', begun ? '' : 'waiting');
+    // Only the engine knows how many tokens the prompt has, and it says so at the end.
+    tile('t-pre', undefined, '', begun ? 'at the end' : 'reading');
+    tile('t-dec', t.recent === undefined ? undefined : `~${Core.speed(t.recent)}`, 'tok/s', t.gap === undefined ? '' : `${Core.time(t.gap)} between tokens`);
+    tile('t-tok', begun ? `~${t.tokens.toLocaleString('en-US')}` : undefined, '', begun ? 'so far' : '');
+    spark($('t-spark'), Core.thin(t.points, 120));
+  } else {
+    const about = s.exact ? '' : '~';
+    tile('t-ttft', s.ttft === undefined ? undefined : Core.time(s.ttft), '', s.loadMs ? `${Core.time(s.loadMs)} loading` : '');
+    tile('t-pre', s.prefill === undefined ? undefined : Core.speed(s.prefill), 'tok/s', s.promptN === undefined ? '' : `${s.promptN.toLocaleString('en-US')} read${s.cacheN ? `, ${s.cacheN.toLocaleString('en-US')} cached` : ''}`);
+    tile('t-dec', s.decode === undefined ? undefined : about + Core.speed(s.decode), 'tok/s', s.gap === undefined ? '' : `${Core.time(s.gap)} between tokens`);
+    const total = s.total ?? s.predictedN;
+    tile('t-tok', total ? about + total.toLocaleString('en-US') : undefined, '', s.total ? `${s.promptTotal.toLocaleString('en-US')} in, ${s.predictedN.toLocaleString('en-US')} out` : '');
+    spark($('t-spark'), s.points ?? []);
+  }
+  const done = chat.filter(m => m.stats?.decode);
+  const made = chat.reduce((n, m) => n + (m.stats?.total ?? m.stats?.predictedN ?? 0), 0);
+  $('t-ses').textContent = done.length ? `Session: ${done.length} ${done.length > 1 ? 'replies' : 'reply'}, ${made.toLocaleString('en-US')} tokens` : 'Session';
+  spark($('t-spark-s'), done.map(m => m.stats.decode), i => `reply ${i + 1}, ${done[i].model}`);
+}
+
+// --- Asking ------------------------------------------------------------------------------------
+
+function ask(text) {
+  if (job || !text.trim()) return;
+  chat.push({ role: 'user', text });
+  stick = true;
+  generate();
+}
+
+function regenerate() {
+  if (job) return;
+  while (chat.at(-1)?.role === 'assistant') chat.pop();
+  if (chat.length) generate();
+}
+
+/** What the server says went wrong, from an error's JSON. */
+const complaint = (e, status) => `${e?.message || `The server answered ${status}`}${e?.code ? ` (${e.code})` : ''}`;
+
+async function generate() {
+  const model = current();
+  const body = Core.buildRequest(set, model, Core.conversation(set.system, chat));
+  const backend = Core.BACKENDS.find(b => b.id === body.backend);
+  const how = [backend?.name, body.loops && `${body.loops} loops`, body.speculate && 'speculative', body.ctx && `${body.ctx / 1024}K context`, body.kv_quant === 'q8' && 'q8 cache'].filter(Boolean).join(', ');
+  const msg = { role: 'assistant', text: '', reasoning: '', model: model?.id ?? '', how, busy: true };
+  const mine = job = { msg, meter: new Core.Meter(performance.now(), !!body.speculate), abort: new AbortController(), phase: 'ask' };
+  chat.push(msg);
+  saveChat();
+  drawChat(); drawSend(); drawStrip(); follow();
+  $('say').textContent = 'Waiting for a reply';
+  const tick = setInterval(() => { drawReply(msg); drawStrip(); follow(); }, 100);
+  let timings, usage;
+
+  /** Takes in the choices and measurements of a chunk, or of a whole answer. */
+  const take = (d, pieces) => {
+    if (d.error) throw Object.assign(new Error(complaint(d.error)), { told: true });
+    const c = d.choices?.[0], part = c?.delta ?? c?.message;
+    if (part?.reasoning_content) { msg.reasoning += part.reasoning_content; mine.phase = 'think'; pieces.push({ reasoning: true, text: part.reasoning_content }); }
+    if (part?.content) { msg.text += part.content; mine.phase = 'answer'; pieces.push({ reasoning: false, text: part.content }); }
+    if (c?.finish_reason) msg.finish = c.finish_reason;
+    if (d.timings) timings = d.timings;
+    if (d.usage) usage = d.usage;
+  };
+
+  try {
+    const r = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: mine.abort.signal });
+    if (!r.ok) {
+      const e = await r.json().catch(() => null);
+      throw Object.assign(new Error(complaint(e?.error, r.status)), { told: true });
+    }
+    mine.phase = 'load';
+    if (!/event-stream/.test(r.headers.get('content-type') ?? '')) take(await r.json(), []);
+    else {
+      const reader = r.body.getReader(), text = new TextDecoder(), events = new Core.Events();
+      for (let over = false; !over;) {
+        const { done, value } = await reader.read();
+        const pieces = [];
+        try {
+          for (const data of events.feed(done ? '\n' : text.decode(value, { stream: true }))) {
+            if (data === '[DONE]') { over = true; break; }
+            take(JSON.parse(data), pieces);
+          }
+        } finally { mine.meter.add(performance.now(), pieces); }
+        if (done) break;
+      }
+      if (!msg.finish) throw Object.assign(new Error('The connection ended before the reply did.'), { told: true });
+    }
+  } catch (e) {
+    if (mine.abort.signal.aborted) msg.stopped = true;
+    else msg.error = e.told ? e.message : `Can’t reach ${base}. Check that blood_infer.exe is running.`;
+  }
+
+  clearInterval(tick);
+  const t = mine.meter, said = Core.readTimings(timings, usage);
+  const s = msg.stats = { ttft: t.ttft, gap: t.gap, decode: t.rate, predictedN: t.tokens, thinkMs: t.thinkMs(performance.now()), thinkN: t.think, exact: said.predictedN !== undefined, ...said };
+  // The engine's own count tells how far off the guesses were.
+  const scale = s.exact && t.tokens ? s.predictedN / t.tokens : 1;
+  s.points = Core.thin(t.points, 120).map(x => +(x * scale).toFixed(2));
+  s.thinkN = Math.round(t.think * scale);
+  s.thinkExact = s.exact && scale === 1;
+  delete msg.busy;
+  job = null;
+  saveChat();
+  const kept = document.activeElement;
+  drawChat(); drawSend(); drawStrip(); follow();
+  if (kept === document.body) $('input').focus();
+  $('say').textContent = msg.error ? 'The reply failed' : msg.stopped ? 'Stopped' : 'Reply finished';
+  watch();
+}
+
+function drawSend() {
+  $('send').textContent = job ? 'Stop' : 'Send';
+  $('send').disabled = !job && !$('input').value.trim();
+}
+
+function size() {
+  const t = $('input');
+  t.style.height = 'auto';
+  t.style.height = `${t.scrollHeight}px`;
+}
+
+let undo = 0;
+function clearChat() {
+  if (!chat.length) return;
+  job?.abort.abort();
+  const old = chat;
+  chat = [];
+  saveChat(); drawChat(); drawStrip();
+  $('toast').firstElementChild.textContent = 'Chat cleared.';
+  $('toast').lastElementChild.onclick = () => { if (job) return; chat = [...old, ...chat]; $('toast').hidden = true; saveChat(); drawChat(); drawStrip(); follow(); };
+  $('toast').hidden = false;
+  clearTimeout(undo);
+  undo = setTimeout(() => { $('toast').hidden = true; }, 7000);
+  $('input').focus();
+}
+
+$('form').addEventListener('submit', e => {
+  e.preventDefault();
+  if (job) { job.abort.abort(); return; }
+  const text = $('input').value.trim();
+  if (!text) return;
+  $('input').value = '';
+  size();
+  ask(text);
+});
+$('input').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  // While a reply comes, Enter keeps the draft rather than stopping it.
+  if (!job) $('form').requestSubmit();
+});
+$('input').addEventListener('input', () => { size(); drawSend(); });
+$('clear').addEventListener('click', clearChat);
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (document.body.classList.contains('open')) openSide(false); else job?.abort.abort();
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) watch(); });
+
+setTheme(); wireSettings(); drawModels(); drawOptions(); drawChat(); drawStrip(); drawSend(); follow();
+$('input').focus();
+watch();
+})();
+</script>
+</body>
+</html>

@@ -208,6 +208,28 @@ pub fn shape(c: dory2.gguf_mmap.Config) -> dory2.gdp.Shape {
     dory2.gdp.Shape { heads: c.value_heads, rows: c.value_dim, keys: c.key_heads, steps: c.steps, eps: c.norm_eps }
 }
 
+/// Every group of matrices that [[LinearBackend.mul]] is asked for, in the order of a pass.
+pub fn Model.groups(m: Model) -> Vec<Vec<dory2.kernels.Slot>> {
+    let out: Vec<Vec<dory2.kernels.Slot>> = [[m.seam.update]]
+    for l in m.layers {
+        out.push(l.input.clone())
+        out.push(l.output.clone())
+        if l.conditioned is .Some(a) {
+            out.push([a.down])
+            out.push([a.up])
+        }
+    }
+    out.push([m.head])
+    out
+}
+
+/// The matrices of one of the [[Model.groups]].
+pub fn Model.weights(m: Model, slots: [dory2.kernels.Slot]) -> Vec<dory2.kernels.Weight> from { m } {
+    let out: Vec<dory2.kernels.Weight> = []
+    for s in slots { out.push(s.weight(m.file)) }
+    out
+}
+
 /// Bytes of matrices that one decoded token reads at `loops` loops.
 pub fn Model.bytes_per_token(m: Model, loops: u64) -> u64 {
     let n = m.head.len + loops * m.seam.update.len
@@ -352,7 +374,13 @@ pub struct State {
     pub loops: u64
     /// The last token's logits.
     pub logits: Vec<f32>
-    batch: u64
+    /// The logits of every token of the last [[verify]], `[token, vocabulary]`.
+    pub rows: Vec<f32>
+    /// The most tokens taken in at a time.
+    pub batch: u64
+    /// How many tokens [[draft]] and [[verify]] may take in before a [[State.settle]], and how many they have.
+    depth: u64
+    tried: u64
     plan: Plan
     /// For each run of a sublayer, which of `recurrent` or `caches` is its memory.
     memory: Vec<u64>
@@ -380,10 +408,32 @@ pub struct State {
 
 priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
 
+/// What a [[State]] can take back.
+@derive(Copy, Eq)
+pub enum Undo {
+    Nothing
+    /// Up to `depth` tokens from [[draft]].
+    Drafts { depth: u64 }
+    /// Up to `depth` tokens from [[verify]].
+    Verified { depth: u64 }
+}
+
 /// Room for `context` tokens at `loops` loops, taken in up to `batch` at a time.
 pub fn State.new(m: Model, loops: u64, context: u64, batch: u64) -> State needs { std.tasks.Tasks }
     requires loops > 0 && loops <= m.config.max_loops && context > 0 && batch > 0
 {
+    State.with_undo(m, loops, context, batch, .Nothing)
+}
+
+/// [[State.new]] for a state that can also take back its last tokens.
+pub fn State.with_undo(m: Model, loops: u64, context: u64, batch: u64, undo: Undo) -> State needs { std.tasks.Tasks }
+    requires loops > 0 && loops <= m.config.max_loops && context > 0 && batch > 0
+{
+    let (depth, every) = match undo {
+        .Nothing => (0u64, 0u64)
+        .Drafts { depth } => (depth, 0u64)
+        .Verified { depth } => (depth, depth)
+    }
     let c = m.config
     let sh = shape(c)
     let memory: Vec<u64> = []
@@ -395,7 +445,7 @@ pub fn State.new(m: Model, loops: u64, context: u64, batch: u64) -> State needs 
         match c.pattern[l] {
             .Gdp => {
                 memory.push(recurrent.len())
-                recurrent.push(dory2.gdp.State.new(sh, batch))
+                recurrent.push(dory2.gdp.State.with_trial(sh, batch, depth))
             }
             .Attention => {
                 if inside && k > 0 && !c.kv_per_loop {
@@ -413,12 +463,16 @@ pub fn State.new(m: Model, loops: u64, context: u64, batch: u64) -> State needs 
     let q = c.heads * HEAD
     let rows = std.num.max(std.num.max(sh.projected(), q + 2 * c.kv_heads * HEAD), std.num.max(c.hidden, c.dim))
     let cols = std.num.max(std.num.max(c.dim, c.hidden), std.num.max(q, sh.inner()))
+    let products = std.num.max(rows, (every * c.vocab + batch - 1) / batch)
     State {
         pos: 0
         context
         loops
         logits: zeros(c.vocab)
+        rows: zeros(every * c.vocab)
         batch
+        depth
+        tried: 0
         plan: Plan.new(m, loops)
         memory: move memory
         recurrent: move recurrent
@@ -434,13 +488,14 @@ pub fn State.new(m: Model, loops: u64, context: u64, batch: u64) -> State needs 
         delta: zeros(batch * c.dim)
         heads: zeros(c.heads * (context + batch * HEAD))
         work: dory2.gdp.Work.new(sh, batch)
-        scratch: dory2.kernels.Scratch.new(batch, cols, rows)
+        scratch: dory2.kernels.Scratch.new(batch, cols, products)
     }
 }
 
 /// Forgets the sequence, and keeps the memory.
 pub fn State.clear(mut s: State) {
     s.pos = 0
+    s.tried = 0
     for r in mut s.recurrent { r.clear() }
 }
 
@@ -456,24 +511,93 @@ pub fn State.memory_size(s: State) -> (u64, u64) {
 // --- Forward -----------------------------------------------------------------------------------
 
 /// Takes in `tokens` after whatever came before, and leaves the last one's logits in `s.logits`.
-pub fn forward(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
-    let n = tokens.len()
-    if n > s.context - s.pos { fail Error.ContextFull { pos: s.pos, more: n } }
-    for t in tokens { if t.to_u64() >= m.config.vocab { fail Error.BadToken { token: t } } }
-    if n == 0 { return }
-    let dim = m.config.dim
+pub fn forward(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError }
+    requires s.tried == 0
+{
+    s.admit(m, tokens)?
     let done: u64 = 0
     let step: u64 = 0
-    while done < n {
-        step = std.num.min(n - done, s.batch)
-        for t in 0..step { m.embedding.weight(m.file).row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[done + t].to_u64()) }
+    while done < tokens.len() {
+        step = std.num.min(tokens.len() - done, s.batch)
+        s.embed(m, tokens[done..done + step])
         pass(mut s, m, step)?
         done += step
         s.pos += step
     }
-    let _ = std.slice.copy_from(mut s.h[0..dim], s.x[(step - 1) * dim..step * dim])
+    if step > 0 { last_logits(mut s, m, step)? }
+}
+
+/// [[forward]] for tokens that [[State.settle]] can take back. They go in as one batch.
+pub fn draft(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError }
+    requires tokens.len() > 0 && tokens.len() <= s.batch && s.tried + tokens.len() <= s.depth
+{
+    try_all(mut s, m, tokens)?
+    last_logits(mut s, m, tokens.len())?
+}
+
+/// Takes in `tokens` as one batch, which [[State.settle]] can take back, and leaves the logits after each of
+/// them in `s.rows`.
+pub fn verify(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError }
+    requires tokens.len() > 0 && tokens.len() <= s.batch && s.tried + tokens.len() <= s.depth && s.rows.len() >= tokens.len() * m.config.vocab
+{
+    try_all(mut s, m, tokens)?
+    let (n, dim) = (tokens.len(), m.config.dim)
+    let _ = std.slice.copy_from(mut s.h[0..n * dim], s.x[0..n * dim])
+    for t in 0..n { dory2.gdp.rms_scale(mut s.h[t * dim..(t + 1) * dim], m.norm, m.config.norm_eps) }
+    LinearBackend.mul(mut s.rows[0..n * m.config.vocab], [m.head.weight(m.file)], s.h[0..n * dim], n, mut s.scratch)?
+}
+
+/// Keeps the first `keep` of the tokens tried since the last call, and forgets the others: the recurrent
+/// states and the position return to where `keep` tokens put them, to the bit, and the attention caches' entries
+/// past the position are overwritten before anything reads them.
+pub fn State.settle(mut s: State, m: Model, keep: u64) needs { std.tasks.Tasks } requires keep <= s.tried {
+    let sh = shape(m.config)
+    for r in mut s.recurrent { r.settle(sh, keep) }
+    s.pos = s.pos - s.tried + keep
+    s.tried = 0
+}
+
+/// Refuses tokens that don't fit the context or the vocabulary.
+priv fn State.admit(s: State, m: Model, tokens: [u32]) fails { Error } {
+    if tokens.len() > s.context - s.pos { fail Error.ContextFull { pos: s.pos, more: tokens.len() } }
+    for t in tokens { if t.to_u64() >= m.config.vocab { fail Error.BadToken { token: t } } }
+}
+
+priv fn State.embed(mut s: State, m: Model, tokens: [u32]) {
+    let dim = m.config.dim
+    for t in 0..tokens.len() { m.embedding.weight(m.file).row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[t].to_u64()) }
+}
+
+priv fn try_all(mut s: State, m: Model, tokens: [u32]) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    s.admit(m, tokens)?
+    s.embed(m, tokens)
+    let n = tokens.len()
+    // The sublayers go by this to know that the tokens may be taken back.
+    s.tried += n
+    pass(mut s, m, n)?
+    s.pos += n
+}
+
+/// The logits of the last of `n` tokens that went through [[pass]].
+priv fn last_logits(mut s: State, m: Model, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let dim = m.config.dim
+    let _ = std.slice.copy_from(mut s.h[0..dim], s.x[(n - 1) * dim..n * dim])
     dory2.gdp.rms_scale(mut s.h[0..dim], m.norm, m.config.norm_eps)
     LinearBackend.mul(mut s.logits, [m.head.weight(m.file)], s.h[0..dim], 1, mut s.scratch)?
+}
+
+/// Whether two states of one model have taken in as much, and remember the same bits.
+pub fn State.same(a: State, b: State, m: Model) -> bool {
+    if a.pos != b.pos || a.loops != b.loops || a.context != b.context { return false }
+    for i in 0..a.recurrent.len() { if !a.recurrent[i].same(b.recurrent[i], shape(m.config)) { return false } }
+    for i in 0..a.caches.len() {
+        for h in 0..m.config.kv_heads {
+            for e in h * a.context * HEAD..(h * a.context + a.pos) * HEAD {
+                if a.caches[i].k[e].to_bits() != b.caches[i].k[e].to_bits() || a.caches[i].v[e].to_bits() != b.caches[i].v[e].to_bits() { return false }
+            }
+        }
+    }
+    true
 }
 
 /// All the blocks over the `n` tokens in `s.x`.
@@ -486,21 +610,90 @@ priv fn pass(mut s: State, m: Model, n: u64) needs { LinearBackend, std.tasks.Ta
     let _ = std.slice.copy_from(mut s.carry[0..all], s.x[0..all])
     for k in 0..s.loops {
         let _ = std.slice.copy_from(mut s.x[0..all], s.carry[0..all])
-        dory2.gdp.add(mut s.x[0..all], s.fresh[0..all])
+        add_all(mut s.x[0..all], s.fresh[0..all], c.dim)
         LinearBackend.mul(mut s.rate[0..all], [m.seam.update.weight(m.file)], s.x[0..all], n, mut s.scratch)?
-        for t in 0..n {
-            let (from, to) = (t * c.dim, (t + 1) * c.dim)
-            open_gate(mut s.rate[from..to], m.seam.update_bias, m.seam.alpha)
-            if k > 0 { enter(mut s.x[from..to], s.fresh[from..to], s.plan.turns[k], c.norm_eps) }
-        }
+        open_gates(mut s.rate[0..all], m.seam.update_bias, m.seam.alpha)
+        if k > 0 { enter_all(mut s.x[0..all], s.fresh[0..all], s.plan.turns[k], c.norm_eps, c.dim) }
         for l in c.input..c.input + c.recurrent { sublayer(mut s, m, l, k, n)? }
-        for t in 0..n {
-            let (from, to) = (t * c.dim, (t + 1) * c.dim)
-            leave(mut s.carry[from..to], s.x[from..to], s.rate[from..to], s.plan.turns[k].exit)
-        }
+        leave_all(mut s.carry[0..all], s.x[0..all], s.rate[0..all], s.plan.turns[k].exit)
     }
     let _ = std.slice.copy_from(mut s.x[0..all], s.carry[0..all])
     for l in c.input + c.recurrent..c.layers { sublayer(mut s, m, l, last, n)? }
+}
+
+/// Tokens each task takes from a batch in the loops below. Fewer tokens than this stay on the calling thread. Tokens
+/// do not depend on each other here, so the division changes no value.
+const TOKENS_A_TASK: u64 = 8
+
+/// `x += y`, where a token is `dim` wide.
+@overflow(wrap)
+priv fn add_all(mut x: [f32], y: [f32], dim: u64) needs { std.tasks.Tasks } requires x.len() == y.len() {
+    let per = TOKENS_A_TASK * dim
+    std.tasks.par_for_chunks_mut(mut x, per) { c, mut part => dory2.gdp.add(mut part, y[c * per..c * per + part.len()]) }
+}
+
+/// `x += y scale` for every token.
+@overflow(wrap)
+priv fn add_scaled_all(mut x: [f32], y: [f32], scale: [f32]) needs { std.tasks.Tasks } requires x.len() == y.len() {
+    let dim = scale.len()
+    let per = TOKENS_A_TASK * dim
+    std.tasks.par_for_chunks_mut(mut x, per) { c, mut part =>
+        for t in 0..part.len() / dim {
+            dory2.gdp.add_scaled(mut part[t * dim..(t + 1) * dim], y[c * per + t * dim..c * per + (t + 1) * dim], scale)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn relu2_all(mut x: [f32], dim: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x, TOKENS_A_TASK * dim) { _, mut part => dory2.gdp.relu2(mut part) }
+}
+
+/// `h = x / rms(x) scale + shift` for every token. An empty `shift` adds nothing.
+@overflow(wrap)
+priv fn norm_all(mut h: [f32], x: [f32], scale: [f32], shift: [f32], eps: f32) needs { std.tasks.Tasks } requires h.len() == x.len() {
+    let dim = scale.len()
+    let per = TOKENS_A_TASK * dim
+    std.tasks.par_for_chunks_mut(mut h, per) { c, mut part =>
+        let _ = std.slice.copy_from(mut part, x[c * per..c * per + part.len()])
+        for t in 0..part.len() / dim {
+            dory2.gdp.rms_scale(mut part[t * dim..(t + 1) * dim], scale, eps)
+            if shift.len() > 0 { dory2.gdp.add(mut part[t * dim..(t + 1) * dim], shift) }
+        }
+    }
+}
+
+/// [[open_gate]] for every token.
+@overflow(wrap)
+priv fn open_gates(mut z: [f32], bias: [f32], alpha: [f32]) needs { std.tasks.Tasks } {
+    let dim = bias.len()
+    std.tasks.par_for_chunks_mut(mut z, TOKENS_A_TASK * dim) { _, mut part =>
+        for t in 0..part.len() / dim { open_gate(mut part[t * dim..(t + 1) * dim], bias, alpha) }
+    }
+}
+
+/// [[enter]] for every token.
+@overflow(wrap)
+priv fn enter_all(mut x: [f32], fresh: [f32], turn: Turn, eps: f32, dim: u64) needs { std.tasks.Tasks } {
+    let per = TOKENS_A_TASK * dim
+    std.tasks.par_for_chunks_mut(mut x, per) { c, mut part =>
+        for t in 0..part.len() / dim {
+            enter(mut part[t * dim..(t + 1) * dim], fresh[c * per + t * dim..c * per + (t + 1) * dim], turn, eps)
+        }
+    }
+}
+
+/// [[leave]] for every token.
+@overflow(wrap)
+priv fn leave_all(mut carry: [f32], x: [f32], rate: [f32], exit: [f32]) needs { std.tasks.Tasks } {
+    let dim = exit.len()
+    let per = TOKENS_A_TASK * dim
+    std.tasks.par_for_chunks_mut(mut carry, per) { c, mut part =>
+        for t in 0..part.len() / dim {
+            let (from, to) = (c * per + t * dim, c * per + (t + 1) * dim)
+            leave(mut part[t * dim..(t + 1) * dim], x[from..to], rate[from..to], exit)
+        }
+    }
 }
 
 /// `z = sigmoid(z + bias) alpha`
@@ -529,17 +722,12 @@ priv fn sublayer(mut s: State, m: Model, l: u64, k: u64, n: u64) needs { LinearB
     let w = m.layers[l]
     let r = run_index(c, s.loops, l, k)
     let all = n * c.dim
-    let _ = std.slice.copy_from(mut s.h[0..all], s.x[0..all])
-    for t in 0..n {
-        let (from, to) = (t * c.dim, (t + 1) * c.dim)
-        dory2.gdp.rms_scale(mut s.h[from..to], s.plan.steps[r].scale, c.norm_eps)
-        if w.conditioned.is_some() { dory2.gdp.add(mut s.h[from..to], s.plan.steps[r].shift) }
-    }
+    norm_all(mut s.h[0..all], s.x[0..all], s.plan.steps[r].scale, s.plan.steps[r].shift, c.norm_eps)
     if w.conditioned is .Some(a) {
         LinearBackend.mul(mut s.low[0..n * c.rank], [a.down.weight(m.file)], s.h[0..all], n, mut s.scratch)?
         for t in 0..n { dory2.gdp.scale(mut s.low[t * c.rank..(t + 1) * c.rank], s.plan.steps[r].adapter_gate) }
         LinearBackend.mul(mut s.delta[0..all], [a.up.weight(m.file)], s.low[0..n * c.rank], n, mut s.scratch)?
-        dory2.gdp.add(mut s.h[0..all], s.delta[0..all])
+        add_all(mut s.h[0..all], s.delta[0..all], c.dim)
     }
     match w.kind {
         .Gdp => {
@@ -548,7 +736,11 @@ priv fn sublayer(mut s: State, m: Model, l: u64, k: u64, n: u64) needs { LinearB
             let y = n * sh.inner()
             LinearBackend.mul(mut s.wide[0..p], w.gdp_inputs(m.file), s.h[0..all], n, mut s.scratch)?
             if w.gdp is .Some(g) {
-                dory2.gdp.step(mut s.mixed[0..y], s.wide[0..p], g, mut s.recurrent[s.memory[r]], sh, n, mut s.work)
+                if s.tried > 0 {
+                    dory2.gdp.try_step(mut s.mixed[0..y], s.wide[0..p], g, mut s.recurrent[s.memory[r]], sh, n)
+                } else {
+                    dory2.gdp.step(mut s.mixed[0..y], s.wide[0..p], g, mut s.recurrent[s.memory[r]], sh, n, mut s.work)
+                }
             }
             LinearBackend.mul(mut s.delta[0..all], [w.output[0].weight(m.file)], s.mixed[0..y], n, mut s.scratch)?
         }
@@ -556,15 +748,12 @@ priv fn sublayer(mut s: State, m: Model, l: u64, k: u64, n: u64) needs { LinearB
         .Mlp => {
             let y = n * c.hidden
             LinearBackend.mul(mut s.wide[0..y], [w.input[0].weight(m.file)], s.h[0..all], n, mut s.scratch)?
-            dory2.gdp.relu2(mut s.wide[0..y])
+            relu2_all(mut s.wide[0..y], c.hidden)
             LinearBackend.mul(mut s.delta[0..all], [w.output[0].weight(m.file)], s.wide[0..y], n, mut s.scratch)?
         }
     }
-    if w.conditioned.is_none() { return dory2.gdp.add(mut s.x[0..all], s.delta[0..all]) }
-    for t in 0..n {
-        let (from, to) = (t * c.dim, (t + 1) * c.dim)
-        dory2.gdp.add_scaled(mut s.x[from..to], s.delta[from..to], s.plan.steps[r].gate)
-    }
+    if w.conditioned.is_none() { return add_all(mut s.x[0..all], s.delta[0..all], c.dim) }
+    add_scaled_all(mut s.x[0..all], s.delta[0..all], s.plan.steps[r].gate)
 }
 
 /// Leaves the attention's output in `s.delta`.
@@ -848,7 +1037,11 @@ priv fn Filler.put(mut b: Filler, name: str, rows: u64, cols: u64, size: f32, la
 }
 
 /// A GGUF file of [[tiny_settings]] with random weights, whose large matrices use `form`.
-pub fn tiny_file(form: dory2.kernels.Form) -> Vec<u8> {
+pub fn tiny_file(form: dory2.kernels.Form) -> Vec<u8> { tiny_file_with(form, .None) }
+
+/// [[tiny_file]] with one value for every `state_alpha`, if given. The lower that is, the less each loop changes,
+/// and the more often a pass of one loop agrees with one of several.
+pub fn tiny_file_with(form: dory2.kernels.Form, alpha: Option<f32>) -> Vec<u8> {
     let b = Filler { file: dory2.gguf_mmap.Builder.new(3), seed: 77, form }
     tiny_settings(mut b.file)
     b.put("token_embd.weight", TINY_VOCAB, 64, 1.0, true)
@@ -859,7 +1052,13 @@ pub fn tiny_file(form: dory2.kernels.Form) -> Vec<u8> {
     b.put("loop_cond_down.weight", 32, 32, 0.4, false)
     b.put("loop_cond_down.bias", 1, 32, 0.4, false)
     b.put("loop_entry_norm.weight", 1, 64, 1.5, false)
-    b.put("state_alpha.weight", 1, 64, 1.0, false)
+    if alpha is .Some(a) {
+        let same: Vec<u8> = []
+        for _ in 0..64u64 { same.push_u32_le(a.to_bits()) }
+        b.file.tensor("state_alpha.weight", [64], 0, same)
+    } else {
+        b.put("state_alpha.weight", 1, 64, 1.0, false)
+    }
     b.put("state_update.weight", 64, 64, 0.2, true)
     b.put("state_update.bias", 1, 64, 1.0, false)
     for name in ["loop_entry_gamma", "loop_entry_beta", "loop_input_mix", "loop_exit_gate"] {

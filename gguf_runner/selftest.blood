@@ -1,0 +1,238 @@
+/// `--self-test`: the unit tests' claims again, in this build and on this machine, because `blood test` runs as
+/// x86-64 and never executes the NEON code or the GPU's. Then the kernels' speeds.
+namespace gguf_runner.selftest
+
+/// What the whole self-test may keep resident.
+const MOST_MEMORY: u64 = 256 << 20
+/// Weights per run on the GPU, which needs a second copy of them. Its caches hold a fraction of it.
+const GPU_SLAB: u64 = 32 << 20
+
+/// The formats that real files are mostly made of.
+const COMMON: [gguf_runner.quant.Form; 5] = [.Q4_K, .Q6_K, .Q5_K, .Q8_0, .Q4_0]
+
+struct Report { failed: u64 = 0 }
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn sci(x: f64) -> str { "${std.text.fmt_f64_fixed(x * 1.0e6, 3)}e-6" }
+priv fn percent(x: f64) -> str { "${std.text.fmt_f64_fixed(x * 100.0, 3)}%" }
+
+priv fn Report.check(mut r: Report, what: str, ok: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok { r.failed += 1 }
+    say("  ${if ok { "PASS" } else { "FAIL" }}  $what")?
+}
+
+/// The small models, by what they stand for.
+priv fn models() -> Vec<(str, gguf_runner.model.Tiny)> {
+    [
+        ("Qwen 3 (Q4_K + Q6_K, QK-norm, wide heads)", gguf_runner.model.tiny_qwen3()),
+        ("Qwen 2.5 (Q4_K, QKV bias, tied output)", gguf_runner.model.tiny_qwen2()),
+        ("Llama 3 (Q8_0 + Q4_0, slowed rotations)", gguf_runner.model.tiny_llama()),
+        ("Mistral (Q5_K + Q6_K, sliding window)", gguf_runner.model.tiny_mistral()),
+        ("Gemma (Q8_0, GELU)", gguf_runner.model.tiny_gemma()),
+        ("Gemma 2 (Q4_K + Q6_K, capped scores)", gguf_runner.model.tiny_gemma2()),
+        ("Gemma 3 (Q8_0, two rotation bases)", gguf_runner.model.tiny_gemma3()),
+    ]
+}
+
+/// Prints every check, and returns the exit code. The NPU's are left out without the directory of its library.
+pub fn run(library: Option<str>) -> u8
+    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue, gguf_runner.npu.Win32, gguf_runner.npu.Abi, gguf_runner.npu.Calls }
+    fails { std.sys.IoError, gguf_runner.gguf.Error, gguf_runner.model.Error, gguf_runner.model.BackendError, gguf_runner.vulkan.Error, gguf_runner.npu.Error }
+{
+    let r = Report {}
+    say("gguf_runner self-test, ${std.tasks.Tasks.width()} threads")?
+    r.check("memory: Win32 structures line up", gguf_runner.memory.self_check())?
+    r.check("gguf: versions 2 and 3 parse", parses(2) && parses(3))?
+    r.check("tokenizer: BPE and SentencePiece merge, fall back to bytes and give text back", gguf_runner.tokenizer.self_check())?
+    r.check("sampler: draws follow temperature, top-k and top-p", gguf_runner.sampler.self_check())?
+
+    say("\nKernels, against the formats' definitions in f64")?
+    for f in gguf_runner.quant.FORMS {
+        let e = gguf_runner.quant.exact_error(f)
+        let rms = std.num.max(gguf_runner.quant.mul_error(f, 96, 2048, 1), gguf_runner.quant.mul_error(f, 96, 2048, 7))
+        r.check("${f.name()}: dot products within ${sci(e)}; whole products within ${percent(rms)} rms${if f.block() == 1 { "" } else { ", from 8-bit activations" }}", e < gguf_runner.quant.EXACT && rms < f.tolerance())?
+    }
+
+    say("\nAttention")?
+    r.check("exp is within 3e-7", gguf_runner.kv.check_exp())?
+    for f in [gguf_runner.kv.Format.F16, .Q8] {
+        let e = gguf_runner.kv.attention_error(f)
+        r.check("${f.name()} cache: wrapped rings and split contexts are within ${sci(e)} of f64", e < f.tolerance())?
+    }
+
+    say("\nWhole models with random weights: logits against a plain f64 implementation")?
+    for (name, t) in models() {
+        let e = gguf_runner.model.errors(t)?
+        r.check("$name: ${sci(e.structure)} with exact products, ${percent(e.kernels)} with the kernels; one by one and batched ${sci(e.batching)}; q8 cache ${percent(e.q8_cache)}", e.ok())?
+    }
+    for f in [gguf_runner.kv.Format.F16, .Q8] {
+        let n: u64 = 0
+        for (_, t) in models() { n += provide { gguf_runner.model.LinearBackend.CpuPool } { gguf_runner.model.count_allocations(t, f)? } }
+        r.check("${f.name()} cache: $n heap allocations in the forward passes of all ${models().len()} models", n == 0)?
+    }
+
+    // Before the GPU's driver is loaded, which keeps some 80 MiB for itself.
+    say("\nCPU speed over ${gguf_runner.bench.SLAB >> 20} MiB of weights, more than the caches hold; x4 is four vectors at once")?
+    {
+        let slab = Vec.zeroed_u8(gguf_runner.bench.SLAB)
+        for f in COMMON {
+            let rows = gguf_runner.bench.fill(f, mut slab)
+            for s in provide { gguf_runner.model.LinearBackend.CpuPool } { gguf_runner.bench.time(gguf_runner.bench.matrix(f, slab, rows))? } { say("  ${s.line()}")? }
+        }
+    }
+
+    let gpu = gguf_runner.gpu.present()
+    say("\nAdreno GPU")?
+    if gpu { check_gpu(mut r)? } else { say("  SKIP  no Adreno GPU here")? }
+    if gpu {
+        say("\nGPU speed over ${GPU_SLAB >> 20} MiB, from call to result")?
+        let slab = Vec.zeroed_u8(GPU_SLAB)
+        for f in COMMON {
+            let rows = gguf_runner.bench.fill(f, mut slab)
+            let w = gguf_runner.bench.matrix(f, slab, rows)
+            let g = gguf_runner.gpu.Gpu.open([[w.slot()]], 0, true)?
+            defer gguf_runner.gpu.Gpu.close(move g)
+            g.plan([w])?
+            for s in time_on(g.work, w)? { say("  ${s.line()}")? }
+        }
+    }
+    say("\nHexagon NPU's matrix unit (HMX) with the CPU, --backend tri")?
+    if library is .Some(dir) {
+        say("  from $dir")?
+        check_tri(mut r, gpu)?
+    } else { say("  SKIP  no ${gguf_runner.npu.SKEL} in the usual places; --dsp-dir names another")? }
+    let used = gguf_runner.memory.usage()
+    say("")?
+    r.check("memory: at most ${used.peak_working_set >> 20} MiB resident and ${used.peak_commit >> 20} MiB committed, of ${MOST_MEMORY >> 20} allowed", used.peak_working_set < MOST_MEMORY && used.peak_commit < MOST_MEMORY)?
+    say(if r.failed == 0 { "\nAll checks passed." } else { "\n${r.failed} checks FAILED." })?
+    if r.failed == 0 { 0 } else { 1 }
+}
+
+priv fn parses(version: u32) -> bool {
+    let d = gguf_runner.gguf.sample_file(version)
+    let g = gguf_runner.gguf.parse(d) catch { _ => return false }
+    g.version == version && g.tensor_count() == 3
+}
+
+priv fn time_on(w: view gguf_runner.gpu.Work, m: gguf_runner.quant.Weight) -> Vec<gguf_runner.bench.Speed>
+    needs { gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.tasks.Tasks } fails { gguf_runner.model.BackendError }
+{
+    provide { gguf_runner.gpu.LinearBackend.Gpu(w) } { gguf_runner.bench.time(m)? }
+}
+
+priv fn check_gpu(mut r: Report)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue }
+    fails { std.sys.IoError, gguf_runner.gguf.Error, gguf_runner.model.Error, gguf_runner.model.BackendError, gguf_runner.vulkan.Error }
+{
+    let sizes = [1u64, 2, 3, 4, 5, 7, 11, 32]
+    // The last matrix of a group in another format, once one that only the CPU knows.
+    for (f, other) in [(gguf_runner.quant.Form.Q4_K, gguf_runner.quant.Form.Q6_K), (.Q6_K, .Q6_K), (.Q5_K, .Q8_0), (.Q8_0, .Q8_0), (.Q4_0, .Q5_0)] {
+        let worst = gguf_runner.gpu.Found { error: 0.0, cpu_error: 0.0, apart: 0.0, products: 0, allocs: 0 }
+        for cols in [256u64, 1536, 4864] {
+            let e = gguf_runner.gpu.check(f, other, cols, sizes)?
+            worst.error = std.f64.max(worst.error, e.error)
+            worst.cpu_error = std.f64.max(worst.cpu_error, e.cpu_error)
+            worst.apart = std.f64.max(worst.apart, e.apart)
+            worst.products += e.products
+            worst.allocs += e.allocs
+        }
+        r.check("${f.name()} with ${other.name()}${if gguf_runner.spirv.takes(other) { "" } else { " left to the CPU" }}: ${worst.products} products of 1 to 32 vectors within ${percent(worst.error)} rms of f64 (CPU ${percent(worst.cpu_error)}), ${sci(worst.apart)} from the CPU's; ${worst.allocs} heap allocations",
+            worst.error < 0.01 && worst.apart < 2.0e-6 && worst.products == 3 * sizes.len() && worst.allocs == 0)?
+    }
+    for (name, t) in models() {
+        let d = gguf_runner.model.tiny_file(t)
+        let m = gguf_runner.model.Model.load(gguf_runner.gguf.parse(d)?, d)?
+        let g = gguf_runner.gpu.Gpu.open(m.groups(), 0, true)?
+        defer gguf_runner.gpu.Gpu.close(move g)
+        for slots in m.groups() { g.plan(m.weights(slots))? }
+        let (error, allocs) = model_on(g.work, m)?
+        r.check("$name: logits within ${percent(error)} of f64, $allocs heap allocations", error < 0.05 && allocs == 0)?
+    }
+}
+
+/// A model's distance from its definition, and what its forward passes allocate.
+priv fn model_on(w: view gguf_runner.gpu.Work, m: gguf_runner.model.Model) -> (f64, u64)
+    needs { gguf_runner.vulkan.Queue, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.tasks.Tasks } fails { gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    let want = [v.to_f32() for v in m.reference(gguf_runner.model.TOKENS)]
+    provide { gguf_runner.gpu.LinearBackend.Gpu(w) } {
+        let one = m.run(gguf_runner.model.TOKENS, 1, 1, .F16)?
+        let all = m.run(gguf_runner.model.TOKENS, 11, 11, .F16)?
+        (std.num.max(gguf_runner.model.spread(want, one), gguf_runner.model.spread(want, all)), m.allocations(.F16)?)
+    }
+}
+
+/// Tokens in the prompt of [[check_tri]]: a full batch, and one that is long enough for the NPU.
+const PROMPT: u64 = gguf_runner.tri.BATCH + 40
+
+priv fn check_tri(mut r: Report, gpu: bool)
+    needs { std.sys.Stdio, std.tasks.Tasks, std.Unsafe, gguf_runner.memory.Win32, gguf_runner.memory.Copies, gguf_runner.vulkan.Win32, gguf_runner.vulkan.Vk, gguf_runner.vulkan.Queue, gguf_runner.npu.Win32, gguf_runner.npu.Abi, gguf_runner.npu.Calls }
+    fails { std.sys.IoError, gguf_runner.gguf.Error, gguf_runner.model.Error, gguf_runner.model.BackendError, gguf_runner.vulkan.Error, gguf_runner.npu.Error }
+{
+    let sizes = [1u64, 2, 15, 16, 17, 33, 128]
+    let all_npu = gguf_runner.tri.Split { cpu: 0, gpu: 0, npu: 1 }
+    let splits: Vec<gguf_runner.tri.Split> = [gguf_runner.tri.DEFAULT, all_npu]
+    if gpu { splits.push(gguf_runner.tri.Split { cpu: 1, gpu: 1, npu: 2 }) }
+    for split in splits {
+        for (f, other) in [(gguf_runner.quant.Form.Q8_0, gguf_runner.quant.Form.Q8_0), (.Q4_K, .Q4_K), (.Q4_K, .Q8_0), (.Q8_0, .Q6_K), (.Q4_K, .F16)] {
+            let worst = gguf_runner.tri.Found {}
+            for cols in [256u64, 1536] {
+                let e = gguf_runner.tri.check(f, other, split, cols, sizes)?
+                worst.error = std.f64.max(worst.error, e.error)
+                worst.few_error = std.f64.max(worst.few_error, e.few_error)
+                worst.cpu_error = std.f64.max(worst.cpu_error, e.cpu_error)
+                worst.bad += e.bad
+                worst.products += e.products
+                worst.failed += e.failed
+                worst.allocs += e.allocs
+            }
+            r.check("${f.name()} with ${other.name()}, rows ${split.name()}: 16 to 128 vectors within ${percent(worst.error)} rms of f64, fewer within ${percent(worst.few_error)} (CPU ${percent(worst.cpu_error)}); ${worst.bad} not finite, ${worst.failed} of ${worst.products} failed on the NPU, ${worst.allocs} heap allocations",
+                worst.error < 0.01 && worst.few_error < 0.01 && worst.bad == 0 && worst.failed == 0 && worst.products == 8 && worst.allocs == 0)?
+        }
+    }
+    for (name, t) in [
+        ("Qwen 3 (Q4_K + Q8_0)", gguf_runner.model.Tiny { fine: .Q8_0, ..gguf_runner.model.tiny_qwen3() }),
+        ("Llama 3 (Q8_0 + Q4_K)", gguf_runner.model.Tiny { coarse: .Q8_0, fine: .Q4_K, ..gguf_runner.model.tiny_llama() }),
+        ("Qwen 3 (Q4_K + Q6_K)", gguf_runner.model.tiny_qwen3()),
+        ("Gemma 3 (Q8_0)", gguf_runner.model.tiny_gemma3()),
+    ] {
+        let d = gguf_runner.model.tiny_file(t)
+        let m = gguf_runner.model.Model.load(gguf_runner.gguf.parse(d)?, d)?
+        let tokens: Vec<u32> = Vec.from_fn(PROMPT) { i => ((i * 37 + i * i * 5) % gguf_runner.model.TINY_VOCAB).to_u32() }
+        let want = [v.to_f32() for v in m.reference(tokens)]
+        let (cpu, _) = provide { gguf_runner.model.LinearBackend.CpuPool } { prompt_on(m, tokens)? }
+        let groups = m.groups()
+        groups.truncate(groups.len() - 1)
+        for split in [gguf_runner.tri.DEFAULT, all_npu] {
+            let e = gguf_runner.tri.Tri.open(d, groups, split, 0)?
+            defer gguf_runner.tri.Tri.close(move e)
+            let (logits, allocs) = tri_prompt(e.work, m, tokens)?
+            let (products, failed) = e.work.count()
+            let error = gguf_runner.model.spread(want, logits)
+            let bad: u64 = 0
+            for v in logits { if !(std.f32.abs(v) < 1.0e30) { bad += 1 } }
+            // Both batches of the prompt go through all four groups of each layer.
+            let whole = 2 * 4 * m.layers.len()
+            r.check("$name, rows ${split.name()}: a prompt of $PROMPT tokens and 4 more: logits within ${percent(error)} of f64 (CPU ${percent(gguf_runner.model.spread(want, cpu))}); $bad not finite, $failed of $products products failed on the NPU, $allocs heap allocations",
+                error < 0.05 && bad == 0 && failed == 0 && products > 0 && products <= whole && allocs == 0)?
+        }
+    }
+}
+
+priv fn tri_prompt(w: view gguf_runner.tri.Work, m: gguf_runner.model.Model, tokens: [u32]) -> (Vec<f32>, u64)
+    needs { gguf_runner.vulkan.Queue, gguf_runner.npu.Calls, gguf_runner.memory.Copies, gguf_runner.memory.Win32, std.Unsafe, std.tasks.Tasks } fails { gguf_runner.model.Error, gguf_runner.model.BackendError }
+{
+    provide { gguf_runner.tri.LinearBackend.Tri(w) } { prompt_on(m, tokens)? }
+}
+
+/// The logits after `tokens`, and what the heap gave the forward passes over them and over four single tokens more.
+priv fn prompt_on(m: gguf_runner.model.Model, tokens: [u32]) -> (Vec<f32>, u64) needs { gguf_runner.model.LinearBackend, std.tasks.Tasks } fails { gguf_runner.model.Error, gguf_runner.model.BackendError } {
+    let s = gguf_runner.model.State.new(m, tokens.len() + 4, gguf_runner.tri.BATCH, .F16)
+    let before = std.perf.heap_allocs()
+    gguf_runner.model.forward(mut s, m, tokens)?
+    let allocs = std.perf.heap_allocs() - before
+    let logits = s.logits.clone()
+    before = std.perf.heap_allocs()
+    for t in 0..4u32 { gguf_runner.model.forward(mut s, m, [t])? }
+    (logits, allocs + std.perf.heap_allocs() - before)
+}

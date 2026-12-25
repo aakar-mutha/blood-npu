@@ -1,0 +1,78 @@
+/// Every architecture on a tiny model, against the plain `f64` definition.
+namespace gguf_runner.model_tests
+
+priv fn fine(t: gguf_runner.model.Tiny) -> bool needs { std.tasks.Tasks, std.test.Asserts } fails { gguf_runner.gguf.Error, gguf_runner.model.Error, gguf_runner.model.BackendError } {
+    let e = gguf_runner.model.errors(t)?
+    if !e.ok() { std.test.fail_msg("structure ${e.structure} kernels ${e.kernels} batching ${e.batching} q8 ${e.q8_cache}") }
+    e.ok()
+}
+
+test "Qwen 3 with QK norms in Q4_K and Q6_K matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_qwen3())? } }
+test "Qwen 2.5 with QKV biases and a tied output in Q4_K matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_qwen2())? } }
+test "Llama 3 with slowed rotations in Q4_0 and Q8_0 matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_llama())? } }
+test "Mistral with a sliding window in Q5_K matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_mistral())? } }
+test "Gemma matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_gemma())? } }
+test "Gemma 2 with capped scores matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_gemma2())? } }
+test "Gemma 3 with two rotations matches f64" { provide { std.tasks.PoolTasks } { assert fine(gguf_runner.model.tiny_gemma3())? } }
+
+test "a conversation continued equals one read afresh" {
+    provide { std.tasks.PoolTasks, gguf_runner.model.LinearBackend.CpuPool } {
+        for t in [gguf_runner.model.tiny_qwen3(), gguf_runner.model.tiny_mistral()] {
+            let d = gguf_runner.model.tiny_file(t)
+            let m = gguf_runner.model.Model.load(gguf_runner.gguf.parse(d)?, d)?
+            for f in [gguf_runner.kv.Format.F16, .Q8] {
+                let s = gguf_runner.model.State.new(m, 40, 4, f)
+                gguf_runner.model.forward(mut s, m, gguf_runner.model.TOKENS)?
+                gguf_runner.model.forward(mut s, m, [7, 8, 9])?
+                let kept = s.logits.clone()
+                s.clear()
+                let all = gguf_runner.model.TOKENS.to_vec()
+                for x in [7u32, 8, 9] { all.push(x) }
+                gguf_runner.model.forward(mut s, m, all)?
+                assert gguf_runner.model.spread(kept, s.logits) < 0.03 && s.pos == 14
+            }
+        }
+    }
+}
+
+test "tokens past the context or the vocabulary are refused, and nothing changes" {
+    provide { std.tasks.PoolTasks, gguf_runner.model.LinearBackend.CpuPool } {
+        let d = gguf_runner.model.tiny_file(gguf_runner.model.tiny_llama())
+        let m = gguf_runner.model.Model.load(gguf_runner.gguf.parse(d)?, d)?
+        let s = gguf_runner.model.State.new(m, 12, 4, .F16)
+        gguf_runner.model.forward(mut s, m, gguf_runner.model.TOKENS)?
+        let kept = s.logits.clone()
+        assert try { gguf_runner.model.forward(mut s, m, [1, 2])?; false } catch { gguf_runner.model.Error.ContextFull { more, .. } => more == 2, _ => false }
+        assert try { gguf_runner.model.forward(mut s, m, [288])?; false } catch { gguf_runner.model.Error.BadToken { token } => token == 288, _ => false }
+        assert s.pos == 11 && s.room() == 1 && kept == s.logits
+    }
+}
+
+test "a file without a tensor its architecture needs is refused by name" {
+    let t = gguf_runner.model.tiny_qwen3()
+    let d = gguf_runner.model.tiny_file(t)
+    // Qwen 3's settings over a file that lacks its norms.
+    let name = "blk.1.attn_q_norm.weight"
+    let at: u64 = 0
+    while !d.view_of()[at..].starts_with(name) { at += 1 }
+    d[at + 4] = '7'
+    assert if (try gguf_runner.model.Model.load(gguf_runner.gguf.parse(d)?, d)) is .Err(e) { e == gguf_runner.gguf.Error.MissingTensor { name: name.clone() } } else { false }
+}
+
+test "sizes cover what a state takes" {
+    let d = gguf_runner.model.tiny_file(gguf_runner.model.tiny_gemma2())
+    let m = gguf_runner.model.Model.load(gguf_runner.gguf.parse(d)?, d)?
+    let s = gguf_runner.model.State.new(m, 100, 8, .F16)
+    // Two layers keep a window of 4, one keeps all 100: 2 heads of 64 keys and values, 2 bytes each.
+    assert s.cache_size() == (4 + 100 + 4) * 2 * 64 * 2 * 2 && gguf_runner.model.sizes(m.config, 100, 8, .F16).cache == s.cache_size()
+    assert m.unused == 0 && m.tied
+}
+
+test "a forward pass allocates nothing, in a batch or token by token" {
+    provide { std.tasks.PoolTasks, gguf_runner.model.LinearBackend.CpuPool } {
+        for f in [gguf_runner.kv.Format.F16, .Q8] {
+            assert gguf_runner.model.count_allocations(gguf_runner.model.tiny_qwen3(), f)? == 0
+            assert gguf_runner.model.count_allocations(gguf_runner.model.tiny_llama(), f)? == 0
+        }
+    }
+}
