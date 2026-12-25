@@ -1,0 +1,257 @@
+/// The jobs that every thread helps with: filling, flushing, computing the CPU's rows, checking results.
+///
+/// They work on raw memory, so they need `std.Unsafe`, which Blood does not let a task hold. Its opening
+/// for that is a C callback: [[tri_work]] is one, and a task calls it through its address like any other
+/// C function. Each job is cut into units; no two units write the same bytes.
+namespace tri_compute.work
+
+const COLS: u64 = tri_compute.layout.COLS
+const OUTPUTS: u64 = tri_compute.layout.OUTPUTS
+/// Rows in one unit of every job that goes by rows.
+pub const UNIT_ROWS: u64 = tri_compute.layout.ROW_STEP
+/// Units that cover both matrices.
+pub const UNITS: u64 = OUTPUTS / UNIT_ROWS
+
+/// Writes the weights of the plan's unit.
+pub const FILL: u32 = 0
+/// Computes the [[tri_compute.synth.Want]]s of 32 rows.
+pub const REFERENCE: u32 = 1
+/// Overwrites 32 rows of `y` with NaN, for every token.
+pub const POISON: u32 = 2
+/// Reads 1 MiB of the flush buffer.
+pub const FLUSH: u32 = 3
+/// Quantizes a quarter of one vector for the CPU.
+pub const QUANTIZE: u32 = 4
+/// Computes 32 rows of the CPU's segments.
+pub const ROWS: u32 = 5
+/// Checks 32 rows of `y`, for every token.
+pub const CHECK: u32 = 6
+/// Fills 1 MiB of the flush buffer.
+pub const PREPARE_FLUSH: u32 = 7
+
+pub const FLUSH_BYTES: u64 = 67_108_864
+const FLUSH_UNIT: u64 = 1_048_576
+pub const FLUSH_UNITS: u64 = FLUSH_BYTES / FLUSH_UNIT
+/// Pieces that one vector is quantized in.
+pub const QUANTIZE_PARTS: u64 = 4
+
+/// A segment by addresses.
+@repr(C) @derive(Copy)
+pub struct Run {
+    pub q2: u64 = 0
+    pub g: u64 = 0
+    pub s: u64 = 0
+    pub r: u64 = 0
+    /// Its first row in `y`.
+    pub out: u64 = 0
+    pub rows: u64 = 0
+    pub engine: u64 = 0
+    /// Units in the segments before it: of the plan, and of its engine.
+    pub unit: u64 = 0
+    pub own_unit: u64 = 0
+}
+
+/// What a unit of [[CHECK]] found.
+@repr(C) @derive(Copy)
+pub struct Finding {
+    /// The largest error against `x` as the engine rounds it, relative to the row's sum of |w * x|.
+    pub rounded: f64 = 0.0
+    /// The same against `x` itself.
+    pub exact: f64 = 0.0
+    /// Sums of the squares of the errors against `x` itself, and of the right results.
+    pub off: f64 = 0.0
+    pub all: f64 = 0.0
+    pub nans: u64 = 0
+}
+
+/// All that a unit needs to know. It lies in memory of our own, for the callback to read.
+@repr(C) @derive(Copy)
+pub struct Job {
+    /// The shared slab.
+    pub slab: u64 = 0
+    pub flush: u64 = 0
+    pub wants: u64 = 0
+    pub findings: u64 = 0
+    pub plain: u64 = 0
+    pub exact: u64 = 0
+    pub cpu: u64 = 0
+    pub npu: u64 = 0
+    pub seed: u64 = 0
+    /// Vectors in this run, and the first one's number.
+    pub tokens: u64 = 1
+    pub offset: u64 = 0
+    /// Which matrix the first quarter of [[QUANTIZE]]'s units is for: 1 if the CPU has no rows of matrix 0.
+    pub first_matrix: u64 = 0
+    /// The [[Run]]s.
+    pub runs: u64 = 0
+    pub run_count: u64 = 0
+}
+
+/// The callback. Returns something that depends on the memory read, so that no read can be dropped.
+@c_fn("tri_work")
+fn tri_work(job: u64, op: u32, unit: u64) -> u64 {
+    provide { std.Unsafe } {
+        let j: std.ffi.Ptr<Job> = std.ffi.Ptr.from_raw(job)
+        run_unit(j.read(), op, unit)
+    }
+}
+
+/// Where [[tri_work]] is.
+pub extern service Symbols {
+    @c_symbol("tri_work")
+    fn tri_work() -> std.ffi.CFn<fn(u64, u32, u64) -> u64>;
+}
+
+/// Calls it.
+pub shareable extern service Kernel {
+    @indirect
+    fn call(f: u64, job: u64, op: u32, unit: u64) -> u64;
+}
+
+/// Runs one unit of `op`.
+pub fn run_unit(j: Job, op: u32, unit: u64) -> u64 needs { std.Unsafe } {
+    if op == ROWS {
+        rows(j, unit)
+    } else if op == QUANTIZE {
+        quantize(j, unit)
+    } else if op == FLUSH {
+        return read_all(j.flush + unit * FLUSH_UNIT, FLUSH_UNIT)
+    } else if op == FILL {
+        fill(j, unit)
+    } else if op == REFERENCE {
+        let x = tri_compute.synth.Inputs { plain: j.plain, exact: j.exact, cpu: j.cpu, npu: j.npu }
+        tri_compute.synth.reference_rows(j.wants, x, j.seed, unit * UNIT_ROWS, UNIT_ROWS)
+    } else if op == POISON {
+        poison(j, unit)
+    } else if op == CHECK {
+        check(j, unit)
+    } else if op == PREPARE_FLUSH {
+        let p: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(j.flush + unit * FLUSH_UNIT)
+        for i in 0..FLUSH_UNIT / 8 { p.write_at(i, i ^ unit) }
+    }
+    0
+}
+
+/// The segment that holds unit `unit` of the plan, or of `engine`'s part of it.
+@overflow(wrap)
+priv fn find(j: Job, unit: u64, engine: Option<u64>) -> (Run, u64) needs { std.Unsafe } {
+    let runs: std.ffi.Ptr<Run> = std.ffi.Ptr.from_raw(j.runs)
+    for i in 0..j.run_count {
+        let r = runs.read_at(i)
+        let from = r.unit
+        if engine is .Some(e) {
+            if r.engine != e { continue }
+            from = r.own_unit
+        }
+        if unit >= from && (unit - from) * UNIT_ROWS < r.rows { return (r, (unit - from) * UNIT_ROWS) }
+    }
+    // Callers count their units from the same table.
+    assert false
+    (Run {}, 0)
+}
+
+priv fn Run.weights(r: Run) -> tri_compute.cpu.Weights { tri_compute.cpu.Weights { q2: r.q2, g: r.g, s: r.s, r: r.r } }
+
+priv fn fill(j: Job, unit: u64) needs { std.Unsafe } {
+    let (run, first) = find(j, unit, .None)
+    let row = tri_compute.synth.Row.new()
+    for i in first..first + UNIT_ROWS {
+        row.make(j.seed, run.out + i)
+        row.store(run.weights(), i)
+    }
+}
+
+@overflow(wrap)
+priv fn read_all(addr: u64, bytes: u64) -> u64 needs { std.Unsafe } {
+    let p: std.ffi.Ptr<simd<i32, 4>> = std.ffi.Ptr.from_raw(addr)
+    let a = std.simd.i32x4.splat(0)
+    let b = a
+    for i in 0..bytes / 32 {
+        let low: simd<i32, 4> = p.read_at(i * 2)
+        let high: simd<i32, 4> = p.read_at(i * 2 + 1)
+        a = a + low
+        b = b + high
+    }
+    ((a + b).reduce_add() & 0xffff).to_u64()
+}
+
+@overflow(wrap)
+priv fn quantize(j: Job, unit: u64) needs { std.Unsafe } {
+    let blocks = tri_compute.cpu.BLOCKS / QUANTIZE_PARTS
+    let vector = unit / QUANTIZE_PARTS
+    let from = unit % QUANTIZE_PARTS * blocks
+    let at = (j.first_matrix + vector / j.tokens) * tri_compute.layout.MAX_TOKENS + vector % j.tokens
+    tri_compute.cpu.quantize(
+        j.slab + tri_compute.layout.Q8_AT + at * COLS + from * 128,
+        j.slab + tri_compute.layout.Q8_SCALE_AT + (at * tri_compute.cpu.BLOCKS + from) * 4,
+        j.slab + tri_compute.layout.X_AT + at * tri_compute.layout.X_BYTES + from * 512,
+        blocks,
+    )
+}
+
+@overflow(wrap)
+priv fn rows(j: Job, unit: u64) needs { std.Unsafe } {
+    let (run, first) = find(j, unit, .Some(tri_compute.layout.CPU))
+    let at = run.out / tri_compute.layout.ROWS * tri_compute.layout.MAX_TOKENS
+    let v = tri_compute.cpu.Vectors {
+        q8: j.slab + tri_compute.layout.Q8_AT + at * COLS
+        scale: j.slab + tri_compute.layout.Q8_SCALE_AT + at * tri_compute.cpu.BLOCKS * 4
+        y: j.slab + tri_compute.layout.Y_AT + (run.out + first) * 4
+    }
+    if j.tokens == 1 {
+        tri_compute.cpu.rows_one(run.weights(), first, UNIT_ROWS, v)
+    } else {
+        tri_compute.cpu.rows_many(run.weights(), first, UNIT_ROWS, v, j.tokens)
+    }
+}
+
+@overflow(wrap)
+priv fn poison(j: Job, unit: u64) needs { std.Unsafe } {
+    let y: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(j.slab + tri_compute.layout.Y_AT)
+    for t in 0..j.tokens {
+        for i in 0..UNIT_ROWS { y.write_at(t * OUTPUTS + unit * UNIT_ROWS + i, std.f32.NAN) }
+    }
+}
+
+@overflow(wrap)
+priv fn check(j: Job, unit: u64) needs { std.Unsafe } {
+    let (run, first) = find(j, unit, .None)
+    let y: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(j.slab + tri_compute.layout.Y_AT)
+    let wants: std.ffi.Ptr<tri_compute.synth.Want> = std.ffi.Ptr.from_raw(j.wants)
+    let f = Finding {}
+    for out in run.out + first..run.out + first + UNIT_ROWS {
+        for t in 0..j.tokens {
+            let got = y.read_at(t * OUTPUTS + out).to_f64()
+            let want = wants.read_at(out * tri_compute.synth.VECTORS + j.offset + t)
+            // Every comparison with a NaN is false, so it would go unnoticed below.
+            if got != got {
+                f.nans += 1
+                continue
+            }
+            let seen = if run.engine == tri_compute.layout.CPU { want.cpu } else if run.engine == tri_compute.layout.NPU { want.npu } else { want.exact }
+            let off = got - want.exact
+            f.rounded = std.num.max(f.rounded, (got - seen).abs() / want.size)
+            f.exact = std.num.max(f.exact, off.abs() / want.size)
+            f.off += off * off
+            f.all += want.exact * want.exact
+        }
+    }
+    let findings: std.ffi.MutPtr<Finding> = std.ffi.MutPtr.from_raw(j.findings)
+    findings.write_at(unit, f)
+}
+
+// --- Tables ------------------------------------------------------------------------------------
+
+/// Writes the [[Run]]s of `p` at `to`, which must have room for `layout.MAX_SEGMENTS`.
+pub fn put_runs(to: u64, slab: u64, p: tri_compute.layout.Plan) needs { std.Unsafe } {
+    let table: std.ffi.MutPtr<Run> = std.ffi.MutPtr.from_raw(to)
+    let unit: u64 = 0
+    let own: [u64; 3] = [0; 3]
+    for i in 0..p.segments.len() {
+        let s = p.segments[i]
+        let a = s.arrays()
+        table.write_at(i, Run { q2: slab + a.q2, g: slab + a.g, s: slab + a.s, r: slab + a.r, out: s.out(), rows: s.rows, engine: s.engine, unit, own_unit: own[s.engine] })
+        unit += s.rows / UNIT_ROWS
+        own[s.engine] += s.rows / UNIT_ROWS
+    }
+}

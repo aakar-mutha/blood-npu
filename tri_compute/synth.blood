@@ -1,0 +1,257 @@
+/// Deterministic matrices and inputs in the model's format, and what their products should be in `f64`.
+///
+/// A row's weights depend only on the seed and its number, so any [[tri_compute.layout.Plan]] holds the
+/// same two matrices, and one set of references checks them all. The references come from the generator,
+/// not from the shared memory, so a row that landed in the wrong place shows.
+namespace tri_compute.synth
+
+const COLS: u64 = tri_compute.layout.COLS
+/// Input vectors per matrix. A run of 16 takes 16 neighbours, starting at one of [[OFFSETS]] places, so in
+/// runs with different offsets every token has a different input.
+pub const VECTORS: u64 = 20
+pub const OFFSETS: u64 = 5
+
+// --- Random numbers ----------------------------------------------------------------------------
+
+/// SplitMix64.
+@overflow(wrap)
+priv fn random(mut s: u64) -> u64 {
+    s += 0x9e37_79b9_7f4a_7c15
+    let z = (s ^ (s >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Uniform in [0, 1).
+priv fn unit(mut s: u64) -> f64 { (random(mut s) >> 11).to_f64() / 9_007_199_254_740_992.0 }
+
+// --- Weights -----------------------------------------------------------------------------------
+
+/// One packed row.
+pub struct Row {
+    q2: [u64; 208]
+    g: [u64; 13]
+    s: [u8; 52]
+    r: f32
+}
+
+pub fn Row.new() -> Row { Row { q2: [0; 208], g: [0; 13], s: [0; 52], r: 0.0 } }
+
+/// Makes row `out` of the two matrices laid end to end: a quarter of the trits 0, any gain, scales that
+/// spread by 15 steps of 2^(1/24) as the checkpoint's do within a row, and a factor of 0.02 to 0.1.
+@overflow(wrap)
+pub fn Row.make(mut w: Row, seed: u64, out: u64) {
+    let s = (seed ^ (out + 1)) * 0xd6e8_feb8_6659_fd93
+    for i in 0..208u64 {
+        // The low bit of a code says that the weight is not 0, the high bit that it is negative.
+        let a = random(mut s)
+        let some = (a | (a >> 1)) & 0x5555_5555_5555_5555
+        w.q2[i] = some | ((random(mut s) & some) << 1)
+    }
+    for i in 0..13u64 { w.g[i] = random(mut s) }
+    for i in 0..52u64 { w.s[i] = 128 + (random(mut s) % 16).to_u8() }
+    w.r = (0.02 + 0.08 * unit(mut s)).to_f32()
+}
+
+/// Writes the row as row `at` of a segment.
+@overflow(wrap)
+pub fn Row.store(w: Row, to: tri_compute.cpu.Weights, at: u64) needs { std.Unsafe } {
+    let q2: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(to.q2 + at * tri_compute.layout.Q2_ROW)
+    for i in 0..208u64 { q2.write_at(i, w.q2[i]) }
+    let g: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(to.g + at * tri_compute.layout.GAIN_ROW)
+    for i in 0..13u64 { g.write_at(i, w.g[i]) }
+    let s: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(to.s + at * tri_compute.layout.SCALE_ROW)
+    for i in 0..52u64 { s.write_at(i, w.s[i]) }
+    let r: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(to.r)
+    r.write_at(at, w.r)
+}
+
+/// `2^((code - 128) / 24)` for each scale byte.
+priv fn powers() -> [f64; 256] {
+    let t: [f64; 256] = [0.0; 256]
+    for i in 0..256u64 { t[i] = std.f64.pow(2.0, (i.to_f64() - 128.0) / 24.0) }
+    t
+}
+
+const POWERS: [f64; 256] = powers()
+const GAINS: [f64; 4] = [0.62, 0.86, 1.12, 1.48]
+
+/// The row's weights by the format's definition: `trit * gain * scale * factor`.
+@overflow(wrap)
+priv fn Row.expand(w: Row, mut out: [f64]) requires out.len() == COLS {
+    for k in 0..COLS {
+        let code = (w.q2[k / 32] >> (k % 32 * 2)) & 3
+        let gain = GAINS[(w.g[k / 512] >> (k / 16 % 32 * 2)) & 3]
+        let size = gain * POWERS[w.s[k / 128].to_u64()] * w.r.to_f64()
+        out[k] = if code == 0 { 0.0 } else if code == 1 { size } else { -size }
+    }
+}
+
+// --- Inputs ------------------------------------------------------------------------------------
+
+/// The input vectors, `[matrix][vector][COLS]`: in `f32` at `plain`, and in `f64` as each engine sees them.
+@derive(Copy)
+pub struct Inputs {
+    pub plain: u64
+    /// Unchanged, for the GPU.
+    pub exact: u64
+    /// As [[tri_compute.cpu.quantize]] rounds them.
+    pub cpu: u64
+    /// As the DSP does (`dsp/ABI.md`, "Quantization of x").
+    pub npu: u64
+}
+
+pub const PLAIN_BYTES: u64 = tri_compute.layout.MATRICES * VECTORS * COLS * 4
+pub const WIDE_BYTES: u64 = 2 * PLAIN_BYTES
+
+/// Fills [[Inputs]] with roughly normal values, which is what the model's rotation makes of its
+/// activations.
+@overflow(wrap)
+pub fn Inputs.make(at: Inputs, seed: u64) needs { std.Unsafe } {
+    let s = seed
+    for v in 0..tri_compute.layout.MATRICES * VECTORS {
+        let x: Vec<f32> = Vec.with_capacity(COLS)
+        // Each vector has its own size, so that using a stale one cannot pass.
+        let scale = 0.5 + unit(mut s)
+        for _ in 0..COLS {
+            let sum: f64 = -6.0
+            for _ in 0..12 { sum += unit(mut s) }
+            x.push((sum * scale).to_f32())
+        }
+        let plain: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(at.plain + v * COLS * 4)
+        for i in 0..COLS { plain.write_at(i, x[i]) }
+        let exact: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw(at.exact + v * COLS * 8)
+        for i in 0..COLS { exact.write_at(i, x[i].to_f64()) }
+        put(at.cpu + v * COLS * 8, cpu_view(x))
+        put(at.npu + v * COLS * 8, npu_view(x))
+    }
+}
+
+priv fn put(addr: u64, xs: [f64]) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<f64> = std.ffi.MutPtr.from_raw(addr)
+    for i in 0..xs.len() { p.write_at(i, xs[i]) }
+}
+
+priv fn largest(xs: [f32]) -> f64 {
+    let top: f64 = 0.0
+    for x in xs { top = std.num.max(top, x.to_f64().abs()) }
+    top
+}
+
+/// Steps of a 127th of each 128 elements' largest, halves to even.
+priv fn cpu_view(x: [f32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    for b in 0..x.len() / 128 {
+        let block = x[b * 128..(b + 1) * 128]
+        let step = largest(block) / 127.0
+        for v in block { out.push(if step > 0.0 { round_even(v.to_f64() / step) * step } else { 0.0 }) }
+    }
+    out
+}
+
+priv fn round_even(x: f64) -> f64 {
+    // Adding 1.5 * 2^52 leaves no fraction bits.
+    let big: f64 = 6_755_399_441_055_744.0
+    (x + big) - big
+}
+
+/// Steps of a 127th of a 256th of the largest, times 1 to 256 for each 16 elements, halves away from zero.
+priv fn npu_view(x: [f32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(x.len())
+    let top = largest(x)
+    for g in 0..x.len() / 16 {
+        let group = x[g * 16..(g + 1) * 16]
+        let ratio = if top > 0.0 { largest(group) / top } else { 0.0 }
+        let rel = std.num.min((ratio * 256.0 * (1.0 - 1.0 / 65536.0)).to_i64().to_f64() + 1.0, 256.0)
+        let step = top * rel / (127.0 * 256.0)
+        for v in group {
+            let half = if v < 0.0 { -0.5 } else { 0.5 }
+            out.push(if top > 0.0 { (v.to_f64() / step + half).to_i64().to_f64() * step } else { 0.0 })
+        }
+    }
+    out
+}
+
+// --- References --------------------------------------------------------------------------------
+
+/// What an output should be: with `x` itself, and with `x` as the CPU and as the DSP round it. `size` is
+/// the sum of `|w * x|`, which errors are relative to.
+@repr(C) @derive(Copy)
+pub struct Want {
+    pub exact: f64
+    pub cpu: f64
+    pub npu: f64
+    pub size: f64
+}
+
+pub const WANT_BYTES: u64 = tri_compute.layout.OUTPUTS * VECTORS * 32
+
+/// The [[Want]] of row `out` and vector `v` is element `out * VECTORS + v` of the array at `to`.
+@overflow(wrap)
+pub fn reference_rows(to: u64, x: Inputs, seed: u64, first: u64, rows: u64) needs { std.Unsafe } {
+    let want: std.ffi.MutPtr<Want> = std.ffi.MutPtr.from_raw(to)
+    let row = Row.new()
+    let w: [f64; 6656] = [0.0; 6656]
+    for out in first..first + rows {
+        row.make(seed, out)
+        row.expand(mut w)
+        for v in 0..VECTORS {
+            let from = (out / tri_compute.layout.ROWS * VECTORS + v) * COLS * 8
+            want.write_at(out * VECTORS + v, products(w, x, from))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn products(w: [f64], x: Inputs, from: u64) -> Want needs { std.Unsafe } requires w.len() == COLS {
+    let exact: std.ffi.Ptr<simd<f64, 2>> = std.ffi.Ptr.from_raw(x.exact + from)
+    let cpu: std.ffi.Ptr<simd<f64, 2>> = std.ffi.Ptr.from_raw(x.cpu + from)
+    let npu: std.ffi.Ptr<simd<f64, 2>> = std.ffi.Ptr.from_raw(x.npu + from)
+    let zero = std.simd.f64x2.splat(0.0)
+    let (e0, e1, c0, c1) = (zero, zero, zero, zero)
+    let (n0, n1, s0, s1) = (zero, zero, zero, zero)
+    for i in 0..COLS / 4 {
+        let a = std.simd.f64x2.load_slice(w, i * 4)
+        let b = std.simd.f64x2.load_slice(w, i * 4 + 2)
+        let xa: simd<f64, 2> = exact.read_at(i * 2)
+        let xb: simd<f64, 2> = exact.read_at(i * 2 + 1)
+        let ea = a * xa
+        let eb = b * xb
+        e0 = e0 + ea
+        e1 = e1 + eb
+        s0 = s0 + std.simd.f64x2.abs(ea)
+        s1 = s1 + std.simd.f64x2.abs(eb)
+        c0 = std.simd.f64x2.fma(a, cpu.read_at(i * 2), c0)
+        c1 = std.simd.f64x2.fma(b, cpu.read_at(i * 2 + 1), c1)
+        n0 = std.simd.f64x2.fma(a, npu.read_at(i * 2), n0)
+        n1 = std.simd.f64x2.fma(b, npu.read_at(i * 2 + 1), n1)
+    }
+    Want { exact: (e0 + e1).reduce_add(), cpu: (c0 + c1).reduce_add(), npu: (n0 + n1).reduce_add(), size: (s0 + s1).reduce_add() }
+}
+
+test "a row depends on its number and the seed alone" {
+    let a = Row.new()
+    let b = Row.new()
+    a.make(1, 7)
+    b.make(1, 8)
+    assert a.q2 != b.q2
+    b.make(1, 7)
+    assert a.q2 == b.q2 && a.g == b.g && a.s == b.s && a.r == b.r
+    // No weight has the unused code 2, and about a quarter are 0.
+    let zeros: u64 = 0
+    for word in a.q2 {
+        assert (word >> 1) & ~word & 0x5555_5555_5555_5555 == 0
+        zeros += (~word & 0x5555_5555_5555_5555).popcount()
+    }
+    assert zeros > 1400 && zeros < 1950
+}
+
+test "rounding keeps within half a step" {
+    let x: Vec<f32> = [((i * 37 % 101).to_f64() - 50.0).to_f32() * 0.01 for i in 0..256u64]
+    let c = cpu_view(x)
+    let n = npu_view(x)
+    for i in 0..256u64 {
+        assert (c[i] - x[i].to_f64()).abs() <= 0.5 / 127.0 / 2.0 + 1.0e-9
+        assert (n[i] - x[i].to_f64()).abs() <= 0.5 / 127.0 / 2.0 + 1.0e-9
+    }
+}

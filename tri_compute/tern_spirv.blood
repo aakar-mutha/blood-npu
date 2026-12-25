@@ -1,0 +1,785 @@
+// The ternary matrix kernels for the Adreno X1-85, assembled as SPIR-V 1.3 directly in Blood: no GLSL,
+// no glslang, no dxc. They come from `puli.puli_spirv` with two changes: both read `x` as the plain `f32`
+// that the CPU and the NPU read, and the outputs of a batch lie `push[2]` rows apart, not M, so that one
+// dispatch can fill part of a larger `y`.
+//
+// All shaders share one interface: storage buffers at set 0, bindings 0.. in declaration order, and
+// a push-constant block of four `u32` (see [[PUSH_BYTES]]). Both GEMVs run one workgroup per
+// `rows` rows: its 64 lanes split K by 32-bit weight word, and a subgroup sum joins them, so the
+// pipeline must pin a subgroup size of [[LOCAL_SIZE]].
+namespace tri_compute.tern_spirv
+
+pub const MAGIC: u32 = 0x0723_0203
+pub const VERSION_1_3: u32 = 0x0001_0300
+/// Words before the first instruction: magic, version, generator, id bound, schema.
+pub const HEADER_WORDS: u64 = 5
+/// Size of every shader's push-constant block.
+pub const PUSH_BYTES: u32 = 16
+/// Invocations per workgroup, and the subgroup size the GEMVs must be pinned to.
+pub const LOCAL_SIZE: u32 = 64
+
+// Instructions
+const OP_EXT_INST_IMPORT: u32 = 11
+const OP_EXT_INST: u32 = 12
+const OP_MEMORY_MODEL: u32 = 14
+const OP_ENTRY_POINT: u32 = 15
+const OP_EXECUTION_MODE: u32 = 16
+const OP_CAPABILITY: u32 = 17
+const OP_TYPE_VOID: u32 = 19
+const OP_TYPE_BOOL: u32 = 20
+const OP_TYPE_INT: u32 = 21
+const OP_TYPE_FLOAT: u32 = 22
+const OP_TYPE_VECTOR: u32 = 23
+const OP_TYPE_ARRAY: u32 = 28
+const OP_TYPE_RUNTIME_ARRAY: u32 = 29
+const OP_TYPE_STRUCT: u32 = 30
+const OP_TYPE_POINTER: u32 = 32
+const OP_TYPE_FUNCTION: u32 = 33
+const OP_CONSTANT: u32 = 43
+const OP_CONSTANT_COMPOSITE: u32 = 44
+const OP_FUNCTION: u32 = 54
+const OP_FUNCTION_END: u32 = 56
+const OP_VARIABLE: u32 = 59
+const OP_LOAD: u32 = 61
+const OP_STORE: u32 = 62
+const OP_ACCESS_CHAIN: u32 = 65
+const OP_DECORATE: u32 = 71
+const OP_MEMBER_DECORATE: u32 = 72
+const OP_VECTOR_EXTRACT_DYNAMIC: u32 = 77
+const OP_VECTOR_SHUFFLE: u32 = 79
+const OP_COMPOSITE_CONSTRUCT: u32 = 80
+const OP_COMPOSITE_EXTRACT: u32 = 81
+const OP_CONVERT_U_TO_F: u32 = 112
+const OP_F_CONVERT: u32 = 115
+const OP_BITCAST: u32 = 124
+const OP_F_NEGATE: u32 = 127
+const OP_I_ADD: u32 = 128
+const OP_F_ADD: u32 = 129
+const OP_I_SUB: u32 = 130
+const OP_F_SUB: u32 = 131
+const OP_I_MUL: u32 = 132
+const OP_F_MUL: u32 = 133
+const OP_U_DIV: u32 = 134
+const OP_F_DIV: u32 = 136
+const OP_VECTOR_TIMES_SCALAR: u32 = 142
+const OP_DOT: u32 = 148
+const OP_I_EQUAL: u32 = 170
+const OP_U_LESS_THAN: u32 = 176
+const OP_SHIFT_RIGHT_LOGICAL: u32 = 194
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196
+const OP_BITWISE_AND: u32 = 199
+const OP_CONTROL_BARRIER: u32 = 224
+const OP_LOOP_MERGE: u32 = 246
+const OP_SELECTION_MERGE: u32 = 247
+const OP_LABEL: u32 = 248
+const OP_BRANCH: u32 = 249
+const OP_BRANCH_CONDITIONAL: u32 = 250
+const OP_RETURN: u32 = 253
+const OP_GROUP_NON_UNIFORM_F_ADD: u32 = 350
+
+// GLSL.std.450 extended instructions
+const GLSL_EXP: u32 = 27
+const GLSL_EXP2: u32 = 29
+const GLSL_INVERSE_SQRT: u32 = 32
+const GLSL_PACK_HALF_2X16: u32 = 58
+const GLSL_U_MIN: u32 = 38
+const GLSL_UNPACK_HALF_2X16: u32 = 62
+const GLSL_UNPACK_UNORM_4X8: u32 = 64
+
+// Capabilities
+const CAP_SHADER: u32 = 1
+const CAP_FLOAT16: u32 = 9
+const CAP_GROUP_NON_UNIFORM: u32 = 61
+const CAP_GROUP_NON_UNIFORM_ARITHMETIC: u32 = 63
+
+// Decorations and built-ins
+const DEC_BLOCK: u32 = 2
+const DEC_ARRAY_STRIDE: u32 = 6
+const DEC_BUILT_IN: u32 = 11
+const DEC_RESTRICT: u32 = 19
+const DEC_NON_WRITABLE: u32 = 24
+const DEC_BINDING: u32 = 33
+const DEC_DESCRIPTOR_SET: u32 = 34
+const DEC_OFFSET: u32 = 35
+const BUILT_IN_WORKGROUP_ID: u32 = 26
+const BUILT_IN_LOCAL_INVOCATION_ID: u32 = 27
+
+// Storage classes
+const SC_INPUT: u32 = 1
+const SC_WORKGROUP: u32 = 4
+const SC_FUNCTION: u32 = 7
+const SC_PUSH_CONSTANT: u32 = 9
+const SC_STORAGE_BUFFER: u32 = 12
+
+const EXECUTION_MODEL_GL_COMPUTE: u32 = 5
+const EXECUTION_MODE_LOCAL_SIZE: u32 = 17
+const SCOPE_WORKGROUP: u32 = 2
+const SCOPE_SUBGROUP: u32 = 3
+const GROUP_OPERATION_REDUCE: u32 = 0
+/// AcquireRelease | WorkgroupMemory.
+const SEMANTICS_WORKGROUP: u32 = 0x108
+
+// Ids every module declares, in this order, so shader code can name them as constants.
+const T_VOID: u32 = 1
+const T_BOOL: u32 = 2
+const T_U32: u32 = 3
+const T_F32: u32 = 4
+const T_V2F: u32 = 5
+const T_V4F: u32 = 6
+const T_V3U: u32 = 7
+const T_V4U: u32 = 8
+const T_MAIN: u32 = 9
+const T_ARRAY_F32: u32 = 10
+const T_ARRAY_U32: u32 = 11
+const T_ARRAY_V4F: u32 = 12
+const P_BUF_F32: u32 = 13
+const P_BUF_U32: u32 = 14
+const P_BUF_V4F: u32 = 15
+const P_FN_U32: u32 = 16
+const P_FN_F32: u32 = 17
+const P_IN_V3U: u32 = 18
+const T_PUSH: u32 = 19
+const P_PUSH: u32 = 20
+const P_PUSH_U32: u32 = 21
+const GLSL: u32 = 22
+const V_PUSH: u32 = 23
+const V_WORKGROUP_ID: u32 = 24
+const V_LOCAL_ID: u32 = 25
+const F_MAIN: u32 = 26
+const T_ARRAY_V4U: u32 = 27
+const P_BUF_V4U: u32 = 28
+const FIRST_FREE_ID: u32 = 29
+
+/// What one storage-buffer element is.
+@derive(Copy, Eq)
+priv enum Elem { F32, U32, V4F, V4U }
+
+/// A declared storage buffer: its variable and element type.
+@derive(Copy)
+priv struct Buffer {
+    id: u32
+    elem: Elem
+}
+
+/// Labels of an open counted loop.
+@derive(Copy)
+priv struct Loop {
+    header: u32
+    next: u32
+    merge: u32
+    counter: u32
+    step: u32
+}
+
+/// A compute shader under construction: one entry point `main`, sections kept apart so that the
+/// body can declare constants, buffers and variables as it goes.
+struct Shader {
+    priv next_id: u32
+    priv capabilities: Vec<u32>
+    priv decorations: Vec<u32>
+    priv globals: Vec<u32>
+    priv locals: Vec<u32>
+    priv body: Vec<u32>
+    /// Constant ids by `(type << 32) | bits`.
+    priv constants: Map<u64, u32>
+    priv buffers: u32
+}
+
+// ---- Assembly ----------------------------------------------------------------------------------
+
+/// Appends one instruction: `(word count << 16) | opcode`, then its operands.
+priv fn emit(mut out: Vec<u32>, op: u32, operands: [u32]) {
+    out.push(((operands.len().to_u32() + 1) << 16) | op)
+    for w in operands { out.push(w) }
+}
+
+/// Appends `s` as SPIR-V packs literals: UTF-8, NUL-terminated, zero-padded to a whole word.
+priv fn push_literal(mut out: Vec<u32>, s: str) {
+    let words = s.len() / 4 + 1
+    for i in 0..words {
+        let w: u32 = 0
+        for j in 0..4 {
+            let at = i * 4 + j
+            if at < s.len() { w |= s.byte(at).to_u32() << (j * 8).to_u32() }
+        }
+        out.push(w)
+    }
+}
+
+/// An instruction whose operands hold a string: `before`, the literal, then `after`.
+priv fn emit_named(mut out: Vec<u32>, op: u32, before: [u32], name: str, after: [u32]) {
+    let operands: Vec<u32> = []
+    for w in before { operands.push(w) }
+    push_literal(mut operands, name)
+    for w in after { operands.push(w) }
+    emit(mut out, op, operands)
+}
+
+priv fn append(mut out: Vec<u32>, words: [u32]) {
+    for w in words { out.push(w) }
+}
+
+priv fn Shader.new() -> Shader {
+    let s = Shader { next_id: FIRST_FREE_ID, capabilities: [], decorations: [], globals: [], locals: [], body: [], constants: Map.new(), buffers: 0 }
+    emit(mut s.capabilities, OP_CAPABILITY, [CAP_SHADER])
+    s.declare_types()
+    s.declare_inputs()
+    s
+}
+
+priv fn Shader.declare_types(mut s: Shader) {
+    emit(mut s.globals, OP_TYPE_VOID, [T_VOID])
+    emit(mut s.globals, OP_TYPE_BOOL, [T_BOOL])
+    emit(mut s.globals, OP_TYPE_INT, [T_U32, 32, 0])
+    emit(mut s.globals, OP_TYPE_FLOAT, [T_F32, 32])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V2F, T_F32, 2])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V4F, T_F32, 4])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V3U, T_U32, 3])
+    emit(mut s.globals, OP_TYPE_VECTOR, [T_V4U, T_U32, 4])
+    emit(mut s.globals, OP_TYPE_FUNCTION, [T_MAIN, T_VOID])
+    s.declare_array(T_ARRAY_F32, T_F32, P_BUF_F32, 4)
+    s.declare_array(T_ARRAY_U32, T_U32, P_BUF_U32, 4)
+    s.declare_array(T_ARRAY_V4F, T_V4F, P_BUF_V4F, 16)
+    s.declare_array(T_ARRAY_V4U, T_V4U, P_BUF_V4U, 16)
+    emit(mut s.globals, OP_TYPE_POINTER, [P_FN_U32, SC_FUNCTION, T_U32])
+    emit(mut s.globals, OP_TYPE_POINTER, [P_FN_F32, SC_FUNCTION, T_F32])
+}
+
+priv fn Shader.declare_array(mut s: Shader, id: u32, elem: u32, pointer: u32, stride: u32) {
+    emit(mut s.globals, OP_TYPE_RUNTIME_ARRAY, [id, elem])
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_ARRAY_STRIDE, stride])
+    emit(mut s.globals, OP_TYPE_POINTER, [pointer, SC_STORAGE_BUFFER, elem])
+}
+
+/// The push-constant block and the two built-in ids.
+priv fn Shader.declare_inputs(mut s: Shader) {
+    emit(mut s.globals, OP_TYPE_POINTER, [P_IN_V3U, SC_INPUT, T_V3U])
+    emit(mut s.globals, OP_TYPE_STRUCT, [T_PUSH, T_U32, T_U32, T_U32, T_U32])
+    emit(mut s.globals, OP_TYPE_POINTER, [P_PUSH, SC_PUSH_CONSTANT, T_PUSH])
+    emit(mut s.globals, OP_TYPE_POINTER, [P_PUSH_U32, SC_PUSH_CONSTANT, T_U32])
+    emit(mut s.globals, OP_VARIABLE, [P_PUSH, V_PUSH, SC_PUSH_CONSTANT])
+    emit(mut s.decorations, OP_DECORATE, [T_PUSH, DEC_BLOCK])
+    for i in 0..4u32 { emit(mut s.decorations, OP_MEMBER_DECORATE, [T_PUSH, i, DEC_OFFSET, i * 4]) }
+    let builtins: [(u32, u32); 2] = [(V_WORKGROUP_ID, BUILT_IN_WORKGROUP_ID), (V_LOCAL_ID, BUILT_IN_LOCAL_INVOCATION_ID)]
+    for b in builtins {
+        emit(mut s.globals, OP_VARIABLE, [P_IN_V3U, b.0, SC_INPUT])
+        emit(mut s.decorations, OP_DECORATE, [b.0, DEC_BUILT_IN, b.1])
+    }
+}
+
+/// The finished module, sections in the order the specification fixes.
+priv fn Shader.finish(move s: Shader) -> Vec<u32> {
+    let out: Vec<u32> = [MAGIC, VERSION_1_3, 0, s.next_id, 0]
+    append(mut out, s.capabilities)
+    emit_named(mut out, OP_EXT_INST_IMPORT, [GLSL], "GLSL.std.450", [])
+    // Logical addressing, GLSL450 memory model.
+    emit(mut out, OP_MEMORY_MODEL, [0, 1])
+    emit_named(mut out, OP_ENTRY_POINT, [EXECUTION_MODEL_GL_COMPUTE, F_MAIN], "main", [V_WORKGROUP_ID, V_LOCAL_ID])
+    emit(mut out, OP_EXECUTION_MODE, [F_MAIN, EXECUTION_MODE_LOCAL_SIZE, LOCAL_SIZE, 1, 1])
+    append(mut out, s.decorations)
+    append(mut out, s.globals)
+    emit(mut out, OP_FUNCTION, [T_VOID, F_MAIN, 0, T_MAIN])
+    emit(mut out, OP_LABEL, [s.next_id])
+    out[3] = s.next_id + 1
+    append(mut out, s.locals)
+    append(mut out, s.body)
+    emit(mut out, OP_RETURN, [])
+    emit(mut out, OP_FUNCTION_END, [])
+    out
+}
+
+priv fn Shader.fresh(mut s: Shader) -> u32 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+// ---- Declarations ------------------------------------------------------------------------------
+
+/// Declares the next binding. `NonWritable` lets the Adreno compiler fetch a buffer through the
+/// texture pipe, which hides latency.
+priv fn Shader.buffer(mut s: Shader, elem: Elem, read_only: bool) -> Buffer {
+    let block = s.fresh()
+    let pointer = s.fresh()
+    let id = s.fresh()
+    let array = match elem { .F32 => T_ARRAY_F32, .U32 => T_ARRAY_U32, .V4F => T_ARRAY_V4F, .V4U => T_ARRAY_V4U }
+    emit(mut s.globals, OP_TYPE_STRUCT, [block, array])
+    emit(mut s.globals, OP_TYPE_POINTER, [pointer, SC_STORAGE_BUFFER, block])
+    emit(mut s.globals, OP_VARIABLE, [pointer, id, SC_STORAGE_BUFFER])
+    emit(mut s.decorations, OP_DECORATE, [block, DEC_BLOCK])
+    emit(mut s.decorations, OP_MEMBER_DECORATE, [block, 0, DEC_OFFSET, 0])
+    if read_only { emit(mut s.decorations, OP_MEMBER_DECORATE, [block, 0, DEC_NON_WRITABLE]) }
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_RESTRICT])
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_DESCRIPTOR_SET, 0])
+    emit(mut s.decorations, OP_DECORATE, [id, DEC_BINDING, s.buffers])
+    s.buffers += 1
+    Buffer { id, elem }
+}
+
+priv fn Shader.constant(mut s: Shader, ty: u32, bits: u32) -> u32 {
+    let key = (ty.to_u64() << 32) | bits.to_u64()
+    if s.constants.lookup(key) is .Some(id) { return id }
+    let id = s.fresh()
+    emit(mut s.globals, OP_CONSTANT, [ty, id, bits])
+    s.constants.insert(key, id)
+    id
+}
+
+/// The `u32` constant `x`.
+priv fn Shader.u(mut s: Shader, x: u32) -> u32 { s.constant(T_U32, x) }
+
+/// The `f32` constant `x`.
+priv fn Shader.f(mut s: Shader, x: f32) -> u32 { s.constant(T_F32, x.to_bits()) }
+
+/// A constant vector of `ty` from four scalar constant ids.
+priv fn Shader.composite(mut s: Shader, ty: u32, parts: [u32]) -> u32 {
+    let id = s.fresh()
+    let all: Vec<u32> = [ty, id]
+    append(mut all, parts)
+    emit(mut s.globals, OP_CONSTANT_COMPOSITE, all)
+    id
+}
+
+/// A function-local variable of pointer type `pointer`, set to `init` here.
+priv fn Shader.local(mut s: Shader, pointer: u32, init: u32) -> u32 {
+    let id = s.fresh()
+    emit(mut s.locals, OP_VARIABLE, [pointer, id, SC_FUNCTION])
+    s.store(id, init)
+    id
+}
+
+// ---- Expressions -------------------------------------------------------------------------------
+
+/// Emits `op` with result type `ty` and returns its result id.
+priv fn Shader.op(mut s: Shader, op: u32, ty: u32, operands: [u32]) -> u32 {
+    let id = s.fresh()
+    let all: Vec<u32> = [ty, id]
+    append(mut all, operands)
+    emit(mut s.body, op, all)
+    id
+}
+
+priv fn Shader.add(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_I_ADD, T_U32, [a, b]) }
+priv fn Shader.mul(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_I_MUL, T_U32, [a, b]) }
+priv fn Shader.div(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_U_DIV, T_U32, [a, b]) }
+priv fn Shader.shr(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_SHIFT_RIGHT_LOGICAL, T_U32, [a, b]) }
+priv fn Shader.shl(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_SHIFT_LEFT_LOGICAL, T_U32, [a, b]) }
+priv fn Shader.band(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_BITWISE_AND, T_U32, [a, b]) }
+priv fn Shader.fadd(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_F_ADD, T_F32, [a, b]) }
+priv fn Shader.fsub(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_F_SUB, T_F32, [a, b]) }
+priv fn Shader.fmul(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_F_MUL, T_F32, [a, b]) }
+priv fn Shader.dot(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_DOT, T_F32, [a, b]) }
+priv fn Shader.less(mut s: Shader, a: u32, b: u32) -> u32 { s.op(OP_U_LESS_THAN, T_BOOL, [a, b]) }
+
+priv fn Shader.ext(mut s: Shader, ty: u32, inst: u32, operands: [u32]) -> u32 {
+    let all: Vec<u32> = [GLSL, inst]
+    append(mut all, operands)
+    s.op(OP_EXT_INST, ty, all)
+}
+
+priv fn Shader.load(mut s: Shader, ty: u32, pointer: u32) -> u32 { s.op(OP_LOAD, ty, [pointer]) }
+
+priv fn Shader.store(mut s: Shader, pointer: u32, value: u32) { emit(mut s.body, OP_STORE, [pointer, value]) }
+
+/// The `x` component of built-in `input`.
+priv fn Shader.input_x(mut s: Shader, input: u32) -> u32 {
+    let v = s.load(T_V3U, input)
+    s.op(OP_COMPOSITE_EXTRACT, T_U32, [v, 0])
+}
+
+/// Push constant number `i`.
+priv fn Shader.push_constant(mut s: Shader, i: u32) -> u32 {
+    let c = s.u(i)
+    let p = s.op(OP_ACCESS_CHAIN, P_PUSH_U32, [V_PUSH, c])
+    s.load(T_U32, p)
+}
+
+priv fn Shader.element(mut s: Shader, b: Buffer, index: u32) -> u32 {
+    let zero = s.u(0)
+    let pointer = match b.elem { .F32 => P_BUF_F32, .U32 => P_BUF_U32, .V4F => P_BUF_V4F, .V4U => P_BUF_V4U }
+    s.op(OP_ACCESS_CHAIN, pointer, [b.id, zero, index])
+}
+
+priv fn Shader.read(mut s: Shader, b: Buffer, index: u32) -> u32 {
+    let p = s.element(b, index)
+    let ty = match b.elem { .F32 => T_F32, .U32 => T_U32, .V4F => T_V4F, .V4U => T_V4U }
+    s.load(ty, p)
+}
+
+priv fn Shader.write(mut s: Shader, b: Buffer, index: u32, value: u32) {
+    let p = s.element(b, index)
+    s.store(p, value)
+}
+
+/// `variable += value` on an `f32` local.
+priv fn Shader.accumulate(mut s: Shader, variable: u32, value: u32) {
+    let old = s.load(T_F32, variable)
+    let sum = s.fadd(old, value)
+    s.store(variable, sum)
+}
+
+/// Byte number `at` of a `u32` array, in the low bits of the result (higher bytes left above it).
+priv fn Shader.byte_at(mut s: Shader, b: Buffer, at: u32) -> u32 {
+    let two = s.u(2)
+    let index = s.shr(at, two)
+    let word = s.read(b, index)
+    let three = s.u(3)
+    let lane = s.band(at, three)
+    let shift = s.shl(lane, three)
+    s.shr(word, shift)
+}
+
+/// `2^((byte - 128) / 24)` for the log-scale byte number `at`.
+priv fn Shader.log_scale(mut s: Shader, b: Buffer, at: u32) -> u32 {
+    let bytes = s.byte_at(b, at)
+    let mask = s.u(255)
+    let byte = s.band(bytes, mask)
+    let as_float = s.op(OP_CONVERT_U_TO_F, T_F32, [byte])
+    let bias = s.f(128.0)
+    let centred = s.fsub(as_float, bias)
+    let step = s.f(1.0 / 24.0)
+    let power = s.fmul(centred, step)
+    s.ext(T_F32, GLSL_EXP2, [power])
+}
+
+// ---- Control flow ------------------------------------------------------------------------------
+
+/// Opens `for (counter = start; counter < limit; counter += step)`; returns the loop and the
+/// counter's value inside the body. Close it with [[Shader.end_loop]].
+priv fn Shader.begin_loop(mut s: Shader, start: u32, limit: u32, step: u32) -> (Loop, u32) {
+    let counter = s.local(P_FN_U32, start)
+    let step_id = s.u(step)
+    let l = Loop { header: s.fresh(), next: s.fresh(), merge: s.fresh(), counter, step: step_id }
+    let check = s.fresh()
+    let body = s.fresh()
+    emit(mut s.body, OP_BRANCH, [l.header])
+    emit(mut s.body, OP_LABEL, [l.header])
+    emit(mut s.body, OP_LOOP_MERGE, [l.merge, l.next, 0])
+    emit(mut s.body, OP_BRANCH, [check])
+    emit(mut s.body, OP_LABEL, [check])
+    let i = s.load(T_U32, counter)
+    let go = s.less(i, limit)
+    emit(mut s.body, OP_BRANCH_CONDITIONAL, [go, body, l.merge])
+    emit(mut s.body, OP_LABEL, [body])
+    (l, i)
+}
+
+priv fn Shader.end_loop(mut s: Shader, l: Loop) {
+    emit(mut s.body, OP_BRANCH, [l.next])
+    emit(mut s.body, OP_LABEL, [l.next])
+    let i = s.load(T_U32, l.counter)
+    let n = s.add(i, l.step)
+    s.store(l.counter, n)
+    emit(mut s.body, OP_BRANCH, [l.header])
+    emit(mut s.body, OP_LABEL, [l.merge])
+}
+
+/// Opens `if (cond) {`; returns the label [[Shader.end_if]] takes.
+priv fn Shader.begin_if(mut s: Shader, cond: u32) -> u32 {
+    let body = s.fresh()
+    let merge = s.fresh()
+    emit(mut s.body, OP_SELECTION_MERGE, [merge, 0])
+    emit(mut s.body, OP_BRANCH_CONDITIONAL, [cond, body, merge])
+    emit(mut s.body, OP_LABEL, [body])
+    merge
+}
+
+priv fn Shader.end_if(mut s: Shader, merge: u32) {
+    emit(mut s.body, OP_BRANCH, [merge])
+    emit(mut s.body, OP_LABEL, [merge])
+}
+
+// ---- Shared GEMV frame -------------------------------------------------------------------------
+
+/// What the two GEMVs share: which rows this workgroup owns and a running sum for each, or for
+/// each of `batch` vectors in turn.
+priv struct Rows {
+    /// The row each slot reads: clamped, so that slots past the last row re-read it rather than
+    /// run off the buffer. They are never written.
+    row: Vec<u32>
+    sum: Vec<u32>
+    first: u32
+    batch: u32
+}
+
+priv fn Shader.gemv_capabilities(mut s: Shader) {
+    emit(mut s.capabilities, OP_CAPABILITY, [CAP_GROUP_NON_UNIFORM])
+    emit(mut s.capabilities, OP_CAPABILITY, [CAP_GROUP_NON_UNIFORM_ARITHMETIC])
+}
+
+priv fn Shader.begin_rows(mut s: Shader, rows: u32, batch: u32, m: u32) -> Rows {
+    let group = s.input_x(V_WORKGROUP_ID)
+    let rows_id = s.u(rows)
+    let first = s.mul(group, rows_id)
+    let one = s.u(1)
+    let last = s.op(OP_I_SUB, T_U32, [m, one])
+    let zero = s.f(0.0)
+    let row: Vec<u32> = []
+    let sum: Vec<u32> = []
+    for r in 0..rows {
+        let offset = s.u(r)
+        let at = s.add(first, offset)
+        row.push(s.ext(T_U32, GLSL_U_MIN, [at, last]))
+        for _ in 0..batch { sum.push(s.local(P_FN_F32, zero)) }
+    }
+    Rows { row, sum, first, batch }
+}
+
+/// `base + stride * i`, or `base` itself for the first.
+priv fn Shader.nth(mut s: Shader, base: u32, stride: u32, i: u32) -> u32 {
+    if i == 0 { return base }
+    let count = s.u(i)
+    let offset = s.mul(stride, count)
+    s.add(base, offset)
+}
+
+/// Reduces each slot over the subgroup and has lane 0 write `factor(slot) * total` to `y`, the vectors'
+/// outputs `stride` rows apart.
+priv fn Shader.end_rows(mut s: Shader, rows: Rows, y: Buffer, m: u32, stride: u32, lane: u32, factor: Buffer) {
+    let scope = s.u(SCOPE_SUBGROUP)
+    let totals: Vec<u32> = []
+    for sum in rows.sum {
+        let part = s.load(T_F32, sum)
+        totals.push(s.op(OP_GROUP_NON_UNIFORM_F_ADD, T_F32, [scope, GROUP_OPERATION_REDUCE, part]))
+    }
+    let zero = s.u(0)
+    let leader = s.op(OP_I_EQUAL, T_BOOL, [lane, zero])
+    let guard = s.begin_if(leader)
+    for r in 0..rows.row.len().to_u32() {
+        let offset = s.u(r)
+        let at = s.add(rows.first, offset)
+        let inside = s.less(at, m)
+        let row_guard = s.begin_if(inside)
+        // The masked codes are +-2.0, hence the half.
+        let half = s.f(0.5)
+        let rf = s.read(factor, at)
+        let scale = s.fmul(rf, half)
+        for b in 0..rows.batch {
+            let value = s.fmul(totals[(r * rows.batch + b).to_u64()], scale)
+            let to = s.nth(at, stride, b)
+            s.write(y, to, value)
+        }
+        s.end_if(row_guard)
+    }
+    s.end_if(guard)
+}
+
+// ---- Ternary GEMV ------------------------------------------------------------------------------
+
+/// Where this workgroup's rows lie in the three per-weight arrays, and the loop's index math.
+priv struct Ternary {
+    frame: Rows
+    q_row: Vec<u32>
+    gain_row: Vec<u32>
+    scale_row: Vec<u32>
+    words: u32
+    /// GAINS as a constant vector, indexed at run time.
+    gain_table: u32
+}
+
+priv fn Shader.ternary_frame(mut s: Shader, rows: u32, batch: u32, m: u32, k: u32) -> Ternary {
+    let sixteen = s.u(16)
+    let words = s.div(k, sixteen)
+    let sixty_four = s.u(64)
+    let gain_stride = s.div(k, sixty_four)
+    let one_two_eight = s.u(128)
+    let scale_stride = s.div(k, one_two_eight)
+    let frame = s.begin_rows(rows, batch, m)
+    let q_row: Vec<u32> = []
+    let gain_row: Vec<u32> = []
+    let scale_row: Vec<u32> = []
+    for row in frame.row {
+        q_row.push(s.mul(row, words))
+        gain_row.push(s.mul(row, gain_stride))
+        scale_row.push(s.mul(row, scale_stride))
+    }
+    let table: [u32; 4] = [s.f(0.62), s.f(0.86), s.f(1.12), s.f(1.48)]
+    let gain_table = s.composite(T_V4F, table)
+    Ternary { frame, q_row, gain_row, scale_row, words, gain_table }
+}
+
+/// `gain * scale` for weight word `c` of the row in slot `r`: word `c` is group `c % 4` of gain
+/// byte `c / 4`, and part of the 128 weights of scale byte `c / 8`.
+priv fn Shader.word_factor(mut s: Shader, t: Ternary, r: u64, c: u32, gains: Buffer, scales: Buffer) -> u32 {
+    let one = s.u(1)
+    let two = s.u(2)
+    let three = s.u(3)
+    let gain_at = s.shr(c, two)
+    let gain_offset = s.add(t.gain_row[r], gain_at)
+    let gain_byte = s.byte_at(gains, gain_offset)
+    let group = s.band(c, three)
+    let gain_shift = s.shl(group, one)
+    let index_bits = s.shr(gain_byte, gain_shift)
+    let index = s.band(index_bits, three)
+    let gain = s.op(OP_VECTOR_EXTRACT_DYNAMIC, T_F32, [t.gain_table, index])
+    let scale_at = s.shr(c, three)
+    let scale_offset = s.add(t.scale_row[r], scale_at)
+    let scale = s.log_scale(scales, scale_offset)
+    s.fmul(gain, scale)
+}
+
+/// `y[m] = row[m] * sum_k trit[m,k] * gain[m,k/16] * 2^((scale[m,k/128] - 128) / 24) * x[k]`.
+///
+/// `K` must be a multiple of 128. Bindings: 0 `q2` (`u32[M][K/16]`, weight `j` of a word in bits
+/// `2j..2j+2`: `0 -> 0`, `1 -> +1`, `3 -> -1`), 1 `x` (`f32[K]`, already rotated), 2 `gains` (bytes,
+/// `M x K/64`), 3 `scales` (bytes, `M x K/128`), 4 `row` (`f32[M]`), 5 `y` (`f32[M]`). Push: M, K, S.
+/// Dispatch `ceil(M / rows)`. With `batch` above 1, `x` is `f32[batch][K]`, output `m` of vector `b` goes
+/// to `y[b * S + m]`, and the vectors share each weight's decoding.
+///
+/// A weight is never converted: shifting its two bits to the top of a lane and masking with
+/// `0xC000_0000` leaves the bit pattern of `0.0`, `+2.0` or `-2.0`.
+pub fn shader_tern2_gemv(rows: u32, batch: u32) -> Vec<u32>
+    requires rows > 0 && rows <= 16 && batch > 0 && batch <= 16
+{
+    let s = Shader.new()
+    s.gemv_capabilities()
+    let q = s.buffer(.U32, true)
+    let x = s.buffer(.V4F, true)
+    let gains = s.buffer(.U32, true)
+    let scales = s.buffer(.U32, true)
+    let factor = s.buffer(.F32, true)
+    let y = s.buffer(.F32, false)
+    let m = s.push_constant(0)
+    let k = s.push_constant(1)
+    let stride = s.push_constant(2)
+    let lane = s.input_x(V_LOCAL_ID)
+    let t = s.ternary_frame(rows, batch, m, k)
+
+    let mask = s.u(0xC000_0000)
+    let masks: [u32; 4] = [mask, mask, mask, mask]
+    let mask4 = s.composite(T_V4U, masks)
+    // Left shifts that bring weights 4j .. 4j+3 to the top of their lanes.
+    let shifts: Vec<u32> = []
+    for j in 0..4u32 {
+        let parts: Vec<u32> = []
+        for i in 0..4u32 { parts.push(s.u(30 - 2 * (4 * j + i))) }
+        shifts.push(s.composite(T_V4U, parts))
+    }
+
+    let x_stride = s.div(k, s.u(4))
+    let (l, c) = s.begin_loop(lane, t.words, LOCAL_SIZE)
+    let two = s.u(2)
+    let x_first = s.shl(c, two)
+    let xs: Vec<u32> = []
+    for b in 0..batch {
+        let x_at = s.nth(x_first, x_stride, b)
+        for j in 0..4u32 {
+            let offset = s.u(j)
+            let at = s.add(x_at, offset)
+            xs.push(s.read(x, at))
+        }
+    }
+    for r in 0..rows.to_u64() {
+        let word_at = s.add(t.q_row[r], c)
+        let word = s.read(q, word_at)
+        let f = s.word_factor(t, r, c, gains, scales)
+        let splat = s.op(OP_COMPOSITE_CONSTRUCT, T_V4U, [word, word, word, word])
+        let weights: Vec<u32> = []
+        for j in 0..4u64 {
+            let shifted = s.op(OP_SHIFT_LEFT_LOGICAL, T_V4U, [splat, shifts[j]])
+            let masked = s.op(OP_BITWISE_AND, T_V4U, [shifted, mask4])
+            weights.push(s.op(OP_BITCAST, T_V4F, [masked]))
+        }
+        for v in 0..batch.to_u64() {
+            let dots: Vec<u32> = []
+            for j in 0..4u64 { dots.push(s.dot(weights[j], xs[4 * v + j])) }
+            let a = s.fadd(dots[0], dots[1])
+            let b = s.fadd(dots[2], dots[3])
+            let dot = s.fadd(a, b)
+            let part = s.fmul(dot, f)
+            s.accumulate(t.frame.sum[r * batch.to_u64() + v], part)
+        }
+    }
+    s.end_loop(l)
+    s.end_rows(t.frame, y, m, stride, lane, factor)
+    s.finish()
+}
+
+/// The fast form of [[shader_tern2_gemv]]: the products and each word's sum are FP16, as in the
+/// model's own Metal kernel, so one mask yields two weights. Same bindings and push: the shader converts
+/// `x` itself. Accumulation and `y` stay f32. Needs `shaderFloat16`. Errors are around 1e-3 relative, not
+/// f32's 1e-6.
+pub fn shader_tern2_gemv_f16(rows: u32, batch: u32) -> Vec<u32>
+    requires rows > 0 && rows <= 16 && batch > 0 && batch <= 16
+{
+    let s = Shader.new()
+    s.gemv_capabilities()
+    emit(mut s.capabilities, OP_CAPABILITY, [CAP_FLOAT16])
+    let half = s.fresh()
+    let v4h = s.fresh()
+    let v2u = s.fresh()
+    emit(mut s.globals, OP_TYPE_FLOAT, [half, 16])
+    emit(mut s.globals, OP_TYPE_VECTOR, [v4h, half, 4])
+    emit(mut s.globals, OP_TYPE_VECTOR, [v2u, T_U32, 2])
+    let q = s.buffer(.U32, true)
+    let x = s.buffer(.V4F, true)
+    let gains = s.buffer(.U32, true)
+    let scales = s.buffer(.U32, true)
+    let factor = s.buffer(.F32, true)
+    let y = s.buffer(.F32, false)
+    let m = s.push_constant(0)
+    let k = s.push_constant(1)
+    let stride = s.push_constant(2)
+    let lane = s.input_x(V_LOCAL_ID)
+    let t = s.ternary_frame(rows, batch, m, k)
+
+    // (w, w << 2) masked holds weights 7, 15, 6, 14 of the word; further shifts give the rest.
+    let mask = s.u(0xC000_C000)
+    let masks: [u32; 2] = [mask, mask]
+    let mask2 = s.composite(v2u, masks)
+    let shifts: Vec<u32> = []
+    for j in 0..4u32 {
+        let parts: [u32; 2] = [s.u(4 * j), s.u(4 * j + 2)]
+        shifts.push(s.composite(v2u, parts))
+    }
+
+    let x_stride = s.div(k, s.u(4))
+    let (l, c) = s.begin_loop(lane, t.words, LOCAL_SIZE)
+    let two = s.u(2)
+    let x_first = s.shl(c, two)
+    // Which halves the masked pairs above meet: elements 7, 15, 6, 14, then 5, 13, 4, 12 and so on.
+    let upper: [u32; 4] = [3, 7, 2, 6]
+    let lower: [u32; 4] = [1, 5, 0, 4]
+    let xs: Vec<u32> = []
+    for b in 0..batch {
+        let x_at = s.nth(x_first, x_stride, b)
+        let quads: Vec<u32> = []
+        for j in 0..4u32 {
+            let offset = s.u(j)
+            let at = s.add(x_at, offset)
+            quads.push(s.read(x, at))
+        }
+        for pair in [1u64, 0] {
+            for lanes in [upper, lower] {
+                let four = s.op(OP_VECTOR_SHUFFLE, T_V4F, [quads[pair], quads[pair + 2], lanes[0], lanes[1], lanes[2], lanes[3]])
+                xs.push(s.op(OP_F_CONVERT, v4h, [four]))
+            }
+        }
+    }
+    for r in 0..rows.to_u64() {
+        let word_at = s.add(t.q_row[r], c)
+        let word = s.read(q, word_at)
+        let f = s.word_factor(t, r, c, gains, scales)
+        let splat = s.op(OP_COMPOSITE_CONSTRUCT, v2u, [word, word])
+        let weights: Vec<u32> = []
+        for j in 0..4u64 {
+            let shifted = s.op(OP_SHIFT_LEFT_LOGICAL, v2u, [splat, shifts[j]])
+            let masked = s.op(OP_BITWISE_AND, v2u, [shifted, mask2])
+            weights.push(s.op(OP_BITCAST, v4h, [masked]))
+        }
+        for v in 0..batch.to_u64() {
+            let dots: Vec<u32> = []
+            for j in 0..4u64 { dots.push(s.op(OP_DOT, half, [weights[j], xs[4 * v + j]])) }
+            let a = s.op(OP_F_ADD, half, [dots[0], dots[1]])
+            let b = s.op(OP_F_ADD, half, [dots[2], dots[3]])
+            let dot = s.op(OP_F_ADD, half, [a, b])
+            let wide = s.op(OP_F_CONVERT, T_F32, [dot])
+            let part = s.fmul(wide, f)
+            s.accumulate(t.frame.sum[r * batch.to_u64() + v], part)
+        }
+    }
+    s.end_loop(l)
+    // The masked codes are +-2.0 in FP16 too, so the f32 kernel's halving applies.
+    s.end_rows(t.frame, y, m, stride, lane, factor)
+    s.finish()
+}

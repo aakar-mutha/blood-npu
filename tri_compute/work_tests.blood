@@ -1,0 +1,80 @@
+namespace tri_compute.work
+
+/// A plan of 64 rows can't exist, so the tests point a job at two small segments of their own.
+priv struct Fixture {
+    base: u64
+    job: Job
+}
+
+const SLAB: u64 = 4_194_304
+
+/// Rows 0..64 of `gate_proj` for the CPU, in two segments, and the first inputs in the slab.
+priv fn fixture(tokens: u64) -> Fixture needs { tri_compute.vulkan.Win32, std.Unsafe } fails { tri_compute.vulkan.Error } {
+    let inputs = SLAB + 65_536
+    let wants = inputs + tri_compute.synth.PLAIN_BYTES + 3 * tri_compute.synth.WIDE_BYTES
+    let base = tri_compute.vulkan.alloc_pages(wants + 64 * tri_compute.synth.VECTORS * 32)?
+    let x = tri_compute.synth.Inputs {
+        plain: base + inputs
+        exact: base + inputs + tri_compute.synth.PLAIN_BYTES
+        cpu: base + inputs + tri_compute.synth.PLAIN_BYTES + tri_compute.synth.WIDE_BYTES
+        npu: base + inputs + tri_compute.synth.PLAIN_BYTES + 2 * tri_compute.synth.WIDE_BYTES
+    }
+    x.make(3)
+    let job = Job { slab: base, seed: 9, tokens, wants: base + wants, findings: base + SLAB, runs: base + SLAB + 4096, run_count: 2, plain: x.plain, exact: x.exact, cpu: x.cpu, npu: x.npu }
+    let runs: std.ffi.MutPtr<Run> = std.ffi.MutPtr.from_raw(job.runs)
+    for i in 0..2u64 {
+        let s = tri_compute.layout.Segment { engine: tri_compute.layout.CPU, matrix: 0, first: i * 32, rows: 32, at: tri_compute.layout.WEIGHTS_AT + i * 65_536 }
+        let a = s.arrays()
+        runs.write_at(i, Run { q2: base + a.q2, g: base + a.g, s: base + a.s, r: base + a.r, out: i * 32, rows: 32, engine: s.engine, unit: i, own_unit: i })
+    }
+    let from: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(x.plain)
+    let to: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(base + tri_compute.layout.X_AT)
+    for i in 0..tokens * COLS { to.write_at(i, from.read_at(i)) }
+    for unit in 0..2u64 {
+        let _ = run_unit(job, FILL, unit)
+        let _ = run_unit(job, REFERENCE, unit)
+        let _ = run_unit(job, POISON, unit)
+    }
+    Fixture { base, job }
+}
+
+test "the CPU's kernels match f64, singly and in batches" {
+    provide { tri_compute.vulkan.Win32, std.Unsafe } {
+        // 13 vectors take the kernel for four at a time and the one for single ones.
+        for tokens in [1u64, 8, 13, 16] {
+            let f = fixture(tokens)?
+            defer tri_compute.vulkan.free_pages(f.base)
+            for unit in 0..tokens * QUANTIZE_PARTS { let _ = run_unit(f.job, QUANTIZE, unit) }
+            for unit in 0..2u64 {
+                let _ = run_unit(f.job, ROWS, unit)
+                let _ = run_unit(f.job, CHECK, unit)
+                let found: std.ffi.Ptr<Finding> = std.ffi.Ptr.from_raw(f.job.findings)
+                let got = found.read_at(unit)
+                assert got.nans == 0 && got.rounded < 1.0e-6 && got.exact < 5.0e-3 && got.all > 0.0
+            }
+        }
+    }
+}
+
+test "the check notices NaN, a wrong value and stale inputs" {
+    provide { tri_compute.vulkan.Win32, std.Unsafe } {
+        let f = fixture(1)?
+        defer tri_compute.vulkan.free_pages(f.base)
+        let found: std.ffi.Ptr<Finding> = std.ffi.Ptr.from_raw(f.job.findings)
+        let _ = run_unit(f.job, CHECK, 0)
+        assert found.read_at(0).nans == 32
+        for unit in 0..QUANTIZE_PARTS { let _ = run_unit(f.job, QUANTIZE, unit) }
+        let _ = run_unit(f.job, ROWS, 0)
+        let y: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(f.job.slab + tri_compute.layout.Y_AT)
+        let right = y.read_at(31)
+        y.write_at(31, right * 1.1 + 1.0)
+        let _ = run_unit(f.job, CHECK, 0)
+        assert found.read_at(0).nans == 0 && found.read_at(0).rounded > 1.0e-4
+        y.write_at(31, right)
+        // The same outputs, held against the next vector's references.
+        let other = f.job
+        other.offset = 1
+        let _ = run_unit(other, CHECK, 0)
+        assert found.read_at(0).rounded > 1.0e-3
+    }
+}

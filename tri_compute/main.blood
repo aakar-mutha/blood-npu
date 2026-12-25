@@ -1,0 +1,507 @@
+/// `tri_compute.exe`: the CPU, the GPU and the NPU of a Snapdragon X Elite multiplying the same matrices
+/// at the same time, over one `rpcmem` buffer that none of them copies.
+///
+/// The matrices are `gate_proj` and `up_proj` of Loyal-Puli-1.5-30B: 2 x 19968 x 6656 ternary weights in
+/// the model's packed format, 72.8 MB, with synthetic values. `layout` says who gets which rows, `crew`
+/// which thread does what, `rig` runs it.
+///
+/// - no option: the self-test, then the benchmark
+/// - `--self-test`: only the self-test
+/// - `--batch N`: only the benchmark, and of it only batch size N: 1, 8 or 16
+/// - `--sweep`: only the comparison of GPU kernel shapes and CPU thread counts behind the defaults
+///
+/// Build with `BLOOD_CPU=oryon-1` for the `SDOT` instructions, and run with `ADSP_LIBRARY_PATH` naming the
+/// directory of `libblood_htp_v73.so`.
+namespace tri_compute
+
+const CPU: u64 = tri_compute.layout.CPU
+const GPU: u64 = tri_compute.layout.GPU
+const NPU: u64 = tri_compute.layout.NPU
+const OUTPUTS: u64 = tri_compute.layout.OUTPUTS
+const ROWS: u64 = tri_compute.layout.ROWS
+
+/// All threads compute rows when the CPU works alone.
+const ALL_THREADS: u64 = 12
+const HELPERS: u64 = tri_compute.crew.HELPERS
+
+/// Timed runs of each candidate split, and per round of the final comparison.
+const SWEEP_RUNS: u64 = 9
+const FINAL_RUNS: u64 = 7
+const FINAL_ROUNDS: u64 = 5
+const WARM_UP: u64 = 2
+
+/// A result was wrong.
+priv struct Failed { what: str }
+
+// --- Output ------------------------------------------------------------------------------------
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+
+priv fn sci(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_sci(mut s, x, 1)
+    s
+}
+
+priv fn ms(ns: u64) -> str { if ns == 0 { "-" } else { fixed(ns.to_f64() / 1.0e6, 3) } }
+
+/// `cells` right-aligned in columns of `widths`; the first is left-aligned.
+priv fn row(cells: [str], widths: [u64]) -> str requires cells.len() == widths.len() {
+    let out = "  "
+    for i in 0..cells.len() {
+        if i == 0 {
+            std.text.push_pad_end(mut out, cells[i], widths[i], std.text.Char(32))
+        } else {
+            std.text.push_pad_start(mut out, cells[i], widths[i], std.text.Char(32))
+        }
+    }
+    out
+}
+
+// --- Runs --------------------------------------------------------------------------------------
+
+/// What the services below come to: everything that a run of the engines uses.
+priv struct Bench {
+    rig: tri_compute.rig.Rig
+    driver: view tri_compute.fastrpc.Driver
+    half: view tri_compute.gpu.Kernels
+    full: view tri_compute.gpu.Kernels
+}
+
+/// Walls of several runs and the run in their middle.
+priv struct Times {
+    samples: Vec<tri_compute.rig.Sample>
+    verdicts: [tri_compute.rig.Verdict; 3]
+}
+
+priv fn Times.new() -> Times { Times { samples: [], verdicts: [tri_compute.rig.Verdict {}; 3] } }
+
+priv fn Times.sort(mut t: Times) { t.samples.sort_by { a, b => a.wall.cmp(b.wall) } }
+
+/// After [[Times.sort]].
+priv fn Times.median(t: Times) -> tri_compute.rig.Sample { t.samples[t.samples.len() / 2] }
+priv fn Times.best(t: Times) -> tri_compute.rig.Sample { t.samples[0] }
+
+/// Runs `l` `count` times, checks every output of every run and keeps the times.
+priv fn Bench.time(b: Bench, mut l: tri_compute.rig.Loaded, w: tri_compute.rig.Way, count: u64, mut into: Times)
+    needs { tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    for i in 0..WARM_UP + count {
+        let s = b.rig.run(b.driver, mut l, w, i % tri_compute.synth.OFFSETS)?
+        let found = b.rig.check(l, w.tokens)
+        for e in 0..3u64 {
+            into.verdicts[e].merge(found[e])
+            if !found[e].passes(e) { fail Failed { what: "${tri_compute.layout.engine_name(e)} rows of split ${l.plan.name()}, ${w.tokens} vectors, run $i: ${describe(found[e])}" } }
+        }
+        if i >= WARM_UP { into.samples.push(s) }
+    }
+}
+
+priv fn describe(v: tri_compute.rig.Verdict) -> str {
+    "max err ${sci(v.rounded)} vs f64 on the engine's x, ${sci(v.exact)} vs exact f64, ${sci(v.edge)} at slice edges; rms ${fixed(v.rms() * 100.0, 3)}%, ${v.nans} NaN"
+}
+
+// --- Self-test ---------------------------------------------------------------------------------
+
+/// Loads `plan` and runs it `count` times for each number of vectors, back to back and with other inputs
+/// each time.
+priv fn Bench.prove(b: Bench, name: str, move plan: tri_compute.layout.Plan, kernels: view tri_compute.gpu.Kernels, threads: u64, count: u64)
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    let l = b.rig.load(move plan, kernels)?
+    say("  $name: ${l.plan.segments.len()} slices")?
+    for tokens in tri_compute.rig.TOKENS {
+        let all: [tri_compute.rig.Verdict; 3] = [tri_compute.rig.Verdict {}; 3]
+        let last: Option<tri_compute.rig.Sample> = .None
+        for i in 0..count {
+            last = .Some(b.rig.run(b.driver, mut l, tri_compute.rig.Way { tokens, threads, cold: false }, i % tri_compute.synth.OFFSETS)?)
+            let found = b.rig.check(l, tokens)
+            for e in 0..3u64 { all[e].merge(found[e]) }
+        }
+        let ok = true
+        for e in 0..3u64 {
+            if all[e].count == 0 { continue }
+            let pass = all[e].passes(e)
+            if !pass { ok = false }
+            say("    ${if pass { "PASS" } else { "FAIL" }}  batch $tokens, $count runs, ${tri_compute.layout.engine_name(e)} ${all[e].count} outputs: ${describe(all[e])}")?
+        }
+        if last is .Some(s) { say("          last run: ${spans(s)}")? }
+        if !ok { fail Failed { what: "$name: results differ from the f64 reference" } }
+    }
+}
+
+/// When each engine started and finished, in ms.
+priv fn spans(s: tri_compute.rig.Sample) -> str {
+    let out = "wall ${ms(s.wall)} ms"
+    let each = [("GPU", s.gpu), ("NPU", s.npu), ("CPU", s.cpu)]
+    for e in each { if e.1.end > 0 { out.push(", ${e.0} ${fixed(e.1.start.to_f64() / 1.0e6, 3)}-${ms(e.1.end)}") } }
+    out
+}
+
+/// Three engines in turn, their slices as small as 32 rows: 128 bytes of `y`, one cache line of the DSP.
+priv fn woven() -> tri_compute.layout.Plan {
+    let runs: Vec<(u64, u64)> = []
+    for _ in 0..10u64 {
+        for rows in [32u64, 1248] {
+            runs.push((CPU, rows))
+            runs.push((GPU, rows))
+            runs.push((NPU, rows))
+        }
+    }
+    runs.push((CPU, OUTPUTS - 38400))
+    tri_compute.layout.Plan.of_runs(runs)
+}
+
+/// Shares in percent.
+priv fn percent(cpu: f64, gpu: f64) -> tri_compute.layout.Plan {
+    let c = tri_compute.layout.share(cpu, 100.0)
+    let g = tri_compute.layout.share(gpu, 100.0)
+    tri_compute.layout.Plan.split(c, g, OUTPUTS - c - g)
+}
+
+priv fn Bench.self_test(b: Bench)
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    say("\nSelf-test: every output of every run against f64. Errors are relative to the row's sum of |w*x|. y holds NaN before each run.")?
+    say(" One engine computes all rows from the shared weights:")?
+    b.prove("CPU alone", percent(100.0, 0.0), b.half, ALL_THREADS, 5)?
+    b.prove("GPU alone, FP16", percent(0.0, 100.0), b.half, 0, 5)?
+    b.prove("GPU alone, f32", percent(0.0, 100.0), b.full, 0, 5)?
+    b.prove("NPU alone", percent(0.0, 0.0), b.half, 0, 5)?
+    say(" All three at once, into one y:")?
+    b.prove("split 40/40/20 (cpu/gpu/npu)", percent(40.0, 40.0), b.half, HELPERS, 25)?
+    b.prove("woven slices of 32 and 1248 rows", woven(), b.half, HELPERS, 10)?
+    say(" Self-test passed.")?
+}
+
+// --- Benchmark ---------------------------------------------------------------------------------
+
+/// A split that was timed.
+priv struct Candidate {
+    rows: [u64; 3]
+    threads: u64
+    times: Times
+}
+
+priv fn plan_of(rows: [u64; 3]) -> tri_compute.layout.Plan { tri_compute.layout.Plan.split(rows[CPU], rows[GPU], rows[NPU]) }
+
+priv fn rows_of(p: tri_compute.layout.Plan) -> [u64; 3] { [p.rows(CPU), p.rows(GPU), p.rows(NPU)] }
+
+/// GB/s of packed weights that `tokens` separate passes would read.
+priv fn rate(tokens: u64, ns: u64) -> f64 { (tokens * tri_compute.layout.WEIGHT_BYTES).to_f64() / ns.to_f64() }
+
+priv fn gflops(tokens: u64, ns: u64) -> f64 { (2 * tokens * OUTPUTS * tri_compute.layout.COLS).to_f64() / ns.to_f64() }
+
+const WIDTHS: [u64; 10] = [32, 5, 10, 10, 9, 10, 11, 10, 10, 10]
+
+priv fn header(first: str) -> str { row([first.clone(), "thr", "median ms", "best ms", "GB/s", "best GB/s", "GFLOP/s", "CPU end", "GPU end", "NPU end"], WIDTHS) }
+
+priv fn line(name: str, threads: u64, tokens: u64, t: Times) -> str {
+    let m = t.median()
+    let best = t.best().wall
+    row([
+        name.clone(), if m.cpu.end > 0 { "$threads" } else { "-" }, ms(m.wall), ms(best), fixed(rate(tokens, m.wall), 1), fixed(rate(tokens, best), 1),
+        fixed(gflops(tokens, m.wall), 0), ms(m.cpu.end), ms(m.gpu.end), ms(m.npu.end),
+    ], WIDTHS)
+}
+
+/// Times one split after another and prints each.
+priv fn Bench.candidate(b: Bench, rows: [u64; 3], threads: u64, tokens: u64) -> Candidate
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    let l = b.rig.load(plan_of(rows), b.half)?
+    let times = Times.new()
+    b.time(mut l, tri_compute.rig.Way { tokens, threads, cold: true }, SWEEP_RUNS, mut times)?
+    times.sort()
+    let clean = rows[CPU] == 0 && rows[GPU] == ROWS
+    say(line("${l.plan.name()}${if clean { " gate|up" } else { "" }} (${rows[CPU]}/${rows[GPU]}/${rows[NPU]})", threads, tokens, times))?
+    Candidate { rows, threads, times: move times }
+}
+
+/// The split at which all engines would finish together if each kept the speed it had in the faster half
+/// of `c`'s runs.
+priv fn Candidate.balanced(c: Candidate) -> [u64; 3] {
+    let ends: [u64; 3] = [0; 3]
+    for s in c.times.samples[0..c.times.samples.len() / 2 + 1] {
+        ends[CPU] += s.cpu.end
+        ends[GPU] += s.gpu.end
+        ends[NPU] += s.npu.end
+    }
+    let speed: [f64; 3] = [0.0; 3]
+    let sum: f64 = 0.0
+    for e in 0..3u64 {
+        if ends[e] > 0 { speed[e] = c.rows[e].to_f64() / ends[e].to_f64() }
+        sum += speed[e]
+    }
+    let cpu = tri_compute.layout.share(speed[CPU], sum)
+    let gpu = std.num.min(tri_compute.layout.share(speed[GPU], sum), OUTPUTS - cpu)
+    [cpu, gpu, OUTPUTS - cpu - gpu]
+}
+
+/// Times `starts`, then rebalances the fastest a few times, and returns the fastest of all.
+priv fn Bench.search(b: Bench, starts: [[u64; 3]], threads: u64, tokens: u64) -> Candidate
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+    requires starts.len() > 0
+{
+    let best = b.candidate(starts[0], threads, tokens)?
+    for i in 1..starts.len() {
+        let c = b.candidate(starts[i], threads, tokens)?
+        if c.times.median().wall < best.times.median().wall { best = move c }
+    }
+    let from = best.balanced()
+    for _ in 0..3 {
+        if from == best.rows { break }
+        let c = b.candidate(from, threads, tokens)?
+        from = c.balanced()
+        if c.times.median().wall < best.times.median().wall { best = move c }
+    }
+    best
+}
+
+/// One line of the final table.
+priv struct Mode {
+    name: str
+    rows: [u64; 3]
+    threads: u64
+    full: bool
+    times: Times
+}
+
+priv fn Bench.compare(b: Bench, tokens: u64) -> Vec<Mode>
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    let what = if tokens == 1 { "Decode, batch 1" } else { "Prefill, batch $tokens" }
+    say("\n$what: splits of D (GPU+NPU), median of $SWEEP_RUNS cold runs")?
+    say(header("cpu/gpu/npu % (rows)"))?
+    let two = [[0u64, ROWS, ROWS], rows_of(percent(0.0, 60.0)), rows_of(percent(0.0, 65.0)), rows_of(percent(0.0, 70.0))]
+    let d = b.search(two, 0, tokens)?
+    say("$what: splits of E (CPU+GPU+NPU)")?
+    let three = [rows_of(percent(40.0, 40.0)), rows_of(percent(45.0, 35.0)), rows_of(percent(35.0, 45.0)), rows_of(percent(50.0, 35.0))]
+    let e = b.search(three, HELPERS, tokens)?
+    // Fewer threads leave more of the memory's bandwidth, and of the chip's power, to the others.
+    let fewer = b.search([e.balanced()], 8, tokens)?
+    if fewer.times.median().wall < e.times.median().wall { e = move fewer }
+
+    let modes: Vec<Mode> = []
+    modes.push(Mode { name: "A CPU only", rows: [OUTPUTS, 0, 0], threads: ALL_THREADS, full: false, times: Times.new() })
+    modes.push(Mode { name: "B GPU only, FP16", rows: [0, OUTPUTS, 0], threads: 0, full: false, times: Times.new() })
+    modes.push(Mode { name: "B GPU only, f32", rows: [0, OUTPUTS, 0], threads: 0, full: true, times: Times.new() })
+    modes.push(Mode { name: "C NPU only", rows: [0, 0, OUTPUTS], threads: 0, full: false, times: Times.new() })
+    modes.push(Mode { name: "D GPU+NPU ${plan_of(d.rows).name()}", rows: d.rows, threads: 0, full: false, times: Times.new() })
+    modes.push(Mode { name: "E CPU+GPU+NPU ${plan_of(e.rows).name()}", rows: e.rows, threads: e.threads, full: false, times: Times.new() })
+    // The modes take turns, so that a chip that heats up slows all of them alike.
+    for _ in 0..FINAL_ROUNDS {
+        for i in 0..modes.len() {
+            let l = b.rig.load(plan_of(modes[i].rows), if modes[i].full { b.full } else { b.half })?
+            b.time(mut l, tri_compute.rig.Way { tokens, threads: modes[i].threads, cold: true }, FINAL_RUNS, mut modes[i].times)?
+        }
+    }
+    for i in 0..modes.len() { modes[i].times.sort() }
+    modes
+}
+
+/// The final table for one batch size, with each engine's part in the median run.
+priv fn report(modes: [Mode], tokens: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("\n${if tokens == 1 { "DECODE, batch 1" } else { "PREFILL, batch $tokens" }}: ${FINAL_ROUNDS * FINAL_RUNS} cold runs of each mode, in turns")?
+    say(header("mode (cpu/gpu/npu %)"))?
+    let alone: u64 = 0
+    for m in modes {
+        say(line(m.name, m.threads, tokens, m.times))?
+        let engines: u64 = 0
+        for r in m.rows { if r > 0 { engines += 1 } }
+        let wall = m.times.median().wall
+        if engines == 1 && (alone == 0 || wall < alone) { alone = wall }
+    }
+    for m in modes {
+        let s = m.times.median()
+        let note = "  ${m.name}: ${spans(s)}"
+        if s.gpu_busy > 0 { note.push("; GPU busy ${ms(s.gpu_busy)}") }
+        if s.npu_busy > 0 { note.push("; DSP busy ${ms(s.npu_busy)}") }
+        note.push("; ${fixed(alone.to_f64() / s.wall.to_f64(), 2)}x the fastest single engine")
+        if tokens > 1 { note.push("; ${fixed(s.wall.to_f64() / 1.0e6 / tokens.to_f64(), 3)} ms a token") }
+        say(note)?
+    }
+}
+
+priv fn Bench.benchmark(b: Bench, batches: [u64])
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    say("\nBenchmark: gate_proj + up_proj, 2 x 19968 x 6656, ${fixed(tri_compute.layout.WEIGHT_BYTES.to_f64() / 1.0e6, 1)} MB of packed weights.")?
+    say("Before each run all threads read 64 MiB of other memory, so L2 (42 MB) holds no weights. Every output of every run is checked.")?
+    say("An empty GPU submission, before the clock starts, undoes the GPU's falling asleep during that read.")?
+    say("GB/s is weight bytes x batch / time; engines that read a weight once for several vectors can exceed the memory. The ends are when each engine finished in the median run, in ms from the common start.")?
+    let all: Vec<Vec<Mode>> = []
+    for tokens in batches { all.push(b.compare(tokens)?) }
+    let total: [tri_compute.rig.Verdict; 3] = [tri_compute.rig.Verdict {}; 3]
+    for i in 0..all.len() {
+        report(all[i], batches[i])?
+        for m in all[i] { if !m.full { for e in 0..3u64 { total[e].merge(m.times.verdicts[e]) } } }
+    }
+    say("\nAccuracy over the runs in these tables, FP16 on the GPU:")?
+    for e in 0..3u64 { say("  PASS  ${tri_compute.layout.engine_name(e)} ${total[e].count} outputs: ${describe(total[e])}")? }
+}
+
+// --- Sweep -------------------------------------------------------------------------------------
+
+priv fn Bench.sweep_gpu(b: Bench, half: bool, one_rows: u32, many: tri_compute.gpu.Shape, batches: [u64])
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+    requires one_rows > 0 && one_rows <= 16 && many.rows > 0 && many.rows <= 16 && many.batch > 0 && many.batch <= 8
+{
+    let k = tri_compute.gpu.Kernels.open(b.rig.gpu, half, one_rows, many)?
+    defer tri_compute.gpu.Kernels.close(move k, b.rig.gpu)
+    let l = b.rig.load(percent(0.0, 100.0), k)?
+    for tokens in batches {
+        let t = Times.new()
+        b.time(mut l, tri_compute.rig.Way { tokens, threads: 0, cold: true }, 9, mut t)?
+        t.sort()
+        let shape = if tokens == 1 { tri_compute.gpu.Shape { rows: one_rows, batch: 1 } } else { many }
+        say(line("${if half { "FP16" } else { "f32" }} batch $tokens: ${shape.rows} rows x ${shape.batch}", 0, tokens, t))?
+    }
+}
+
+priv fn Bench.sweep(b: Bench)
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    say("\nGPU alone, by rows per invocation x vectors per dispatch:")?
+    say(header("kernel"))?
+    for half in [true, false] {
+        for rows in [2u32, 4, 6, 8] { b.sweep_gpu(half, rows, tri_compute.gpu.Shape { rows: 1, batch: 1 }, [1])? }
+        for shape in [(4u32, 1u32), (6, 1), (4, 2), (8, 2), (4, 4), (8, 4), (2, 8), (6, 8), (8, 8)] {
+            b.sweep_gpu(half, 4, tri_compute.gpu.Shape { rows: shape.0, batch: shape.1 }, [8])?
+        }
+    }
+    say("\nCPU alone, by threads:")?
+    say(header("batch"))?
+    let l = b.rig.load(percent(100.0, 0.0), b.half)?
+    for tokens in tri_compute.rig.TOKENS {
+        for threads in [4u64, 6, 8, 10, 12] {
+            let t = Times.new()
+            b.time(mut l, tri_compute.rig.Way { tokens, threads, cold: true }, 15, mut t)?
+            t.sort()
+            say(line("batch $tokens", threads, tokens, t))?
+        }
+    }
+}
+
+// --- Setup -------------------------------------------------------------------------------------
+
+/// The Adreno GPU.
+priv fn find_gpu(i: tri_compute.vulkan.Instance) -> u64 needs { tri_compute.vulkan.Vk, std.Unsafe } fails { tri_compute.vulkan.Error, Failed } {
+    for device in i.devices()? { if i.describe(device)?.is_qualcomm() { return device } }
+    fail Failed { what: "no Adreno GPU" }
+}
+
+priv fn run(d: tri_compute.fastrpc.Driver, kernel: u64, task: Task)
+    needs {
+        std.sys.Stdio, std.tasks.Tasks, tri_compute.win32_mem.Kernel32, tri_compute.fastrpc.Abi, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk
+        tri_compute.work.Kernel, tri_compute.crew.Win32, std.Unsafe
+    }
+    fails { std.sys.IoError, tri_compute.fastrpc.Error, tri_compute.win32_mem.Error, tri_compute.vulkan.Error, Failed }
+{
+    let session = tri_compute.blood_htp.Session.open(d)?
+    let hw = session.hwinfo(d)?
+    let buffer = session.alloc_mapped(d, tri_compute.layout.SLAB_BYTES)?
+
+    let instance = tri_compute.vulkan.Instance.open()?
+    defer tri_compute.vulkan.Instance.close(move instance)
+    let gpu = tri_compute.vulkan.GpuContext.open(instance, find_gpu(instance)?)?
+    defer tri_compute.vulkan.GpuContext.close(move gpu)
+    let slab = gpu.import_host(buffer.addr, buffer.bytes)?
+    defer gpu.free(move slab)
+    let half = tri_compute.gpu.Kernels.open(gpu, true, tri_compute.gpu.ONE_ROWS, tri_compute.gpu.F16_MANY)?
+    defer tri_compute.gpu.Kernels.close(move half, gpu)
+    let full = tri_compute.gpu.Kernels.open(gpu, false, tri_compute.gpu.ONE_ROWS, tri_compute.gpu.F32_MANY)?
+    defer tri_compute.gpu.Kernels.close(move full, gpu)
+    let memory = tri_compute.rig.Private.open(buffer.addr)?
+    defer memory.close()
+
+    say("tri_compute: CPU ${std.tasks.Tasks.width()} threads + GPU ${gpu.info.name} + NPU Hexagon v${hw.arch}, ${hw.n_hvx} HVX")?
+    say("  one ${buffer.bytes} B rpcmem buffer: CPU address 0x${std.text.fmt_hex_u64(buffer.addr, 0)}, imported by Vulkan at 0x${std.text.fmt_hex_u64(slab.addr(), 0)}, NPU fd ${buffer.fd} as buffer ${buffer.buf_id}")?
+    say("  other memory: ${memory.bytes / 1_048_576} MiB (64 MiB flush buffer, inputs, f64 references)")?
+
+    let crew = tri_compute.crew.Crew.new(kernel, memory.job)
+    scope {
+        let serving = fork { std.tasks.parallel_for(tri_compute.crew.MEMBERS) { me => crew.serve(me, d, session) } }
+        let rig = tri_compute.rig.Rig { crew, gpu, slab, session, buffer, memory }
+        defer std.tasks.Task.join_ok(move serving)
+        with_crew(Bench { rig, driver: d, half, full }, task)?
+    }
+    session.free_mapped(d, move buffer)?
+    session.close(d)?
+}
+
+/// What the command line asks for.
+@derive(Copy, Eq)
+priv enum Task {
+    Everything
+    SelfTest
+    /// The benchmark of one batch size.
+    Batch(u64)
+    Sweep
+}
+
+priv fn parse(args: [str]) -> Task fails { Failed } {
+    if args.is_empty() { return .Everything }
+    if args == ["--self-test"] { return .SelfTest }
+    if args == ["--sweep"] { return .Sweep }
+    if args.len() == 2 && args[0] == "--batch" {
+        for tokens in tri_compute.rig.TOKENS { if args[1] == "$tokens" { return .Batch(tokens) } }
+    }
+    fail Failed { what: "options are --self-test, --batch 1|8|16 or --sweep" }
+}
+
+test "the command line" {
+    assert parse([])? == .Everything && parse(["--batch", "16"])? == .Batch(16) && parse(["--sweep"])? == .Sweep
+    let refused: Option<Task> = try parse(["--batch", "3"])
+    assert refused == .None
+}
+
+/// Does it, then sends the crew home, whatever happened.
+priv fn with_crew(b: Bench, task: Task)
+    needs { std.sys.Stdio, tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { std.sys.IoError, tri_compute.vulkan.Error, tri_compute.fastrpc.Error, Failed }
+{
+    defer b.rig.crew.stop()
+    b.rig.prepare()
+    match task {
+        .Everything => {
+            b.self_test()?
+            b.benchmark(tri_compute.rig.TOKENS)?
+        }
+        .SelfTest => { b.self_test()? }
+        .Batch(tokens) => { b.benchmark([tokens])? }
+        .Sweep => { b.sweep()? }
+    }
+    say("\ntri_compute: ok")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    try {
+        provide { std.tasks.PoolTasks, tri_compute.win32_mem.Kernel32, tri_compute.win32_mem.Advapi32, tri_compute.vulkan.Win32, tri_compute.crew.Win32, std.Unsafe } {
+            provide { tri_compute.fastrpc.Abi, tri_compute.vulkan.Vk, tri_compute.work.Kernel, tri_compute.work.Symbols } {
+                let task = parse(std.os.args())?
+                let d = tri_compute.fastrpc.Driver.load()?
+                run(d, tri_compute.work.Symbols.tri_work().raw(), task)?
+                tri_compute.fastrpc.Driver.unload(move d)?
+            }
+        }
+        0
+    } catch {
+        tri_compute.win32_mem.Error { op, code } => { std.sys.Stdio.eprintln("tri_compute: $op failed, Win32 error $code"); 1 }
+        tri_compute.fastrpc.Error { op, code } => { std.sys.Stdio.eprintln("tri_compute: $op failed, 0x${std.text.fmt_hex_u64(code.to_u64(), 0)}"); 1 }
+        tri_compute.vulkan.Error { op, code } => { std.sys.Stdio.eprintln("tri_compute: $op failed, VkResult $code"); 1 }
+        Failed { what } => { std.sys.Stdio.eprintln("tri_compute: FAIL $what"); 1 }
+        std.sys.IoError { .. } => 1
+    }
+}

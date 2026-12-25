@@ -1,0 +1,295 @@
+/// Twelve threads that stay awake for as long as there is work.
+///
+/// Waking a thread of `std.tasks` takes longer than a decode step should, so the crew's members spin
+/// between jobs, though they offer their core to any other thread that is ready, such as the one to which the
+/// NPU's driver returns. The caller of [[Crew.work]] and [[Crew.launch]] is the twelfth member. In a run of the
+/// three engines each thread has one role:
+///
+/// - the caller submits to the GPU and waits for it,
+/// - member 0 calls the NPU and waits for it,
+/// - members 1 to 10, or fewer, compute the CPU's rows.
+///
+/// [[Crew.launch]] first calls the roll, so that every member is awake when the clock starts.
+/// All start on one store, so nothing queues behind anything: the GPU and the NPU are launched by threads
+/// that have no other work.
+namespace tri_compute.crew
+
+/// Members besides the caller.
+pub const MEMBERS: u64 = 11
+/// Threads that can compute rows while the GPU and the NPU have one each.
+pub const HELPERS: u64 = 10
+/// How long a member spins for its next round before it starts to sleep, from which Windows may take 16 ms
+/// to wake it. This outlasts the pauses between runs on purpose: with members that slept as soon as a run
+/// left them nothing to do, the runs of several engines took 5 to 10% longer.
+const PATIENCE_NS: u64 = 50_000_000
+
+const RELAXED: std.sync.Ordering = std.sync.Ordering.Relaxed
+const ACQUIRE: std.sync.Ordering = std.sync.Ordering.Acquire
+const RELEASE: std.sync.Ordering = std.sync.Ordering.Release
+
+/// What a round is for.
+const STOP: u64 = 0
+/// Units of one [[tri_compute.work]] job, shared by all twelve.
+const SHARED: u64 = 1
+/// The engines' run.
+const RUN: u64 = 2
+/// Nothing, but to be awake.
+const ROLL: u64 = 3
+
+pub shareable extern service Win32 {
+    fn sleep(ms: u32) = "Sleep";
+    /// Lets another thread that is ready run on this core.
+    fn switch_to_thread() -> i32 = "SwitchToThread";
+    fn get_current_thread() -> u64 = "GetCurrentThread";
+    fn set_thread_priority(thread: u64, priority: i32) -> i32 = "SetThreadPriority";
+}
+
+/// `THREAD_PRIORITY_HIGHEST`.
+const HIGHEST: i32 = 2
+
+/// When an engine started and finished, in ns since the run began. Both 0 if it had nothing to do.
+@derive(Copy)
+pub struct Span {
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+pub struct Crew {
+    /// The address of [[tri_compute.work.tri_work]], and of the job it reads.
+    priv kernel: u64
+    priv job: u64
+
+    /// Counts rounds; a change is the signal to start. The fields below it are set before.
+    priv round: std.sync.Atomic<u64>
+    priv kind: std.sync.Atomic<u64>
+    priv op: std.sync.Atomic<u64>
+    priv units: std.sync.Atomic<u64>
+    /// Members `cpu_from..cpu_to` compute rows; the caller does if `cpu_to` is above [[MEMBERS]].
+    priv cpu_from: std.sync.Atomic<u64>
+    priv cpu_to: std.sync.Atomic<u64>
+    priv npu: std.sync.Atomic<bool>
+    priv quantize_units: std.sync.Atomic<u64>
+    priv began: std.sync.Atomic<u64>
+
+    priv next: std.sync.Atomic<u64>
+    priv next_quantize: std.sync.Atomic<u64>
+    priv quantized: std.sync.Atomic<u64>
+    /// Members that are through with this round, and those of them that had a part in an engines' run.
+    priv done: std.sync.Atomic<u64>
+    priv worked: std.sync.Atomic<u64>
+    priv sum: std.sync.Atomic<u64>
+
+    priv cpu_start: std.sync.Atomic<u64>
+    priv cpu_end: std.sync.Atomic<u64>
+    priv npu_start: std.sync.Atomic<u64>
+    priv npu_end: std.sync.Atomic<u64>
+    /// What `remote_handle64_invoke` returned.
+    priv npu_code: std.sync.Atomic<u64>
+}
+
+pub fn Crew.new(kernel: u64, job: u64) -> Crew {
+    Crew {
+        kernel, job
+        round: std.sync.Atomic.new(0), kind: std.sync.Atomic.new(STOP), op: std.sync.Atomic.new(0), units: std.sync.Atomic.new(0)
+        cpu_from: std.sync.Atomic.new(0), cpu_to: std.sync.Atomic.new(0), npu: std.sync.Atomic.new(false)
+        quantize_units: std.sync.Atomic.new(0), began: std.sync.Atomic.new(0)
+        next: std.sync.Atomic.new(0), next_quantize: std.sync.Atomic.new(0), quantized: std.sync.Atomic.new(0)
+        done: std.sync.Atomic.new(0), worked: std.sync.Atomic.new(0), sum: std.sync.Atomic.new(0)
+        cpu_start: std.sync.Atomic.new(0), cpu_end: std.sync.Atomic.new(0)
+        npu_start: std.sync.Atomic.new(0), npu_end: std.sync.Atomic.new(0), npu_code: std.sync.Atomic.new(0)
+    }
+}
+
+// --- Members -----------------------------------------------------------------------------------
+
+/// The life of member `me`: rounds until [[Crew.stop]].
+pub fn Crew.serve(c: Crew, me: u64, d: tri_compute.fastrpc.Driver, s: tri_compute.blood_htp.Session)
+    needs { tri_compute.work.Kernel, tri_compute.fastrpc.Abi, Win32 }
+{
+    // The driver's answer must not wait until some other thread's time slice ends. This member sleeps in
+    // the driver while the DSP works, so its priority takes little from anyone.
+    if me == 0 { let _ = Win32.set_thread_priority(Win32.get_current_thread(), HIGHEST) }
+    let seen: u64 = 0
+    loop {
+        seen = c.await_round(seen)
+        let kind = c.kind.load(RELAXED)
+        if kind == STOP { return }
+        if kind == SHARED {
+            c.share()
+        } else if kind == RUN {
+            if me == 0 && c.npu.load(RELAXED) {
+                c.call_npu(d, s)
+                let _ = c.worked.fetch_add(1, RELEASE)
+            }
+            if me >= c.cpu_from.load(RELAXED) && me < c.cpu_to.load(RELAXED) {
+                c.compute()
+                let _ = c.worked.fetch_add(1, RELEASE)
+            }
+        }
+        let _ = c.done.fetch_add(1, RELEASE)
+    }
+}
+
+priv fn Crew.await_round(c: Crew, seen: u64) -> u64 needs { Win32 } {
+    let since = std.perf.now_ns()
+    loop {
+        for _ in 0..256 {
+            let now = c.round.load(ACQUIRE)
+            if now != seen { return now }
+        }
+        let _ = Win32.switch_to_thread()
+        if std.perf.now_ns() - since > PATIENCE_NS { Win32.sleep(1) }
+    }
+}
+
+/// Takes units of the round's job until none is left.
+priv fn Crew.share(c: Crew) needs { tri_compute.work.Kernel } {
+    let op = c.op.load(RELAXED).to_u32()
+    let units = c.units.load(RELAXED)
+    let sum: u64 = 0
+    loop {
+        let unit = c.next.fetch_add(1, RELAXED)
+        if unit >= units { break }
+        sum ^= tri_compute.work.Kernel.call(c.kernel, c.job, op, unit)
+    }
+    let _ = c.sum.fetch_add(sum & 0xffff, RELAXED)
+}
+
+/// Quantizes with the other CPU threads, then computes rows with them.
+priv fn Crew.compute(c: Crew) needs { tri_compute.work.Kernel } {
+    c.cpu_start.note_first(c.elapsed())
+    let quantize_units = c.quantize_units.load(RELAXED)
+    loop {
+        let unit = c.next_quantize.fetch_add(1, RELAXED)
+        if unit >= quantize_units { break }
+        let _ = tri_compute.work.Kernel.call(c.kernel, c.job, tri_compute.work.QUANTIZE, unit)
+        let _ = c.quantized.fetch_add(1, RELEASE)
+    }
+    while c.quantized.load(ACQUIRE) < quantize_units {}
+    let units = c.units.load(RELAXED)
+    loop {
+        let unit = c.next.fetch_add(1, RELAXED)
+        if unit >= units { break }
+        let _ = tri_compute.work.Kernel.call(c.kernel, c.job, tri_compute.work.ROWS, unit)
+    }
+    c.cpu_end.note_last(c.elapsed())
+}
+
+priv fn Crew.call_npu(c: Crew, d: tri_compute.fastrpc.Driver, s: tri_compute.blood_htp.Session) needs { tri_compute.fastrpc.Abi } {
+    c.npu_start.store(c.elapsed(), RELAXED)
+    let code: u64 = try {
+        s.run_batch(d)?
+        0
+    } catch {
+        tri_compute.fastrpc.Error { code, .. } => code.to_u64()
+    }
+    c.npu_end.store(c.elapsed(), RELAXED)
+    c.npu_code.store(code, RELAXED)
+}
+
+/// At least 1, so that 0 can mean never.
+priv fn Crew.elapsed(c: Crew) -> u64 { std.num.max(std.perf.now_ns() - c.began.load(RELAXED), 1) }
+
+priv fn std.sync.Atomic.note_first(a: std.sync.Atomic<u64>, x: u64) {
+    let old = a.load(RELAXED)
+    while old == 0 || x < old {
+        let (now, swapped) = a.compare_exchange(old, x, RELAXED, RELAXED)
+        if swapped { return }
+        old = now
+    }
+}
+
+priv fn std.sync.Atomic.note_last(a: std.sync.Atomic<u64>, x: u64) {
+    let old = a.load(RELAXED)
+    while x > old {
+        let (now, swapped) = a.compare_exchange(old, x, RELAXED, RELAXED)
+        if swapped { return }
+        old = now
+    }
+}
+
+// --- The caller --------------------------------------------------------------------------------
+
+priv fn Crew.start(c: Crew, kind: u64) {
+    c.kind.store(kind, RELAXED)
+    c.next.store(0, RELAXED)
+    c.done.store(0, RELAXED)
+    c.worked.store(0, RELAXED)
+    let _ = c.round.fetch_add(1, RELEASE)
+}
+
+priv fn Crew.finish(c: Crew) { while c.done.load(ACQUIRE) < MEMBERS {} }
+
+/// Ends every [[Crew.serve]].
+pub fn Crew.stop(c: Crew) { c.start(STOP) }
+
+/// Runs units `0..units` of `op` on all twelve threads.
+pub fn Crew.work(c: Crew, op: u32, units: u64) needs { tri_compute.work.Kernel } {
+    c.op.store(op.to_u64(), RELAXED)
+    c.units.store(units, RELAXED)
+    c.start(SHARED)
+    c.share()
+    c.finish()
+}
+
+/// Who computes, and how much.
+@derive(Copy)
+pub struct Orders {
+    /// Threads for the CPU's rows: up to [[HELPERS]], or 12 if the other engines have nothing to do.
+    pub threads: u64
+    pub quantize_units: u64
+    pub row_units: u64
+    /// Whether member 0 runs the batch that `Session.prepare_batch` laid out.
+    pub npu: bool
+}
+
+/// Starts the engines' run. The caller may drive the GPU now, and must then call [[Crew.join]].
+pub fn Crew.launch(c: Crew, o: Orders) {
+    c.cpu_from.store(if o.threads > HELPERS { 0 } else { 1 }, RELAXED)
+    c.cpu_to.store(if o.threads > HELPERS { o.threads } else { 1 + o.threads }, RELAXED)
+    c.npu.store(o.npu, RELAXED)
+    c.units.store(o.row_units, RELAXED)
+    c.quantize_units.store(o.quantize_units, RELAXED)
+    c.next_quantize.store(0, RELAXED)
+    c.quantized.store(0, RELAXED)
+    c.cpu_start.store(0, RELAXED)
+    c.cpu_end.store(0, RELAXED)
+    c.npu_start.store(0, RELAXED)
+    c.npu_end.store(0, RELAXED)
+    c.npu_code.store(0, RELAXED)
+    // The roll call: a round without work, which ends when all have answered.
+    c.start(ROLL)
+    c.finish()
+    c.began.store(std.perf.now_ns(), RELAXED)
+    c.start(RUN)
+}
+
+/// What [[Crew.join]] reports.
+@derive(Copy)
+pub struct Joined {
+    pub wall: u64
+    pub cpu: Span
+    pub npu: Span
+    /// 0, or the error of the NPU call.
+    pub npu_code: u64
+}
+
+/// Waits for every engine but the GPU, which the caller has waited for. Computes rows meanwhile if all
+/// twelve threads were ordered to. The wall time ends when the last engine is done; only then does this
+/// wait for the members that had no part, which may be slow to wake.
+pub fn Crew.join(c: Crew) -> Joined needs { tri_compute.work.Kernel } {
+    if c.cpu_to.load(RELAXED) > MEMBERS { c.compute() }
+    let parts = std.num.min(c.cpu_to.load(RELAXED), MEMBERS) - c.cpu_from.load(RELAXED) + if c.npu.load(RELAXED) { 1 } else { 0 }
+    while c.worked.load(ACQUIRE) < parts {}
+    let wall = c.elapsed()
+    c.finish()
+    Joined {
+        wall
+        cpu: Span { start: c.cpu_start.load(RELAXED), end: c.cpu_end.load(RELAXED) }
+        npu: Span { start: c.npu_start.load(RELAXED), end: c.npu_end.load(RELAXED) }
+        npu_code: c.npu_code.load(RELAXED)
+    }
+}
+
+/// Time since the run began, in ns.
+pub fn Crew.clock(c: Crew) -> u64 { c.elapsed() }

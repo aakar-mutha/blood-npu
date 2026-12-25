@@ -1,0 +1,86 @@
+/// The GPU's share: the pipelines, and the shared slab as one Vulkan buffer.
+namespace tri_compute.gpu
+
+const COLS: u64 = tri_compute.layout.COLS
+const OUTPUTS: u64 = tri_compute.layout.OUTPUTS
+
+/// The shape of a kernel: the rows each invocation accumulates, and the vectors a dispatch multiplies.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub rows: u32
+    pub batch: u32
+}
+
+/// The fastest shapes on an Adreno X1-85 for 39936 x 6656, by `--sweep`. More vectors per dispatch share
+/// each weight's decoding, but past 16 sums an invocation runs out of registers: 8 x 8 in f32 is 7 times
+/// slower than 8 x 4.
+pub const ONE_ROWS: u32 = 6
+pub const F16_MANY: Shape = Shape { rows: 8, batch: 2 }
+pub const F32_MANY: Shape = Shape { rows: 8, batch: 4 }
+
+/// One kernel, for one vector and for several.
+pub linear struct Kernels {
+    one: tri_compute.vulkan.ComputePipeline
+    many: tri_compute.vulkan.ComputePipeline
+    one_rows: u32
+    many_shape: Shape
+}
+
+/// `one_rows` is for a run of one vector, `many` for longer ones, whose length its batch must divide.
+pub fn Kernels.open(c: tri_compute.vulkan.GpuContext, half: bool, one_rows: u32, many: Shape) -> Kernels
+    needs { tri_compute.vulkan.Vk, std.Unsafe } fails { tri_compute.vulkan.Error }
+    requires one_rows > 0 && one_rows <= 16 && many.rows > 0 && many.rows <= 16 && many.batch > 0 && many.batch <= 8
+{
+    let one = compile(c, half, Shape { rows: one_rows, batch: 1 })?
+    errdefer c.destroy_pipeline(move one)
+    let several = compile(c, half, many)?
+    Kernels { one: move one, many: move several, one_rows, many_shape: many }
+}
+
+priv fn compile(c: tri_compute.vulkan.GpuContext, half: bool, s: Shape) -> tri_compute.vulkan.ComputePipeline
+    needs { tri_compute.vulkan.Vk, std.Unsafe } fails { tri_compute.vulkan.Error }
+    requires s.rows > 0 && s.rows <= 16 && s.batch > 0 && s.batch <= 16
+{
+    let code = if half { tri_compute.tern_spirv.shader_tern2_gemv_f16(s.rows, s.batch) } else { tri_compute.tern_spirv.shader_tern2_gemv(s.rows, s.batch) }
+    c.pipeline(code, 6, tri_compute.tern_spirv.PUSH_BYTES, tri_compute.tern_spirv.LOCAL_SIZE)?
+}
+
+pub fn Kernels.close(move k: Kernels, c: tri_compute.vulkan.GpuContext) needs { tri_compute.vulkan.Vk } {
+    let Kernels { one, many, .. } = k
+    c.destroy_pipeline(move one)
+    c.destroy_pipeline(move many)
+}
+
+/// Records the GPU's segments of `p` for `tokens` vectors as one command buffer. The dispatches write
+/// disjoint rows, so none waits for another. `None` if the GPU has no rows.
+pub fn Kernels.record(k: Kernels, c: tri_compute.vulkan.GpuContext, slab: tri_compute.vulkan.GpuBuffer, p: tri_compute.layout.Plan, tokens: u64) -> Option<tri_compute.vulkan.Program>
+    needs { tri_compute.vulkan.Vk, std.Unsafe } fails { tri_compute.vulkan.Error }
+    requires tokens > 0 && (tokens == 1 || tokens % k.many_shape.batch.to_u64() == 0)
+{
+    if p.rows(tri_compute.layout.GPU) == 0 { return .None }
+    let program = c.program()?
+    let batch = if tokens == 1 { 1 } else { k.many_shape.batch.to_u64() }
+    for s in p.segments {
+        if s.engine != tri_compute.layout.GPU { continue }
+        let a = s.arrays()
+        for b in 0..tokens / batch {
+            let x = tri_compute.layout.X_AT + (s.matrix * tri_compute.layout.MAX_TOKENS + b * batch) * tri_compute.layout.X_BYTES
+            let y = tri_compute.layout.Y_AT + (b * batch * OUTPUTS + s.out()) * 4
+            let bindings = [
+                slab.slice(a.q2, s.rows * tri_compute.layout.Q2_ROW),
+                slab.slice(x, batch * tri_compute.layout.X_BYTES),
+                slab.slice(a.g, s.rows * tri_compute.layout.GAIN_ROW),
+                // The shader reads bytes through `u32`s; 32 rows of 52 scales are whole ones.
+                slab.slice(a.s, s.rows * tri_compute.layout.SCALE_ROW),
+                slab.slice(a.r, s.rows * 4),
+                slab.slice(y, ((batch - 1) * OUTPUTS + s.rows) * 4),
+            ]
+            let push = [s.rows.to_u32(), COLS.to_u32(), OUTPUTS.to_u32(), 0]
+            let per_group = if tokens == 1 { k.one_rows } else { k.many_shape.rows }
+            let groups = (s.rows.to_u32() + per_group - 1) / per_group
+            if tokens == 1 { c.dispatch(program, k.one, bindings, push, groups)? } else { c.dispatch(program, k.many, bindings, push, groups)? }
+        }
+    }
+    c.finish(program)?
+    .Some(program)
+}

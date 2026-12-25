@@ -1,0 +1,209 @@
+/// Where everything lies in the one `rpcmem` slab that the CPU, the GPU and the NPU share, and how the
+/// rows of `gate_proj` and `up_proj` are divided between them.
+///
+/// A [[Plan]] is a list of [[Segment]]s: runs of rows, each packed as a matrix of its own,
+/// `[q2 | g | s | r]`, the format of the DSP's OP_TERN_PULI_GEMV. Row counts are multiples of
+/// [[ROW_STEP]] = 32. The alignments that follow:
+///
+/// | what | alignment | who needs it |
+/// |---|---|---|
+/// | the slab | 64 KiB from `rpcmem`, 4096 needed | `VK_EXT_external_memory_host` |
+/// | a segment, and its `q2`, `g`, `s` and `r` | 256 B | NPU DMA; Vulkan bindings need 64 B |
+/// | a segment's part of `y`, both ends | 128 B (32 `f32`) | no cache line has two writers |
+/// | one vector of `x` | 26,624 B = 104 x 256 B | as for `q2` |
+///
+/// With a multiple of 128 rows the four arrays (1664, 104, 52 and 4 bytes a row) end on 256 B without
+/// padding. The plans that are timed keep to that; the self-test also uses 32-row steps.
+namespace tri_compute.layout
+
+/// Columns of both matrices: the model's hidden size.
+pub const COLS: u64 = 6656
+/// Rows of each: its MLP size.
+pub const ROWS: u64 = 19968
+/// `gate_proj` and `up_proj`.
+pub const MATRICES: u64 = 2
+/// Rows of both, and so the length of one output vector.
+pub const OUTPUTS: u64 = 39936
+/// The most vectors in one run.
+pub const MAX_TOKENS: u64 = 16
+
+/// Rows that share no cache line of `y` with others: 128 bytes of `f32`.
+pub const ROW_STEP: u64 = 32
+/// Rows whose arrays need no padding.
+pub const WIDE_STEP: u64 = 128
+
+pub const Q2_ROW: u64 = 1664
+pub const GAIN_ROW: u64 = 104
+pub const SCALE_ROW: u64 = 52
+/// Packed bytes of one row, its `f32` factor included.
+pub const ROW_BYTES: u64 = 1824
+/// Bytes of all weights: 72.84 MB.
+pub const WEIGHT_BYTES: u64 = OUTPUTS * ROW_BYTES
+
+pub const X_BYTES: u64 = COLS * 4
+
+/// `x[matrix][token][COLS]`, `f32`. Each matrix has its own input, as in the model, where the two have
+/// different diagonals.
+pub const X_AT: u64 = 0
+/// The CPU's 8-bit copy of `x`, `[matrix][token][COLS]`, and one `f32` scale per 128 of it.
+pub const Q8_AT: u64 = X_AT + MATRICES * MAX_TOKENS * X_BYTES
+pub const Q8_SCALE_AT: u64 = Q8_AT + MATRICES * MAX_TOKENS * COLS
+/// `y[token][OUTPUTS]`, `f32`.
+pub const Y_AT: u64 = 1_081_344 // the next page
+pub const Y_BYTES: u64 = OUTPUTS * 4
+/// The segments, one after another.
+pub const WEIGHTS_AT: u64 = Y_AT + MAX_TOKENS * Y_BYTES
+
+/// The most segments in a plan, and room for the padding they may add.
+pub const MAX_SEGMENTS: u64 = 96
+/// Size of the slab, a multiple of 64 KiB.
+pub const SLAB_BYTES: u64 = 76_611_584
+
+pub const CPU: u64 = 0
+pub const GPU: u64 = 1
+pub const NPU: u64 = 2
+
+pub fn engine_name(engine: u64) -> str { if engine == CPU { "CPU" } else if engine == GPU { "GPU" } else { "NPU" } }
+
+/// Consecutive rows of one matrix that one engine computes.
+@derive(Copy, Eq)
+pub struct Segment {
+    pub engine: u64
+    /// 0 is `gate_proj`, 1 `up_proj`.
+    pub matrix: u64
+    /// Its first row in that matrix.
+    pub first: u64
+    pub rows: u64
+    /// Where its packed rows start in the slab.
+    pub at: u64
+}
+
+/// Its first row in `y`.
+pub fn Segment.out(s: Segment) -> u64 { s.matrix * ROWS + s.first }
+
+/// Offsets of the four arrays in the slab.
+@derive(Copy, Eq)
+pub struct Arrays {
+    pub q2: u64
+    pub g: u64
+    pub s: u64
+    pub r: u64
+}
+
+pub fn Segment.arrays(s: Segment) -> Arrays {
+    let t = tri_compute.blood_htp.tern_layout(s.rows, COLS)
+    Arrays { q2: s.at, g: s.at + t.g, s: s.at + t.s, r: s.at + t.r }
+}
+
+/// Where the next segment may start.
+priv fn Segment.end(s: Segment) -> u64 { (s.at + tri_compute.blood_htp.tern_layout(s.rows, COLS).bytes + 255) / 256 * 256 }
+
+pub struct Plan {
+    pub segments: Vec<Segment>
+}
+
+/// Lays out runs of rows, each `(engine, rows)`, from the first row of `gate_proj` to the last of
+/// `up_proj`. A run that crosses from one matrix into the other becomes two segments. The runs must
+/// cover all [[OUTPUTS]] rows in multiples of [[ROW_STEP]].
+pub fn Plan.of_runs(runs: [(u64, u64)]) -> Plan {
+    let segments: Vec<Segment> = []
+    let at = WEIGHTS_AT
+    let row: u64 = 0
+    for run in runs {
+        let left = run.1
+        assert left % ROW_STEP == 0 && row + left <= OUTPUTS
+        while left > 0 {
+            let first = row % ROWS
+            let rows = std.num.min(left, ROWS - first)
+            let s = Segment { engine: run.0, matrix: row / ROWS, first, rows, at }
+            segments.push(s)
+            at = s.end()
+            row += rows
+            left -= rows
+        }
+    }
+    assert row == OUTPUTS && segments.len() <= MAX_SEGMENTS && at <= SLAB_BYTES
+    Plan { segments: move segments }
+}
+
+/// The GPU's rows first, then the CPU's, then the NPU's.
+pub fn Plan.split(cpu: u64, gpu: u64, npu: u64) -> Plan requires cpu + gpu + npu == OUTPUTS {
+    Plan.of_runs([(GPU, gpu), (CPU, cpu), (NPU, npu)])
+}
+
+/// The rows of `part` of `whole`, to the nearest [[WIDE_STEP]].
+pub fn share(part: f64, whole: f64) -> u64 requires whole > 0.0 {
+    (OUTPUTS.to_f64() * part / whole / WIDE_STEP.to_f64() + 0.5).to_u64() * WIDE_STEP
+}
+
+pub fn Plan.rows(p: Plan, engine: u64) -> u64 {
+    let n: u64 = 0
+    for s in p.segments { if s.engine == engine { n += s.rows } }
+    n
+}
+
+/// Percentages of the rows, as `cpu/gpu/npu`.
+pub fn Plan.name(p: Plan) -> str {
+    let out = ""
+    for engine in 0..3u64 {
+        if engine > 0 { out.push("/") }
+        out.push(std.text.fmt_f64_fixed(p.rows(engine).to_f64() * 100.0 / OUTPUTS.to_f64(), 0))
+    }
+    out
+}
+
+/// Whether the plan covers every row once, in order, and keeps every alignment in this file's header.
+pub fn Plan.is_sound(p: Plan) -> bool {
+    let row: u64 = 0
+    let free = WEIGHTS_AT
+    for s in p.segments {
+        let a = s.arrays()
+        if s.out() != row || s.rows == 0 || s.first + s.rows > ROWS || s.at < free { return false }
+        if a.q2 % 256 != 0 || a.g % 256 != 0 || a.s % 256 != 0 || a.r % 256 != 0 { return false }
+        if a.g < a.q2 + s.rows * Q2_ROW || a.s < a.g + s.rows * GAIN_ROW || a.r < a.s + s.rows * SCALE_ROW { return false }
+        if (Y_AT + s.out() * 4) % 128 != 0 || s.rows * 4 % 128 != 0 { return false }
+        row += s.rows
+        free = a.r + s.rows * 4
+    }
+    row == OUTPUTS && free <= SLAB_BYTES
+}
+
+/// Whether no segment needs padding between its arrays.
+priv fn Plan.is_dense(p: Plan) -> bool {
+    for s in p.segments {
+        let a = s.arrays()
+        if a.r + s.rows * 4 - a.q2 != s.rows * ROW_BYTES { return false }
+    }
+    true
+}
+
+test "the regions of the slab are aligned and apart" {
+    assert Q8_AT % 64 == 0 && Q8_SCALE_AT % 64 == 0 && Y_AT % 4096 == 0 && WEIGHTS_AT % 4096 == 0 && SLAB_BYTES % 65536 == 0
+    assert Q8_SCALE_AT + MATRICES * MAX_TOKENS * COLS / 128 * 4 <= Y_AT
+    assert X_BYTES % 256 == 0 && Y_BYTES % 256 == 0
+    assert ROW_BYTES == Q2_ROW + GAIN_ROW + SCALE_ROW + 4 && WEIGHTS_AT + WEIGHT_BYTES <= SLAB_BYTES
+}
+
+test "splits are sound, dense and as large as asked" {
+    for c in [0u64, 20, 40, 50] {
+        for g in [0u64, 33, 50] {
+            let cpu = share(c.to_f64(), 100.0)
+            let gpu = share(g.to_f64(), 100.0)
+            let p = Plan.split(cpu, gpu, OUTPUTS - cpu - gpu)
+            assert p.is_sound() && p.is_dense()
+            assert p.rows(CPU) == cpu && p.rows(GPU) == gpu && p.rows(CPU) + p.rows(GPU) + p.rows(NPU) == OUTPUTS
+        }
+    }
+}
+
+test "a run across both matrices becomes two segments" {
+    let p = Plan.split(0, 30720, 9216)
+    assert p.segments.len() == 3 && p.name() == "0/77/23"
+    assert p.segments[1].matrix == 1 && p.segments[1].first == 0 && p.segments[1].out() == ROWS
+    assert Plan.split(0, ROWS, ROWS).segments.len() == 2
+}
+
+test "rows in steps of 32 keep every alignment through padding" {
+    let p = Plan.of_runs([(CPU, 32), (GPU, 96), (NPU, 32), (CPU, 19808), (NPU, 32), (GPU, 32), (CPU, 19904)])
+    assert p.is_sound() && !p.is_dense()
+}

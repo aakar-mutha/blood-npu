@@ -5,7 +5,7 @@
 /// heads, normalizes queries and keys, and gates its output.
 ///
 /// [[Model]] holds the layers and the output matrix in memory, about 7.7 GB, and borrows the embedding from a memory-mapped file. [[State]] holds one sequence's cache and every buffer a
-/// forward pass writes.
+/// forward pass writes. It outlives a reply, so a conversation's next turn only computes its new tokens.
 namespace puli.model
 
 // --- The backend -------------------------------------------------------------------------------
@@ -63,8 +63,7 @@ pub layer LinearBackend.Reference: LinearBackend {
 
 // --- Configuration -----------------------------------------------------------------------------
 
-/// The attention heads' width. The kernels below are written for it.
-const HEAD: u64 = 128
+const HEAD: u64 = puli.kv.HEAD
 
 pub struct Config {
     pub layers: u64
@@ -103,6 +102,7 @@ pub fn Config.parse(json: [u8]) -> Config fails { Error } {
     }
     if c.dim > puli.ternary.MAX_COLS || c.hidden > puli.ternary.MAX_COLS { fail Error.BadConfig { what: "too wide" } }
     if c.kv_heads == 0 || c.heads % c.kv_heads != 0 { fail Error.BadConfig { what: "uneven heads" } }
+    if c.heads / c.kv_heads > puli.kv.MAX_SHARE { fail Error.BadConfig { what: "too many heads share a key" } }
     if c.local.len() != c.layers || c.layers == 0 || c.window == 0 { fail Error.BadConfig { what: "layer types" } }
     c
 }
@@ -141,7 +141,7 @@ priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
 }
 
 /// About how much memory the model occupies while it runs: the repacked layers and the mapped output
-/// matrix. The cache and buffers add a few hundred megabytes at most.
+/// matrix. [[State.sizes]] has the cache and buffers.
 pub fn Config.resident_size(c: Config) -> u64 {
     let q = c.heads * HEAD
     let kv = c.kv_heads * HEAD
@@ -358,13 +358,6 @@ pub struct Model {
 
 // --- State -------------------------------------------------------------------------------------
 
-/// One layer's keys and values, `[kv head][slot][128]`. Position `p` lives in slot `p % slots`.
-struct Cache {
-    slots: u64
-    k: Vec<f16>
-    v: Vec<f16>
-}
-
 pub struct State {
     /// Tokens already in the cache.
     pub pos: u64
@@ -372,7 +365,12 @@ pub struct State {
     /// The last token's logits, before the soft cap.
     pub logits: Vec<f32>
     batch: u64
-    caches: Vec<Cache>
+    format: puli.kv.Format
+    /// One per layer: the last `window` positions for a windowed one, all of them for the others.
+    caches: Vec<puli.kv.Cache>
+    /// The keys and values of the batch being computed, for one layer at a time.
+    stage: puli.kv.Cache
+    parts: puli.kv.Parts
     x: Vec<f32>
     h: Vec<f32>
     /// Queries, gates, keys and values, laid end to end.
@@ -388,23 +386,54 @@ pub struct State {
 
 priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
 
-/// Room for `context` tokens, prefilled up to `batch` at a time.
-pub fn State.new(c: Config, context: u64, batch: u64) -> State requires context > 0 && batch > 0 {
+/// What a [[State]] takes, in bytes.
+@derive(Copy, Eq)
+pub struct Sizes {
+    /// The caches of the windowed layers, which stop growing at the window.
+    pub local: u64
+    /// The caches of the layers that see everything, which grow with the context.
+    pub global: u64
+    /// Everything else.
+    pub buffers: u64
+}
+
+pub fn Sizes.total(s: Sizes) -> u64 { s.local + s.global + s.buffers }
+
+/// The most tokens layer `l` ever looks back on.
+priv fn Config.slots(c: Config, l: u64, context: u64) -> u64 { if c.local[l] { std.num.min(context, c.window) } else { context } }
+
+/// Rows of the largest group of matrices sharing an input.
+priv fn Config.group_rows(c: Config) -> u64 { std.num.max(2 * c.hidden, 2 * (c.heads + c.kv_heads) * HEAD) }
+priv fn Config.widest(c: Config) -> u64 { std.num.max(c.hidden, std.num.max(c.dim, c.heads * HEAD)) }
+
+/// Bytes [[State.new]] will ask for, to check before it does.
+pub fn State.sizes(c: Config, context: u64, batch: u64, format: puli.kv.Format) -> Sizes {
+    let s = Sizes { local: 0, global: 0, buffers: 0 }
+    for l in 0..c.layers {
+        let n = puli.kv.cache_size(format, c.kv_heads, c.slots(l, context))
+        if c.local[l] { s.local += n } else { s.global += n }
+    }
+    // As many as [[State.new]] makes, in its order.
+    let floats = c.vocab + batch * (3 * c.dim + 2 * (c.heads + c.kv_heads) * HEAD + c.heads * HEAD + 2 * c.hidden + HEAD)
+    s.buffers = 4 * floats + puli.kv.cache_size(format, c.kv_heads, batch) + puli.kv.parts_size(batch, c.heads, c.kv_heads)
+        + puli.ternary.Scratch.size(batch, 4, c.widest(), c.group_rows())
+    s
+}
+
+/// Room for `context` tokens, prefilled up to `batch` at a time. This is all the memory a forward pass
+/// writes; it allocates none of its own.
+pub fn State.new(c: Config, context: u64, batch: u64, format: puli.kv.Format) -> State requires context > 0 && batch > 0 {
     let q = c.heads * HEAD
     let kv = c.kv_heads * HEAD
-    let caches: Vec<Cache> = []
-    for local in c.local {
-        // A batch is written before its first token looks back, so the window needs a batch to spare.
-        let slots = if local { std.num.min(context, c.window + batch) } else { context }
-        caches.push(Cache { slots, k: Vec.filled(slots * kv, 0.0), v: Vec.filled(slots * kv, 0.0) })
-    }
-    let rows = std.num.max(2 * c.hidden, 2 * q + 2 * kv)
     State {
         pos: 0
         context
         logits: zeros(c.vocab)
         batch
-        caches: move caches
+        format
+        caches: Vec.from_fn(c.layers) { l => puli.kv.Cache.new(format, c.kv_heads, c.slots(l, context)) }
+        stage: puli.kv.Cache.new(format, c.kv_heads, batch)
+        parts: puli.kv.Parts.new(batch, c.heads, c.kv_heads)
         x: zeros(batch * c.dim)
         h: zeros(batch * c.dim)
         qgkv: zeros(batch * (2 * q + 2 * kv))
@@ -413,16 +442,22 @@ pub fn State.new(c: Config, context: u64, batch: u64) -> State requires context 
         delta: zeros(batch * c.dim)
         cos: zeros(batch * HEAD / 2)
         sin: zeros(batch * HEAD / 2)
-        scratch: puli.ternary.Scratch.new(batch, 4, std.num.max(c.hidden, std.num.max(c.dim, q)), rows)
+        scratch: puli.ternary.Scratch.new(batch, 4, c.widest(), c.group_rows())
     }
 }
 
-/// Bytes of key/value cache.
+/// Bytes of key/value cache held, counted from the caches themselves.
 pub fn State.cache_size(s: State) -> u64 {
     let n: u64 = 0
-    for c in s.caches { n += 2 * (c.k.len() + c.v.len()) }
+    for c in s.caches { n += c.size() }
     n
 }
+
+/// Forgets every token. What the caches hold is never looked at again, so nothing is cleared.
+pub fn State.reset(mut s: State) { s.pos = 0 }
+
+/// Tokens that still fit.
+pub fn State.room(s: State) -> u64 { s.context - s.pos }
 
 // --- Forward -----------------------------------------------------------------------------------
 
@@ -478,12 +513,18 @@ priv fn embed(mut s: State, m: Model, tokens: [u32]) {
     let half = HEAD / 2
     for t in 0..tokens.len() {
         m.embedding.lookup(mut s.x[t * dim..(t + 1) * dim], tokens[t].to_u64(), m.config.norm_eps)
-        for i in 0..half {
-            let freq = std.f64.pow(m.config.rope_theta, -(i.to_f64()) / half.to_f64())
-            let (sin, cos) = std.f64.sin_cos((s.pos + t).to_f64() * freq)
-            s.cos[t * half + i] = cos.to_f32()
-            s.sin[t * half + i] = sin.to_f32()
-        }
+        angles(mut s.cos[t * half..(t + 1) * half], mut s.sin[t * half..(t + 1) * half], m.config.rope_theta, s.pos + t)
+    }
+}
+
+/// The rotary angles of position `pos`. In `f64`, because in `f32` an angle near 131071 would already
+/// be off by 0.004.
+priv fn angles(mut cos: [f32], mut sin: [f32], theta: f64, pos: u64) requires cos.len() == HEAD / 2 && sin.len() == HEAD / 2 {
+    for i in 0..HEAD / 2 {
+        let freq = std.f64.pow(theta, -(i.to_f64()) / (HEAD / 2).to_f64())
+        let (s, c) = std.f64.sin_cos(pos.to_f64() * freq)
+        cos[i] = c.to_f32()
+        sin[i] = s.to_f32()
     }
 }
 
@@ -512,17 +553,17 @@ priv fn mix(mut s: State, c: Config, w: Layer, l: u64, n: u64) needs { std.tasks
             normalize_head(mut s.qgkv[at..at + HEAD], c.norm_eps, c.qk_scale)
             if w.local { rotate_head(mut s.qgkv[at..at + HEAD], cos, sin) }
         }
-        let slots = s.caches[l].slots
         for h in 0..c.kv_heads {
             let from = t * kv_dim + h * HEAD
             normalize_head(mut s.qgkv[keys + from..keys + from + HEAD], c.norm_eps, 1.0)
             if w.local { rotate_head(mut s.qgkv[keys + from..keys + from + HEAD], cos, sin) }
-            let to = (h * slots + (s.pos + t) % slots) * HEAD
-            narrow(mut s.caches[l].k[to..to + HEAD], s.qgkv[keys + from..keys + from + HEAD])
-            narrow(mut s.caches[l].v[to..to + HEAD], s.qgkv[values + from..values + from + HEAD])
+            s.stage.put(h, t, s.qgkv[keys + from..keys + from + HEAD], s.qgkv[values + from..values + from + HEAD])
         }
     }
-    attend_all(mut s.mixed[0..n * q_dim], s.qgkv[0..n * q_dim], s.caches[l], c, s.pos, if w.local { c.window } else { std.u64.MAX })
+    let window = if w.local { c.window } else { std.u64.MAX }
+    puli.kv.attend(mut s.mixed[0..n * q_dim], mut s.parts, s.qgkv[0..n * q_dim], c.heads, s.caches[l], s.stage, s.pos, window)
+    // Only now: the batch's last tokens may take the slots of positions its first ones still see.
+    s.caches[l].commit(s.stage, s.pos, n)
     gate_by_sigmoid(mut s.mixed[0..n * q_dim], s.qgkv[gates..gates + n * q_dim])
 }
 
@@ -581,110 +622,17 @@ priv fn rotate_head(mut x: [f32], cos: [f32], sin: [f32]) requires x.len() == HE
     }
 }
 
-priv fn narrow(mut out: [f16], x: [f32]) requires out.len() == HEAD && x.len() == HEAD {
-    for i in 0..HEAD / 8 { std.simd.f16x8.store_slice(std.simd.f32x8.load_slice(x, i * 8).to_f16(), mut out, i * 8) }
-}
-
-/// `e^x`, to about 2 units in the last place, with no branches so that loops over it vectorize.
-/// Below -87 it stays at `e^-87` rather than underflowing.
-@inline(always) @overflow(wrap)
-priv fn exp(x: f32) -> f32 {
-    let v = std.f32.min(std.f32.max(x, -87.0), 88.0)
-    // Adding 1.5 * 2^23 rounds to an integer and leaves it in the low bits.
-    let k = v * 1.442_695 + 12_582_912.0
-    let n = k - 12_582_912.0
-    let r = v - n * 0.693_359_375 + n * 2.121_944_4e-4
-    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_67 + r * (0.008_333_334 + r * 0.001_388_889)))))
-    p * std.f32.from_bits((k.to_bits() << 23) + 0x3f80_0000)
-}
-
 /// `x *= sigmoid(g)`.
 @overflow(wrap)
 priv fn gate_by_sigmoid(mut x: [f32], g: [f32]) requires x.len() == g.len() {
-    for i in 0..x.len() { x[i] = x[i] / (1.0 + exp(-g[i])) }
+    for i in 0..x.len() { x[i] = x[i] / (1.0 + puli.kv.exp(-g[i])) }
 }
 
 /// Multiplies the first half of `x` by the SiLU of the second.
 @overflow(wrap)
 priv fn gate_by_silu(mut x: [f32]) requires x.len() % 2 == 0 {
     let n = x.len() / 2
-    for i in 0..n { x[i] = x[i] * x[n + i] / (1.0 + exp(-x[n + i])) }
-}
-
-/// Multiply-adds worth handing to another thread; waking the pool costs about 12 microseconds.
-const ATTEND_GRAIN: u64 = 1 << 19
-
-/// Attention for every query head of every token in `q`, `[token][head][128]`, whose keys and
-/// values are already in `kv`. Token `t` stands at position `pos + t` and sees the last `window`
-/// positions, itself included.
-priv fn attend_all(mut out: [f32], q: [f32], kv: Cache, c: Config, pos: u64, window: u64) needs { std.tasks.Tasks }
-    requires out.len() == q.len()
-{
-    let items = out.len() / HEAD
-    let seen = std.num.min(pos + items / c.heads, window)
-    let chunk = std.num.clamp(ATTEND_GRAIN / (seen * 2 * HEAD), 1, items)
-    std.tasks.par_for_chunks_mut(mut out, chunk * HEAD) { at, mut part =>
-        let scores: Vec<f32> = Vec.filled(seen, 0.0)
-        for i in 0..part.len() / HEAD {
-            let item = at * chunk + i
-            let last = pos + item / c.heads
-            let count = std.num.min(last + 1, window)
-            let head = item % c.heads / (c.heads / c.kv_heads)
-            let base = head * kv.slots * HEAD
-            attend(
-                mut part[i * HEAD..(i + 1) * HEAD]
-                mut scores[0..count]
-                q[item * HEAD..(item + 1) * HEAD]
-                kv.k[base..base + kv.slots * HEAD]
-                kv.v[base..base + kv.slots * HEAD]
-                (last + 1 - count) % kv.slots
-            )
-        }
-    }
-}
-
-/// `out = softmax(q . k / sqrt(128)) . v` over `scores.len()` slots from `first`, wrapping around.
-@overflow(wrap)
-priv fn attend(mut out: [f32], mut scores: [f32], q: [f32], k: [f16], v: [f16], first: u64) requires out.len() == HEAD && q.len() == HEAD {
-    let slots = k.len() / HEAD
-    let peak = std.f32.NEG_INFINITY
-    for i in 0..scores.len() {
-        let slot = if first + i < slots { first + i } else { first + i - slots }
-        scores[i] = dot_head(q, k[slot * HEAD..(slot + 1) * HEAD])
-        peak = std.f32.max(peak, scores[i])
-    }
-    // 1 / sqrt(128).
-    for i in 0..scores.len() { scores[i] = exp((scores[i] - peak) * 0.088_388_35) }
-    let total: f32 = 0.0
-    for s in scores { total += s }
-    std.slice.fill(mut out, 0.0)
-    for i in 0..scores.len() {
-        let slot = if first + i < slots { first + i } else { first + i - slots }
-        add_head(mut out, v[slot * HEAD..(slot + 1) * HEAD], scores[i] / total)
-    }
-}
-
-@inline @overflow(wrap)
-priv fn dot_head(a: [f32], b: [f16]) -> f32 requires a.len() == HEAD && b.len() == HEAD {
-    let s0 = std.simd.f32x8.splat(0.0)
-    let s1 = s0
-    let i: u64 = 0
-    while i < HEAD {
-        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f16x8.load_slice(b, i).to_f32(), s0)
-        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f16x8.load_slice(b, i + 8).to_f32(), s1)
-        i += 16
-    }
-    (s0 + s1).reduce_add()
-}
-
-@inline @overflow(wrap)
-priv fn add_head(mut out: [f32], v: [f16], s: f32) requires out.len() == HEAD && v.len() == HEAD {
-    let w = std.simd.f32x8.splat(s)
-    let i: u64 = 0
-    while i < HEAD {
-        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f16x8.load_slice(v, i).to_f32(), w, std.simd.f32x8.load_slice(out, i)), mut out, i)
-        i += 8
-    }
+    for i in 0..n { x[i] = x[i] * x[n + i] / (1.0 + puli.kv.exp(-x[n + i])) }
 }
 
 /// The model's final squashing of a logit. It keeps their order, so greedy decoding skips it.
@@ -762,7 +710,13 @@ pub fn Tiny.model(t: Tiny) -> Model {
 
 /// The logits after `tokens`, fed `step` at a time with room for `batch`.
 pub fn Model.run(m: Model, tokens: [u32], batch: u64, step: u64) -> Vec<f32> needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
-    let s = State.new(m.config, 32, batch)
+    m.run_as(.F16, tokens, batch, step)?
+}
+
+priv fn Model.run_as(m: Model, format: puli.kv.Format, tokens: [u32], batch: u64, step: u64) -> Vec<f32>
+    needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError }
+{
+    let s = State.new(m.config, 32, batch, format)
     let at: u64 = 0
     while at < tokens.len() {
         let n = std.num.min(step, tokens.len() - at)
@@ -806,49 +760,176 @@ pub fn backend_error() -> f64 needs { std.tasks.Tasks } fails { Error, BackendEr
     spread(slow, fast)
 }
 
-/// Whether [[attend_all]] matches softmax attention written out in `f64`, over a wrapped cache.
-pub fn check_attention() -> bool needs { std.tasks.Tasks } {
+/// What [[check_prefix]] found, over every place to cut [[TOKENS]] in two.
+@derive(Copy)
+pub struct PrefixCheck {
+    pub cuts: u64
+    /// Cuts whose logits are within 1e-5 of one call's.
+    pub exact: u64
+    /// The largest difference, relative to the largest logit.
+    pub worst: f64
+}
+
+/// Whether nearly every cut is exact and none is far off. Batches sum in another order, which moves a
+/// value by about 1e-7. Once in a while that carries an 8-bit activation over a rounding boundary, and
+/// the later layers' rounding spreads it to about the error those activations always have, 1% for
+/// this model. [[prefix_error]] over [[LinearBackend.Reference]] is free of that.
+pub fn PrefixCheck.ok(p: PrefixCheck) -> bool { p.exact * 10 >= p.cuts * 9 && p.worst < 0.05 }
+
+/// Feeds a cached prefix and then the rest, cut at every place, to one state that is reset in between, and
+/// compares the logits with one call's.
+pub fn check_prefix(format: puli.kv.Format) -> PrefixCheck needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let source = Tiny.new()
+    let m = source.model()
+    let whole = m.run_as(format, TOKENS, TOKENS.len(), TOKENS.len())?
+    let s = State.new(m.config, 32, TOKENS.len(), format)
+    let r = PrefixCheck { cuts: TOKENS.len() - 1, exact: 0, worst: 0.0 }
+    for cut in 1..TOKENS.len() {
+        s.reset()
+        forward(mut s, m, TOKENS[0..cut])?
+        forward(mut s, m, TOKENS[cut..TOKENS.len()])?
+        let e = spread(whole, s.logits)
+        if e < 1.0e-5 { r.exact += 1 }
+        r.worst = std.num.max(r.worst, e)
+    }
+    r
+}
+
+/// The same for the first `len` tokens and one cut. In q8, 9 tokens cut after 5 is where [[check_prefix]]
+/// meets a rounding boundary.
+pub fn prefix_error(format: puli.kv.Format, cut: u64, len: u64) -> f64 needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let source = Tiny.new()
+    let m = source.model()
+    let s = State.new(m.config, 32, len, format)
+    forward(mut s, m, TOKENS[0..cut])?
+    forward(mut s, m, TOKENS[cut..len])?
+    spread(m.run_as(format, TOKENS[0..len], len, len)?, s.logits)
+}
+
+/// How far a tiny model's logits over a q8 cache are from those over an f16 one, relative to the largest.
+pub fn format_error() -> f64 needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let source = Tiny.new()
+    let m = source.model()
+    spread(m.run_as(.F16, TOKENS[0..9], 9, 9)?, m.run_as(.Q8, TOKENS[0..9], 9, 9)?)
+}
+
+/// Whether a tiny model runs through the last position of a 128K context, 131071, and refuses the next
+/// token without changing anything. Starts near the end, over a cache of zeros.
+pub fn check_last_position(format: puli.kv.Format) -> bool needs { std.tasks.Tasks } fails { Error, BackendError } {
+    provide { LinearBackend.CpuPool } {
+        let source = Tiny.new()
+        let m = source.model()
+        let s = State.new(m.config, puli.kv.LONGEST, 8, format)
+        if s.cache_size() != State.sizes(m.config, puli.kv.LONGEST, 8, format).local + State.sizes(m.config, puli.kv.LONGEST, 8, format).global { return false }
+        s.pos = puli.kv.LONGEST - 9
+        forward(mut s, m, TOKENS[0..8])?
+        forward(mut s, m, TOKENS[8..9])?
+        if s.pos != puli.kv.LONGEST || s.room() != 0 { return false }
+        for x in s.logits { if !(std.f32.abs(x) < 1.0e6) { return false } }
+        let refused = try { forward(mut s, m, TOKENS[0..1])?; false } catch { Error.ContextFull { pos, more } => pos == puli.kv.LONGEST && more == 1, _ => false }
+        refused && s.pos == puli.kv.LONGEST
+    }
+}
+
+/// How far the product of a rotated query and key depends on where they stand rather than how far
+/// apart, comparing the start of the context to its end. Relative to the vectors' sizes.
+pub fn rotary_error() -> f64 {
     let c = Tiny.new().config
-    let (slots, pos, n) = (9u64, 20u64, 3u64)
-    let seed: u64 = 12
-    let q = puli.ternary.random_floats(mut seed, n * c.heads * HEAD)
-    let k = puli.ternary.random_floats(mut seed, slots * 2 * HEAD)
-    let v = puli.ternary.random_floats(mut seed, slots * 2 * HEAD)
-    let kv = Cache { slots, k: Vec.from_fn(k.len()) { i => k[i].to_f16() }, v: Vec.from_fn(v.len()) { i => v[i].to_f16() } }
-    let out: Vec<f32> = Vec.filled(q.len(), 0.0)
-    attend_all(mut out, q, kv, c, pos, c.window)
-    for t in 0..n {
-        for h in 0..c.heads {
-            let want: [f64; 128] = [0.0; 128]
-            let total: f64 = 0.0
-            for p in pos + t + 1 - c.window..pos + t + 1 {
-                let at = (h / 2 * slots + p % slots) * HEAD
-                let dot: f64 = 0.0
-                for i in 0..HEAD { dot += q[(t * c.heads + h) * HEAD + i].to_f64() * kv.k[at + i].to_f64() }
-                let w = std.f64.exp(dot / std.f64.sqrt(128.0))
-                total += w
-                for i in 0..HEAD { want[i] += w * kv.v[at + i].to_f64() }
-            }
-            for i in 0..HEAD {
-                if (out[(t * c.heads + h) * HEAD + i].to_f64() - want[i] / total).abs() > 1.0e-6 { return false }
-            }
+    let seed: u64 = 21
+    let q = puli.ternary.random_floats(mut seed, HEAD)
+    let k = puli.ternary.random_floats(mut seed, HEAD)
+    let worst: f64 = 0.0
+    for gap in [0u64, 1, 1000, 2047] {
+        let near = rotated_dot(c.rope_theta, q, k, gap, 0)
+        let far = rotated_dot(c.rope_theta, q, k, puli.kv.LONGEST - 1, puli.kv.LONGEST - 1 - gap)
+        worst = std.num.max(worst, (near - far).abs())
+    }
+    // The mean square of a uniform value is 1/3.
+    worst / (HEAD.to_f64() / 3.0)
+}
+
+priv fn rotated_dot(theta: f64, q: [f32], k: [f32], at: u64, from: u64) -> f64 {
+    let cos = zeros(HEAD / 2)
+    let sin = zeros(HEAD / 2)
+    let (a, b) = (q.to_vec(), k.to_vec())
+    angles(mut cos, mut sin, theta, at)
+    rotate_head(mut a, cos, sin)
+    angles(mut cos, mut sin, theta, from)
+    rotate_head(mut b, cos, sin)
+    let sum: f64 = 0.0
+    for i in 0..HEAD { sum += a[i].to_f64() * b[i].to_f64() }
+    sum
+}
+
+/// Heap allocations this thread makes in a prefill of 8 tokens and in one more token. With
+/// `std.tasks.Tasks.Deterministic` every task runs on this thread, so all of them count.
+pub fn count_allocations(format: puli.kv.Format) -> (u64, u64) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let source = Tiny.new()
+    let m = source.model()
+    let s = State.new(m.config, 32, 8, format)
+    forward(mut s, m, TOKENS[0..8])?
+    let a = std.perf.heap_allocs()
+    // Shows that the counter runs.
+    let live: Vec<u64> = Vec.filled(100, a)
+    let b = std.perf.heap_allocs()
+    forward(mut s, m, TOKENS[8..16])?
+    let c = std.perf.heap_allocs()
+    forward(mut s, m, TOKENS[16..17])?
+    let d = std.perf.heap_allocs()
+    if b == live[0] { return (std.u64.MAX, std.u64.MAX) }
+    (c - b, d - c)
+}
+
+/// The released model's shape, with no weights: 52 layers of 32 query and 2 key/value heads, every
+/// fourth of which sees everything. For sizing caches.
+pub fn Config.released() -> Config {
+    let c = Tiny.new().config
+    c.layers = 52
+    c.dim = 6656
+    c.hidden = 19968
+    c.heads = 32
+    c.vocab = 202048
+    c.window = 2048
+    c.max_context = 1 << 20
+    c.local = Vec.from_fn(52) { l => l % 4 != 3 }
+    c
+}
+
+test "an f16 cached prefix continues to the same logits" {
+    provide { std.tasks.PoolTasks, LinearBackend.CpuPool } { assert check_prefix(.F16)?.ok() }
+}
+test "a q8 cached prefix continues to the same logits" {
+    provide { std.tasks.PoolTasks, LinearBackend.CpuPool } { assert check_prefix(.Q8)?.ok() }
+}
+test "a cached prefix is exact when products are" { provide { std.tasks.PoolTasks, LinearBackend.Reference } { assert prefix_error(.Q8, 2, 4)? < 1.0e-5 } }
+test "a q8 cache barely moves the logits" { provide { std.tasks.PoolTasks, LinearBackend.CpuPool } { assert format_error()? < 0.05 } }
+test "a forward pass allocates nothing on its own thread" {
+    provide { std.tasks.PoolTasks, LinearBackend.CpuPool } {
+        for f in [puli.kv.Format.F16, .Q8] {
+            let (many, one) = count_allocations(f)?
+            assert many == 0 && one == 0
         }
     }
-    true
 }
-
-/// Whether [[exp]] is within 3e-7 of the truth, relatively, over the range it covers.
-pub fn check_exp() -> bool {
-    for i in 0..17_500u64 {
-        let x = i.to_f32() * 0.01 - 87.0
-        let want = std.f64.exp(x.to_f64())
-        if (exp(x).to_f64() - want).abs() > 3.0e-7 * want { return false }
+test "position 131071 works and 131072 is refused" {
+    provide { std.tasks.PoolTasks } {
+        assert check_last_position(.F16)?
+        assert check_last_position(.Q8)?
     }
-    exp(-1000.0) < 1.0e-37 && exp(0.0) == 1.0
+}
+test "rotary products depend only on the distance, to the end of the context" { assert rotary_error() < 1.0e-6 }
+
+test "128K caches have the sizes promised" {
+    let c = Config.released()
+    let half = State.sizes(c, puli.kv.LONGEST, 32, .F16)
+    let coded = State.sizes(c, puli.kv.LONGEST, 32, .Q8)
+    // 13 layers of 131072 positions and 39 of 2048, times 2 heads, times a key and a value.
+    assert half.global == 13 * 131072 * 2 * 2 * 256 && half.local == 39 * 2048 * 2 * 2 * 256
+    assert coded.global == 13 * 131072 * 2 * 2 * 132 && coded.local == 39 * 2048 * 2 * 2 * 132
+    assert State.sizes(c, 4096, 32, .F16).local == half.local
+    assert State.sizes(c, 100, 32, .F16).local == 39 * 100 * 2 * 2 * 256
 }
 
-test "exp is accurate" { assert check_exp() }
-test "attention matches the f64 definition" { provide { std.tasks.PoolTasks } { assert check_attention() } }
 test "batching and the ring cache don't change the logits" { provide { std.tasks.PoolTasks } { assert cache_error()? < 1.0e-3 } }
 test "the fast backend matches the f64 one" { provide { std.tasks.PoolTasks } { assert backend_error()? < 0.1 } }
 

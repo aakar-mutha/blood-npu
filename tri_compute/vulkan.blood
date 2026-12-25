@@ -1,0 +1,1321 @@
+// A minimal Vulkan compute runtime over `vulkan-1.dll`. No SDK and no C shim: the loader is opened
+// with `LoadLibraryA`, and every entry point is called through its `vkGet*ProcAddr` pointer.
+// Struct layouts, enum values and signatures follow Khronos `vulkan_core.h`. Vulkan handles,
+// HMODULE and C pointers cross as `u64`.
+//
+// Memory is unified on Snapdragon X: every [[GpuBuffer]] is one allocation that the CPU and the GPU
+// both address, so nothing here ever stages or copies.
+namespace tri_compute.vulkan
+
+// ---- Constants ---------------------------------------------------------------------------------
+
+const VK_API_VERSION_1_3: u32 = 0x0040_3000
+const VK_NOT_READY: i32 = 1
+const VK_ERROR_INITIALIZATION_FAILED: i32 = -3
+const VK_ERROR_MEMORY_MAP_FAILED: i32 = -5
+const VK_ERROR_EXTENSION_NOT_PRESENT: i32 = -7
+const VK_ERROR_FEATURE_NOT_PRESENT: i32 = -8
+const VK_ERROR_INCOMPATIBLE_DRIVER: i32 = -9
+
+// VkStructureType
+const ST_APPLICATION_INFO: u32 = 0
+const ST_INSTANCE_CREATE_INFO: u32 = 1
+const ST_DEVICE_QUEUE_CREATE_INFO: u32 = 2
+const ST_DEVICE_CREATE_INFO: u32 = 3
+const ST_SUBMIT_INFO: u32 = 4
+const ST_MEMORY_ALLOCATE_INFO: u32 = 5
+const ST_FENCE_CREATE_INFO: u32 = 8
+const ST_QUERY_POOL_CREATE_INFO: u32 = 11
+const ST_BUFFER_CREATE_INFO: u32 = 12
+const ST_SHADER_MODULE_CREATE_INFO: u32 = 16
+const ST_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18
+const ST_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29
+const ST_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30
+const ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32
+const ST_DESCRIPTOR_POOL_CREATE_INFO: u32 = 33
+const ST_DESCRIPTOR_SET_ALLOCATE_INFO: u32 = 34
+const ST_WRITE_DESCRIPTOR_SET: u32 = 35
+const ST_COMMAND_POOL_CREATE_INFO: u32 = 39
+const ST_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40
+const ST_COMMAND_BUFFER_BEGIN_INFO: u32 = 42
+const ST_MEMORY_BARRIER: u32 = 46
+const ST_FEATURES_2: u32 = 1_000_059_000
+const ST_PROPERTIES_2: u32 = 1_000_059_001
+const ST_FLOAT16_INT8_FEATURES: u32 = 1_000_082_000
+const ST_EXTERNAL_MEMORY_BUFFER_CREATE_INFO: u32 = 1_000_072_000
+const ST_SUBGROUP_PROPERTIES: u32 = 1_000_094_000
+const ST_IMPORT_MEMORY_HOST_POINTER_INFO: u32 = 1_000_178_000
+const ST_MEMORY_HOST_POINTER_PROPERTIES: u32 = 1_000_178_001
+const ST_EXTERNAL_MEMORY_HOST_PROPERTIES: u32 = 1_000_178_002
+const ST_DRIVER_PROPERTIES: u32 = 1_000_196_000
+const ST_SUBGROUP_SIZE_CONTROL_PROPERTIES: u32 = 1_000_225_000
+const ST_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1_000_225_001
+const ST_SUBGROUP_SIZE_CONTROL_FEATURES: u32 = 1_000_225_002
+
+pub const QUEUE_GRAPHICS: u32 = 1
+pub const QUEUE_COMPUTE: u32 = 2
+
+pub const MEMORY_DEVICE_LOCAL: u32 = 1
+pub const MEMORY_HOST_VISIBLE: u32 = 2
+pub const MEMORY_HOST_COHERENT: u32 = 4
+pub const MEMORY_HOST_CACHED: u32 = 8
+/// Memory the CPU and GPU share without flushes: what every buffer here must have.
+pub const MEMORY_UMA: u32 = 7
+const MEMORY_SHARED: u32 = 6
+
+const SUBGROUP_FEATURE_ARITHMETIC: u32 = 4
+const DRIVER_ID_QUALCOMM: u32 = 8
+const DESCRIPTOR_STORAGE_BUFFER: u32 = 7
+const STAGE_COMPUTE: u32 = 0x20
+const BIND_POINT_COMPUTE: u32 = 1
+const BUFFER_USAGE_STORAGE: u32 = 0x20
+const HANDLE_TYPE_HOST_ALLOCATION: u32 = 0x80
+const SHADER_STAGE_REQUIRE_FULL_SUBGROUPS: u32 = 2
+const COMMAND_POOL_RESET_COMMAND_BUFFER: u32 = 2
+const PIPELINE_STAGE_TOP: u32 = 0x1
+const PIPELINE_STAGE_COMPUTE: u32 = 0x800
+const PIPELINE_STAGE_BOTTOM: u32 = 0x2000
+const PIPELINE_STAGE_HOST: u32 = 0x4000
+const ACCESS_SHADER_READ: u32 = 0x20
+const ACCESS_SHADER_WRITE: u32 = 0x40
+const ACCESS_HOST_READ: u32 = 0x2000
+const QUERY_TYPE_TIMESTAMP: u32 = 2
+const QUERY_RESULT_64_WAIT: u32 = 3
+const WHOLE_SIZE: u64 = 0xffff_ffff_ffff_ffff
+
+const EXTERNAL_MEMORY_HOST: str = "VK_EXT_external_memory_host"
+
+/// Dispatches across every recorded [[Program]], and the storage buffers they bind.
+const MAX_SETS: u32 = 16384
+const MAX_DESCRIPTORS: u32 = 98304
+
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 0x04
+
+// Byte offsets into output structs too large to be worth declaring.
+const PROPERTIES_2_SIZE: u64 = 840
+const PROPS_API_VERSION: u64 = 16
+const PROPS_DRIVER_VERSION: u64 = 20
+const PROPS_VENDOR_ID: u64 = 24
+const PROPS_DEVICE_NAME: u64 = 36
+/// `properties.limits`: 16 for the header, 296 inside `VkPhysicalDeviceProperties`.
+const PROPS_LIMITS: u64 = 312
+const LIMIT_STORAGE_RANGE: u64 = 28
+const LIMIT_SHARED_MEMORY: u64 = 216
+const LIMIT_INVOCATIONS: u64 = 232
+const LIMIT_STORAGE_ALIGNMENT: u64 = 328
+const LIMIT_TIMESTAMP_PERIOD: u64 = 424
+const DRIVER_PROPERTIES_SIZE: u64 = 536
+const DRIVER_ID: u64 = 16
+const DRIVER_INFO: u64 = 276
+const MEMORY_PROPERTIES_SIZE: u64 = 520
+const MEMORY_TYPES: u64 = 4
+const MEMORY_HEAP_COUNT: u64 = 260
+const MEMORY_HEAPS: u64 = 264
+const QUEUE_FAMILY_SIZE: u64 = 24
+const EXTENSION_SIZE: u64 = 260
+const FEATURES_2_SIZE: u64 = 240
+
+// ---- C structs ---------------------------------------------------------------------------------
+
+@repr(C) @derive(Copy)
+struct ApplicationInfo {
+    ty: u32 = ST_APPLICATION_INFO
+    next: u64 = 0
+    name: u64 = 0
+    version: u32 = 0
+    engine: u64 = 0
+    engine_version: u32 = 0
+    api_version: u32 = VK_API_VERSION_1_3
+}
+
+@repr(C) @derive(Copy)
+struct InstanceCreateInfo {
+    ty: u32 = ST_INSTANCE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    app: u64
+    layer_count: u32 = 0
+    layers: u64 = 0
+    extension_count: u32 = 0
+    extensions: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct DeviceQueueCreateInfo {
+    ty: u32 = ST_DEVICE_QUEUE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    family: u32
+    count: u32 = 1
+    priorities: u64
+}
+
+@repr(C) @derive(Copy)
+struct DeviceCreateInfo {
+    ty: u32 = ST_DEVICE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    queue_count: u32 = 1
+    queues: u64
+    layer_count: u32 = 0
+    layers: u64 = 0
+    extension_count: u32 = 0
+    extensions: u64 = 0
+    features: u64 = 0
+}
+
+/// `VkPhysicalDeviceSubgroupSizeControlFeatures`
+@repr(C) @derive(Copy)
+struct SubgroupSizeControlFeatures {
+    ty: u32 = ST_SUBGROUP_SIZE_CONTROL_FEATURES
+    next: u64 = 0
+    size_control: u32 = 0
+    full_subgroups: u32 = 0
+}
+
+/// `VkPhysicalDeviceShaderFloat16Int8Features`
+@repr(C) @derive(Copy)
+struct Float16Int8Features {
+    ty: u32 = ST_FLOAT16_INT8_FEATURES
+    next: u64 = 0
+    float16: u32 = 0
+    int8: u32 = 0
+}
+
+/// `VkPhysicalDeviceSubgroupSizeControlProperties`
+@repr(C) @derive(Copy)
+struct SubgroupSizeControlProperties {
+    ty: u32 = ST_SUBGROUP_SIZE_CONTROL_PROPERTIES
+    next: u64 = 0
+    min: u32 = 0
+    max: u32 = 0
+    max_per_workgroup: u32 = 0
+    required_size_stages: u32 = 0
+}
+
+/// `VkPhysicalDeviceSubgroupProperties`
+@repr(C) @derive(Copy)
+struct SubgroupProperties {
+    ty: u32 = ST_SUBGROUP_PROPERTIES
+    next: u64 = 0
+    size: u32 = 0
+    stages: u32 = 0
+    operations: u32 = 0
+    quad_in_all_stages: u32 = 0
+}
+
+/// `VkPhysicalDeviceExternalMemoryHostPropertiesEXT`
+@repr(C) @derive(Copy)
+struct ExternalMemoryHostProperties {
+    ty: u32 = ST_EXTERNAL_MEMORY_HOST_PROPERTIES
+    next: u64 = 0
+    min_alignment: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct BufferCreateInfo {
+    ty: u32 = ST_BUFFER_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    size: u64
+    usage: u32 = BUFFER_USAGE_STORAGE
+    sharing: u32 = 0
+    family_count: u32 = 0
+    families: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct ExternalMemoryBufferCreateInfo {
+    ty: u32 = ST_EXTERNAL_MEMORY_BUFFER_CREATE_INFO
+    next: u64 = 0
+    handle_types: u32 = HANDLE_TYPE_HOST_ALLOCATION
+}
+
+@repr(C) @derive(Copy)
+struct MemoryRequirements {
+    size: u64 = 0
+    alignment: u64 = 0
+    type_bits: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct MemoryAllocateInfo {
+    ty: u32 = ST_MEMORY_ALLOCATE_INFO
+    next: u64 = 0
+    size: u64
+    type_index: u32
+}
+
+@repr(C) @derive(Copy)
+struct ImportMemoryHostPointerInfo {
+    ty: u32 = ST_IMPORT_MEMORY_HOST_POINTER_INFO
+    next: u64 = 0
+    handle_type: u32 = HANDLE_TYPE_HOST_ALLOCATION
+    pointer: u64
+}
+
+@repr(C) @derive(Copy)
+struct MemoryHostPointerProperties {
+    ty: u32 = ST_MEMORY_HOST_POINTER_PROPERTIES
+    next: u64 = 0
+    type_bits: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct ShaderModuleCreateInfo {
+    ty: u32 = ST_SHADER_MODULE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    code_bytes: u64
+    code: u64
+}
+
+@repr(C) @derive(Copy)
+struct DescriptorSetLayoutBinding {
+    binding: u32
+    ty: u32 = DESCRIPTOR_STORAGE_BUFFER
+    count: u32 = 1
+    stages: u32 = STAGE_COMPUTE
+    samplers: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct DescriptorSetLayoutCreateInfo {
+    ty: u32 = ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    count: u32
+    bindings: u64
+}
+
+@repr(C) @derive(Copy)
+struct PushConstantRange {
+    stages: u32 = STAGE_COMPUTE
+    offset: u32 = 0
+    size: u32
+}
+
+@repr(C) @derive(Copy)
+struct PipelineLayoutCreateInfo {
+    ty: u32 = ST_PIPELINE_LAYOUT_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    set_count: u32 = 1
+    sets: u64
+    range_count: u32 = 1
+    ranges: u64
+}
+
+@repr(C) @derive(Copy)
+struct RequiredSubgroupSizeCreateInfo {
+    ty: u32 = ST_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+    next: u64 = 0
+    size: u32
+}
+
+@repr(C) @derive(Copy)
+struct PipelineShaderStageCreateInfo {
+    ty: u32 = ST_PIPELINE_SHADER_STAGE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    stage: u32 = STAGE_COMPUTE
+    module: u64
+    name: u64
+    specialization: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct ComputePipelineCreateInfo {
+    ty: u32 = ST_COMPUTE_PIPELINE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    stage: PipelineShaderStageCreateInfo
+    layout: u64
+    base: u64 = 0
+    base_index: i32 = -1
+}
+
+@repr(C) @derive(Copy)
+struct DescriptorPoolSize {
+    ty: u32 = DESCRIPTOR_STORAGE_BUFFER
+    count: u32 = MAX_DESCRIPTORS
+}
+
+@repr(C) @derive(Copy)
+struct DescriptorPoolCreateInfo {
+    ty: u32 = ST_DESCRIPTOR_POOL_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    max_sets: u32 = MAX_SETS
+    size_count: u32 = 1
+    sizes: u64
+}
+
+@repr(C) @derive(Copy)
+struct DescriptorSetAllocateInfo {
+    ty: u32 = ST_DESCRIPTOR_SET_ALLOCATE_INFO
+    next: u64 = 0
+    pool: u64
+    count: u32 = 1
+    layouts: u64
+}
+
+@repr(C) @derive(Copy)
+struct DescriptorBufferInfo {
+    buffer: u64
+    offset: u64
+    range: u64
+}
+
+@repr(C) @derive(Copy)
+struct WriteDescriptorSet {
+    ty: u32 = ST_WRITE_DESCRIPTOR_SET
+    next: u64 = 0
+    set: u64
+    binding: u32
+    element: u32 = 0
+    count: u32 = 1
+    kind: u32 = DESCRIPTOR_STORAGE_BUFFER
+    images: u64 = 0
+    buffers: u64
+    texel_views: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct CommandPoolCreateInfo {
+    ty: u32 = ST_COMMAND_POOL_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = COMMAND_POOL_RESET_COMMAND_BUFFER
+    family: u32
+}
+
+@repr(C) @derive(Copy)
+struct CommandBufferAllocateInfo {
+    ty: u32 = ST_COMMAND_BUFFER_ALLOCATE_INFO
+    next: u64 = 0
+    pool: u64
+    level: u32 = 0
+    count: u32 = 1
+}
+
+@repr(C) @derive(Copy)
+struct CommandBufferBeginInfo {
+    ty: u32 = ST_COMMAND_BUFFER_BEGIN_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    inheritance: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct MemoryBarrier {
+    ty: u32 = ST_MEMORY_BARRIER
+    next: u64 = 0
+    src: u32
+    dst: u32
+}
+
+@repr(C) @derive(Copy)
+struct SubmitInfo {
+    ty: u32 = ST_SUBMIT_INFO
+    next: u64 = 0
+    wait_count: u32 = 0
+    waits: u64 = 0
+    wait_stages: u64 = 0
+    command_count: u32 = 1
+    commands: u64
+    signal_count: u32 = 0
+    signals: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+struct FenceCreateInfo {
+    ty: u32 = ST_FENCE_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+struct QueryPoolCreateInfo {
+    ty: u32 = ST_QUERY_POOL_CREATE_INFO
+    next: u64 = 0
+    flags: u32 = 0
+    kind: u32 = QUERY_TYPE_TIMESTAMP
+    count: u32 = 2
+    statistics: u32 = 0
+}
+
+// ---- Foreign calls -----------------------------------------------------------------------------
+
+pub shareable extern service Win32 {
+    fn load_library_a(path: std.ffi.CStr) -> u64 = "LoadLibraryA";
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn free_library(module: u64) -> i32 = "FreeLibrary";
+    fn get_last_error() -> u32 = "GetLastError";
+    fn copy_to(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory";
+    fn virtual_alloc(addr: u64, size: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc";
+    fn virtual_free(addr: u64, size: u64, kind: u32) -> i32 = "VirtualFree";
+    fn query_performance_counter(mut count: i64) -> i32 = "QueryPerformanceCounter";
+    fn query_performance_frequency(mut hz: i64) -> i32 = "QueryPerformanceFrequency";
+}
+
+/// The Vulkan entry points in use. The first argument is the function's address; the rest is the C
+/// signature. `p_*` are addresses of C structs, and allocator callbacks are always null (0).
+pub shareable extern service Vk {
+    @indirect
+    fn get_proc_addr(fp: u64, object: u64, name: std.ffi.CStr) -> u64;
+    @indirect
+    fn create_instance(fp: u64, p_info: u64, callbacks: u64, mut instance: u64) -> i32;
+    @indirect
+    fn enumerate(fp: u64, object: u64, mut count: u32, p_out: u64) -> i32;
+    @indirect
+    fn enumerate_extensions(fp: u64, physical: u64, layer: u64, mut count: u32, p_out: u64) -> i32;
+    @indirect
+    fn query(fp: u64, object: u64, p_out: u64);
+    @indirect
+    fn query_families(fp: u64, physical: u64, mut count: u32, p_out: u64);
+    @indirect
+    fn get_device_queue(fp: u64, device: u64, family: u32, index: u32, mut queue: u64);
+
+    /// Every `vkCreate*(parent, pCreateInfo, pAllocator, pHandle)`, and `vkAllocateMemory`.
+    @indirect
+    fn create(fp: u64, parent: u64, p_info: u64, callbacks: u64, mut handle: u64) -> i32;
+    /// Every `vkDestroy*(parent, handle, pAllocator)`, and `vkFreeMemory`.
+    @indirect
+    fn destroy(fp: u64, parent: u64, handle: u64, callbacks: u64);
+    /// `vkDestroyInstance`, `vkDestroyDevice`.
+    @indirect
+    fn destroy_root(fp: u64, object: u64, callbacks: u64);
+    /// `vkAllocateCommandBuffers`, `vkAllocateDescriptorSets`.
+    @indirect
+    fn allocate(fp: u64, device: u64, p_info: u64, mut handle: u64) -> i32;
+
+    @indirect
+    fn get_buffer_memory_requirements(fp: u64, device: u64, buffer: u64, mut out: MemoryRequirements);
+    @indirect
+    fn bind_buffer_memory(fp: u64, device: u64, buffer: u64, memory: u64, offset: u64) -> i32;
+    @indirect
+    fn map_memory(fp: u64, device: u64, memory: u64, offset: u64, size: u64, flags: u32, mut addr: u64) -> i32;
+    @indirect
+    fn get_memory_host_pointer_properties(fp: u64, device: u64, handle_type: u32, pointer: u64, mut out: MemoryHostPointerProperties) -> i32;
+    @indirect
+    fn create_compute_pipelines(fp: u64, device: u64, cache: u64, count: u32, p_infos: u64, callbacks: u64, mut pipeline: u64) -> i32;
+    @indirect
+    fn update_descriptor_sets(fp: u64, device: u64, writes: u32, p_writes: u64, copies: u32, p_copies: u64);
+
+    @indirect
+    fn begin_command_buffer(fp: u64, cmd: u64, p_info: u64) -> i32;
+    @indirect
+    fn end_command_buffer(fp: u64, cmd: u64) -> i32;
+    @indirect
+    fn cmd_bind_pipeline(fp: u64, cmd: u64, point: u32, pipeline: u64);
+    @indirect
+    fn cmd_bind_descriptor_sets(fp: u64, cmd: u64, point: u32, layout: u64, first: u32, count: u32, p_sets: u64, dynamic_count: u32, p_dynamic: u64);
+    @indirect
+    fn cmd_push_constants(fp: u64, cmd: u64, layout: u64, stages: u32, offset: u32, size: u32, @ptr values: [u32]);
+    @indirect
+    fn cmd_dispatch(fp: u64, cmd: u64, x: u32, y: u32, z: u32);
+    @indirect
+    fn cmd_pipeline_barrier(fp: u64, cmd: u64, src: u32, dst: u32, flags: u32, count: u32, p_barriers: u64, buffer_count: u32, p_buffers: u64, image_count: u32, p_images: u64);
+    @indirect
+    fn cmd_reset_query_pool(fp: u64, cmd: u64, pool: u64, first: u32, count: u32);
+    @indirect
+    fn cmd_write_timestamp(fp: u64, cmd: u64, stage: u32, pool: u64, query: u32);
+
+    @indirect
+    fn queue_submit(fp: u64, queue: u64, count: u32, p_submits: u64, fence: u64) -> i32;
+    @indirect
+    fn device_wait_idle(fp: u64, device: u64) -> i32;
+    @indirect
+    fn wait_for_fences(fp: u64, device: u64, count: u32, p_fences: u64, all: u32, timeout_ns: u64) -> i32;
+    @indirect
+    fn reset_fences(fp: u64, device: u64, count: u32, p_fences: u64) -> i32;
+    @indirect
+    fn get_fence_status(fp: u64, device: u64, fence: u64) -> i32;
+    @indirect
+    fn get_query_pool_results(fp: u64, device: u64, pool: u64, first: u32, count: u32, bytes: u64, p_out: u64, stride: u64, flags: u32) -> i32;
+}
+
+/// A failed call: its name, and the `VkResult` or Win32 code it gave.
+@derive(Show)
+pub struct Error {
+    pub op: str
+    pub code: i32
+}
+
+priv fn check(op: str, rc: i32) fails { Error } {
+    if rc < 0 { fail Error { op: op.clone(), code: rc } }
+}
+
+pub fn last_error(op: str) -> Error needs { Win32 } {
+    let code = Win32.get_last_error().to_i32()
+    Error { op: op.clone(), code }
+}
+
+// ---- Host memory -------------------------------------------------------------------------------
+
+/// `bytes` of zeroed, committed pages, 64 KiB aligned: fit for [[GpuContext.import_host]].
+pub fn alloc_pages(bytes: u64) -> u64 needs { Win32 } fails { Error } {
+    let addr = Win32.virtual_alloc(0, bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if addr == 0 { fail last_error("VirtualAlloc") }
+    addr
+}
+
+pub fn free_pages(addr: u64) needs { Win32 } { let _ = Win32.virtual_free(addr, 0, MEM_RELEASE) }
+
+/// Bump allocator over a context's scratch pages, for the C structs of one call.
+priv struct Scratch {
+    at: u64
+    end: u64
+}
+
+const SCRATCH_BYTES: u64 = 256 * 1024
+
+priv fn Scratch.take(mut s: Scratch, bytes: u64) -> u64
+    requires bytes <= SCRATCH_BYTES
+{
+    let at = (s.at + 15) & ~15u64
+    // A call's structs have fixed sizes and counts, so running out is a bug here, not in the caller.
+    assert at + bytes <= s.end
+    s.at = at + bytes
+    at
+}
+
+/// Zeroed space, for output structs; scratch pages are reused.
+priv fn Scratch.zeroed(mut s: Scratch, bytes: u64) -> u64 needs { std.Unsafe } {
+    let at = s.take(bytes)
+    let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(at)
+    for i in 0..bytes { p.write_at(i, 0) }
+    at
+}
+
+/// Stores `value` and returns its address.
+priv fn Scratch.put<T: std.Copy>(mut s: Scratch, value: T) -> u64 needs { std.Unsafe } {
+    let at = s.take(std.mem.size_of<T>())
+    let p: std.ffi.MutPtr<T> = std.ffi.MutPtr.from_raw(at)
+    p.write(value.clone())
+    at
+}
+
+/// Stores `values` back to back and returns the first one's address.
+priv fn Scratch.put_all<T: std.Copy>(mut s: Scratch, values: [T]) -> u64 needs { std.Unsafe } {
+    let at = s.take(std.mem.size_of<T>() * values.len())
+    let p: std.ffi.MutPtr<T> = std.ffi.MutPtr.from_raw(at)
+    for i in 0..values.len() { p.write_at(i, values[i].clone()) }
+    at
+}
+
+priv fn Scratch.put_cstr(mut s: Scratch, text: str) -> u64 needs { std.Unsafe } {
+    let at = s.take(text.len() + 1)
+    let p: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(at)
+    for i in 0..text.len() { p.write_at(i, text.byte(i)) }
+    p.write_at(text.len(), 0)
+    at
+}
+
+priv fn read_as<T: std.Copy>(addr: u64) -> T needs { std.Unsafe } {
+    let p: std.ffi.Ptr<T> = std.ffi.Ptr.from_raw(addr)
+    p.read()
+}
+
+/// The NUL-terminated text at `addr`, reading at most `max` bytes.
+pub fn read_cstr(addr: u64, max: u64) -> str needs { std.Unsafe } {
+    let p: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(addr)
+    let text = std.bytes.Bytes.new()
+    for i in 0..max {
+        let c = p.read_at(i)
+        if c == 0 { break }
+        text.push_byte(c)
+    }
+    text.into_str_lossy()
+}
+
+// ---- What the device reports -------------------------------------------------------------------
+
+@derive(Copy)
+pub struct MemoryType {
+    pub flags: u32
+    pub heap: u32
+}
+
+@derive(Copy)
+pub struct MemoryHeap {
+    pub bytes: u64
+    pub device_local: bool
+}
+
+@derive(Copy)
+pub struct QueueFamily {
+    pub flags: u32
+    pub count: u32
+}
+
+pub struct DeviceInfo {
+    pub name: str
+    pub driver: str
+    pub driver_id: u32
+    /// `VK_MAKE_API_VERSION`: major in bits 22-28, minor in 12-21, patch in 0-11.
+    pub api_version: u32
+    pub vendor_id: u32
+    pub subgroup_size: u32
+    pub subgroup_arithmetic: bool
+    pub min_subgroup_size: u32
+    pub max_subgroup_size: u32
+    /// A pipeline may fix its subgroup size and demand full subgroups.
+    pub subgroup_pinning: bool
+    /// Shaders may do arithmetic on 16-bit floats (`shaderFloat16`).
+    pub float16: bool
+    pub heaps: Vec<MemoryHeap>
+    pub types: Vec<MemoryType>
+    pub families: Vec<QueueFamily>
+    pub extensions: u64
+    /// `VK_EXT_external_memory_host` is available.
+    pub host_import: bool
+    /// Alignment of an imported pointer and of its length; 0 without `host_import`.
+    pub host_import_alignment: u64
+    pub max_storage_range: u32
+    pub storage_alignment: u64
+    pub max_shared_memory: u32
+    pub max_invocations: u32
+    /// Nanoseconds per timestamp tick.
+    pub timestamp_period: f32
+}
+
+pub fn DeviceInfo.is_qualcomm(d: DeviceInfo) -> bool { d.driver_id == DRIVER_ID_QUALCOMM }
+
+/// The first memory type in `allowed` (a bit mask) holding every flag in `flags`.
+pub fn DeviceInfo.find_type(d: DeviceInfo, allowed: u32, flags: u32) -> Option<u32> {
+    for i in 0..d.types.len() {
+        if (allowed >> i.to_u32()) & 1 == 1 && d.types[i].flags & flags == flags { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// The best shared type: CPU-cached if there is one, since CPU reads of uncached memory crawl.
+priv fn DeviceInfo.shared_type(d: DeviceInfo, allowed: u32) -> Option<u32> {
+    for flags in [MEMORY_UMA | MEMORY_HOST_CACHED, MEMORY_UMA, MEMORY_SHARED] {
+        if d.find_type(allowed, flags) is .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+// ---- Instance ----------------------------------------------------------------------------------
+
+/// The loaded library and one instance. `linear`: end it with [[Instance.close]].
+pub linear struct Instance {
+    priv module: u64
+    priv get_proc: u64
+    priv handle: u64
+    priv scratch: u64
+    priv destroy: u64
+}
+
+pub fn Instance.open() -> Instance needs { Win32, Vk, std.Unsafe } fails { Error } {
+    let module = Win32.load_library_a(c"C:\\Windows\\System32\\vulkan-1.dll")
+    if module == 0 { fail last_error("LoadLibraryA(vulkan-1.dll)") }
+    let get_proc = Win32.get_proc_address(module, c"vkGetInstanceProcAddr")
+    if get_proc == 0 { fail last_error("GetProcAddress(vkGetInstanceProcAddr)") }
+    let scratch = alloc_pages(SCRATCH_BYTES)?
+    errdefer free_pages(scratch)
+    let s = Scratch { at: scratch, end: scratch + SCRATCH_BYTES }
+    let name = s.put_cstr("tri_compute")
+    let app = s.put(ApplicationInfo { name, engine: name })
+    let info = s.put(InstanceCreateInfo { app })
+    let handle: u64 = 0
+    check("vkCreateInstance", Vk.create_instance(resolve(get_proc, 0, c"vkCreateInstance")?, info, 0, mut handle))?
+    let destroy = resolve(get_proc, handle, c"vkDestroyInstance")?
+    Instance { module, get_proc, handle, scratch, destroy }
+}
+
+pub fn Instance.close(move i: Instance) needs { Win32, Vk } {
+    let Instance { module, handle, scratch, destroy, .. } = i
+    Vk.destroy_root(destroy, handle, 0)
+    free_pages(scratch)
+    let _ = Win32.free_library(module)
+}
+
+priv fn resolve(get_proc: u64, object: u64, name: std.ffi.CStr) -> u64 needs { Vk } fails { Error } {
+    let addr = Vk.get_proc_addr(get_proc, object, name)
+    if addr == 0 { fail Error { op: "resolve ${name.to_str() ?? "?"}", code: VK_ERROR_INCOMPATIBLE_DRIVER } }
+    addr
+}
+
+priv fn Instance.symbol(i: Instance, name: std.ffi.CStr) -> u64 needs { Vk } fails { Error } { resolve(i.get_proc, i.handle, name)? }
+
+priv fn Instance.scratch(i: Instance) -> Scratch { Scratch { at: i.scratch, end: i.scratch + SCRATCH_BYTES } }
+
+/// Handles of every physical device, for [[Instance.describe]] and [[GpuContext.open]].
+pub fn Instance.devices(i: Instance) -> Vec<u64> needs { Vk, std.Unsafe } fails { Error } {
+    let f = i.symbol(c"vkEnumeratePhysicalDevices")?
+    let s = i.scratch()
+    let count: u32 = 64
+    let list = s.zeroed(64 * 8)
+    check("vkEnumeratePhysicalDevices", Vk.enumerate(f, i.handle, mut count, list))?
+    [read_as<u64>(list + n * 8) for n in 0..count.to_u64()]
+}
+
+pub fn Instance.describe(i: Instance, physical: u64) -> DeviceInfo needs { Vk, std.Unsafe } fails { Error } {
+    let (extensions, host_import) = i.extensions(physical)?
+    let s = i.scratch()
+    let sizes = s.put(SubgroupSizeControlProperties {})
+    let subgroup = s.put(SubgroupProperties { next: sizes })
+    let driver = s.zeroed(DRIVER_PROPERTIES_SIZE)
+    write_header(driver, ST_DRIVER_PROPERTIES, subgroup)
+    // Chaining a struct of an extension the device lacks is not allowed.
+    let import_props = s.put(ExternalMemoryHostProperties { next: driver })
+    let props = s.zeroed(PROPERTIES_2_SIZE)
+    write_header(props, ST_PROPERTIES_2, if host_import { import_props } else { driver })
+    Vk.query(i.symbol(c"vkGetPhysicalDeviceProperties2")?, physical, props)
+    let half = s.put(Float16Int8Features {})
+    let features = s.put(SubgroupSizeControlFeatures { next: half })
+    let features_2 = s.zeroed(FEATURES_2_SIZE)
+    write_header(features_2, ST_FEATURES_2, features)
+    Vk.query(i.symbol(c"vkGetPhysicalDeviceFeatures2")?, physical, features_2)
+
+    let sub: SubgroupProperties = read_as(subgroup)
+    let control: SubgroupSizeControlProperties = read_as(sizes)
+    let pin: SubgroupSizeControlFeatures = read_as(features)
+    let small: Float16Int8Features = read_as(half)
+    let import: ExternalMemoryHostProperties = read_as(import_props)
+    let (heaps, types) = i.memory(physical, mut s)?
+    let limits = props + PROPS_LIMITS
+    DeviceInfo {
+        name: read_cstr(props + PROPS_DEVICE_NAME, 256)
+        driver: read_cstr(driver + DRIVER_INFO, 256)
+        driver_id: read_as(driver + DRIVER_ID)
+        api_version: read_as(props + PROPS_API_VERSION)
+        vendor_id: read_as(props + PROPS_VENDOR_ID)
+        subgroup_size: sub.size
+        subgroup_arithmetic: sub.stages & STAGE_COMPUTE != 0 && sub.operations & SUBGROUP_FEATURE_ARITHMETIC != 0
+        min_subgroup_size: control.min
+        max_subgroup_size: control.max
+        subgroup_pinning: pin.size_control != 0 && pin.full_subgroups != 0 && control.required_size_stages & STAGE_COMPUTE != 0
+        float16: small.float16 != 0
+        heaps
+        types
+        families: i.families(physical, mut s)?
+        extensions
+        host_import
+        host_import_alignment: import.min_alignment
+        max_storage_range: read_as(limits + LIMIT_STORAGE_RANGE)
+        storage_alignment: read_as(limits + LIMIT_STORAGE_ALIGNMENT)
+        max_shared_memory: read_as(limits + LIMIT_SHARED_MEMORY)
+        max_invocations: read_as(limits + LIMIT_INVOCATIONS)
+        timestamp_period: read_as(limits + LIMIT_TIMESTAMP_PERIOD)
+    }
+}
+
+/// Fills in `sType` and `pNext` of the struct at `addr`.
+priv fn write_header(addr: u64, ty: u32, next: u64) needs { std.Unsafe } {
+    let t: std.ffi.MutPtr<u32> = std.ffi.MutPtr.from_raw(addr)
+    t.write(ty)
+    let n: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(addr + 8)
+    n.write(next)
+}
+
+/// How many device extensions there are, and whether host-pointer import is one of them.
+priv fn Instance.extensions(i: Instance, physical: u64) -> (u64, bool) needs { Vk, std.Unsafe } fails { Error } {
+    let f = i.symbol(c"vkEnumerateDeviceExtensionProperties")?
+    let s = i.scratch()
+    let count: u32 = 0
+    check("vkEnumerateDeviceExtensionProperties", Vk.enumerate_extensions(f, physical, 0, mut count, 0))?
+    // The scratch holds 1000 of them; a longer list comes back cut short, which is not an error.
+    if count > 1000 { count = 1000 }
+    let list = s.zeroed(count.to_u64() * EXTENSION_SIZE)
+    check("vkEnumerateDeviceExtensionProperties", Vk.enumerate_extensions(f, physical, 0, mut count, list))?
+    let found = false
+    for n in 0..count.to_u64() {
+        if read_cstr(list + n * EXTENSION_SIZE, 256) == EXTERNAL_MEMORY_HOST { found = true }
+    }
+    (count.to_u64(), found)
+}
+
+priv fn Instance.memory(i: Instance, physical: u64, mut s: Scratch) -> (Vec<MemoryHeap>, Vec<MemoryType>) needs { Vk, std.Unsafe } fails { Error } {
+    let props = s.zeroed(MEMORY_PROPERTIES_SIZE)
+    Vk.query(i.symbol(c"vkGetPhysicalDeviceMemoryProperties")?, physical, props)
+    let types: Vec<MemoryType> = []
+    for n in 0..read_as<u32>(props).to_u64() {
+        let at = props + MEMORY_TYPES + n * 8
+        types.push(MemoryType { flags: read_as(at), heap: read_as(at + 4) })
+    }
+    let heaps: Vec<MemoryHeap> = []
+    for n in 0..read_as<u32>(props + MEMORY_HEAP_COUNT).to_u64() {
+        let at = props + MEMORY_HEAPS + n * 16
+        heaps.push(MemoryHeap { bytes: read_as(at), device_local: read_as<u32>(at + 8) & 1 == 1 })
+    }
+    (heaps, types)
+}
+
+priv fn Instance.families(i: Instance, physical: u64, mut s: Scratch) -> Vec<QueueFamily> needs { Vk, std.Unsafe } fails { Error } {
+    let count: u32 = 32
+    let list = s.zeroed(32 * QUEUE_FAMILY_SIZE)
+    Vk.query_families(i.symbol(c"vkGetPhysicalDeviceQueueFamilyProperties")?, physical, mut count, list)
+    [QueueFamily { flags: read_as(list + n * QUEUE_FAMILY_SIZE), count: read_as(list + n * QUEUE_FAMILY_SIZE + 4) } for n in 0..count.to_u64()]
+}
+
+// ---- Context -----------------------------------------------------------------------------------
+
+/// Device-level entry points, resolved past the loader's trampolines.
+priv struct Calls {
+    destroy_device: u64
+    device_wait_idle: u64
+    create_buffer: u64
+    destroy_buffer: u64
+    buffer_requirements: u64
+    allocate_memory: u64
+    free_memory: u64
+    bind_buffer_memory: u64
+    map_memory: u64
+    /// 0 when the device cannot import host pointers.
+    host_pointer_properties: u64
+    create_shader_module: u64
+    destroy_shader_module: u64
+    create_set_layout: u64
+    destroy_set_layout: u64
+    create_pipeline_layout: u64
+    destroy_pipeline_layout: u64
+    create_compute_pipelines: u64
+    destroy_pipeline: u64
+    create_descriptor_pool: u64
+    destroy_descriptor_pool: u64
+    allocate_sets: u64
+    update_sets: u64
+    create_command_pool: u64
+    destroy_command_pool: u64
+    allocate_command_buffers: u64
+    begin_command_buffer: u64
+    end_command_buffer: u64
+    bind_pipeline: u64
+    bind_sets: u64
+    push_constants: u64
+    dispatch: u64
+    pipeline_barrier: u64
+    reset_query_pool: u64
+    write_timestamp: u64
+    create_query_pool: u64
+    destroy_query_pool: u64
+    query_results: u64
+    create_fence: u64
+    destroy_fence: u64
+    reset_fences: u64
+    wait_for_fences: u64
+    fence_status: u64
+    queue_submit: u64
+}
+
+/// A device with one compute queue, its command and descriptor pools and what submitting needs. `linear`: end
+/// it with [[GpuContext.close]] once its buffers and pipelines are gone.
+pub linear struct GpuContext {
+    pub info: DeviceInfo
+    pub family: u32
+    priv device: u64
+    priv queue: u64
+    priv command_pool: u64
+    priv descriptor_pool: u64
+    priv query_pool: u64
+    priv fence: u64
+    priv scratch: u64
+    priv vk: Calls
+}
+
+/// Opens the device `physical` on its first compute-capable queue family.
+pub fn GpuContext.open(i: Instance, physical: u64) -> GpuContext needs { Win32, Vk, std.Unsafe } fails { Error } {
+    let info = i.describe(physical)?
+    let family: u32 = 0
+    while family.to_u64() < info.families.len() && info.families[family.to_u64()].flags & QUEUE_COMPUTE == 0 { family += 1 }
+    if family.to_u64() == info.families.len() { fail Error { op: "find a compute queue", code: VK_ERROR_FEATURE_NOT_PRESENT } }
+
+    let s = i.scratch()
+    let one: f32 = 1.0
+    let queues = s.put(DeviceQueueCreateInfo { family, priorities: s.put(one) })
+    let import_name = s.put_cstr(EXTERNAL_MEMORY_HOST)
+    let names = s.put(import_name)
+    let half = if info.float16 { s.put(Float16Int8Features { float16: 1 }) } else { 0 }
+    let pinning = s.put(SubgroupSizeControlFeatures { next: half, size_control: 1, full_subgroups: 1 })
+    let wanted = s.put(DeviceCreateInfo {
+        next: if info.subgroup_pinning { pinning } else { half }
+        queues
+        extension_count: if info.host_import { 1 } else { 0 }
+        extensions: names
+    })
+    let device: u64 = 0
+    check("vkCreateDevice", Vk.create(i.symbol(c"vkCreateDevice")?, physical, wanted, 0, mut device))?
+    let destroy_device = i.symbol(c"vkDestroyDevice")?
+    // Destroying a device also frees its queue and leaves nothing of ours behind on failure.
+    errdefer Vk.destroy_root(destroy_device, device, 0)
+    let vk = resolve_calls(i.symbol(c"vkGetDeviceProcAddr")?, device, info.host_import)?
+
+    let queue: u64 = 0
+    Vk.get_device_queue(resolve(i.symbol(c"vkGetDeviceProcAddr")?, device, c"vkGetDeviceQueue")?, device, family, 0, mut queue)
+    let command_pool = create(vk.create_command_pool, "vkCreateCommandPool", device, s.put(CommandPoolCreateInfo { family }))?
+    let sizes = s.put(DescriptorPoolSize {})
+    let descriptor_pool = create(vk.create_descriptor_pool, "vkCreateDescriptorPool", device, s.put(DescriptorPoolCreateInfo { sizes }))?
+    let query_pool = create(vk.create_query_pool, "vkCreateQueryPool", device, s.put(QueryPoolCreateInfo {}))?
+    let fence = create(vk.create_fence, "vkCreateFence", device, s.put(FenceCreateInfo {}))?
+    let scratch = alloc_pages(SCRATCH_BYTES)?
+    GpuContext { info, family, device, queue, command_pool, descriptor_pool, query_pool, fence, scratch, vk }
+}
+
+priv fn create(f: u64, op: str, parent: u64, info: u64) -> u64 needs { Vk } fails { Error } {
+    let handle: u64 = 0
+    check(op, Vk.create(f, parent, info, 0, mut handle))?
+    handle
+}
+
+priv fn resolve_calls(get_proc: u64, device: u64, host_import: bool) -> Calls needs { Vk } fails { Error } {
+    Calls {
+        destroy_device: resolve(get_proc, device, c"vkDestroyDevice")?
+        device_wait_idle: resolve(get_proc, device, c"vkDeviceWaitIdle")?
+        create_buffer: resolve(get_proc, device, c"vkCreateBuffer")?
+        destroy_buffer: resolve(get_proc, device, c"vkDestroyBuffer")?
+        buffer_requirements: resolve(get_proc, device, c"vkGetBufferMemoryRequirements")?
+        allocate_memory: resolve(get_proc, device, c"vkAllocateMemory")?
+        free_memory: resolve(get_proc, device, c"vkFreeMemory")?
+        bind_buffer_memory: resolve(get_proc, device, c"vkBindBufferMemory")?
+        map_memory: resolve(get_proc, device, c"vkMapMemory")?
+        host_pointer_properties: if host_import { resolve(get_proc, device, c"vkGetMemoryHostPointerPropertiesEXT")? } else { 0 }
+        create_shader_module: resolve(get_proc, device, c"vkCreateShaderModule")?
+        destroy_shader_module: resolve(get_proc, device, c"vkDestroyShaderModule")?
+        create_set_layout: resolve(get_proc, device, c"vkCreateDescriptorSetLayout")?
+        destroy_set_layout: resolve(get_proc, device, c"vkDestroyDescriptorSetLayout")?
+        create_pipeline_layout: resolve(get_proc, device, c"vkCreatePipelineLayout")?
+        destroy_pipeline_layout: resolve(get_proc, device, c"vkDestroyPipelineLayout")?
+        create_compute_pipelines: resolve(get_proc, device, c"vkCreateComputePipelines")?
+        destroy_pipeline: resolve(get_proc, device, c"vkDestroyPipeline")?
+        create_descriptor_pool: resolve(get_proc, device, c"vkCreateDescriptorPool")?
+        destroy_descriptor_pool: resolve(get_proc, device, c"vkDestroyDescriptorPool")?
+        allocate_sets: resolve(get_proc, device, c"vkAllocateDescriptorSets")?
+        update_sets: resolve(get_proc, device, c"vkUpdateDescriptorSets")?
+        create_command_pool: resolve(get_proc, device, c"vkCreateCommandPool")?
+        destroy_command_pool: resolve(get_proc, device, c"vkDestroyCommandPool")?
+        allocate_command_buffers: resolve(get_proc, device, c"vkAllocateCommandBuffers")?
+        begin_command_buffer: resolve(get_proc, device, c"vkBeginCommandBuffer")?
+        end_command_buffer: resolve(get_proc, device, c"vkEndCommandBuffer")?
+        bind_pipeline: resolve(get_proc, device, c"vkCmdBindPipeline")?
+        bind_sets: resolve(get_proc, device, c"vkCmdBindDescriptorSets")?
+        push_constants: resolve(get_proc, device, c"vkCmdPushConstants")?
+        dispatch: resolve(get_proc, device, c"vkCmdDispatch")?
+        pipeline_barrier: resolve(get_proc, device, c"vkCmdPipelineBarrier")?
+        reset_query_pool: resolve(get_proc, device, c"vkCmdResetQueryPool")?
+        write_timestamp: resolve(get_proc, device, c"vkCmdWriteTimestamp")?
+        create_query_pool: resolve(get_proc, device, c"vkCreateQueryPool")?
+        destroy_query_pool: resolve(get_proc, device, c"vkDestroyQueryPool")?
+        query_results: resolve(get_proc, device, c"vkGetQueryPoolResults")?
+        create_fence: resolve(get_proc, device, c"vkCreateFence")?
+        destroy_fence: resolve(get_proc, device, c"vkDestroyFence")?
+        reset_fences: resolve(get_proc, device, c"vkResetFences")?
+        wait_for_fences: resolve(get_proc, device, c"vkWaitForFences")?
+        fence_status: resolve(get_proc, device, c"vkGetFenceStatus")?
+        queue_submit: resolve(get_proc, device, c"vkQueueSubmit")?
+    }
+}
+
+pub fn GpuContext.close(move c: GpuContext) needs { Win32, Vk } {
+    let GpuContext { device, command_pool, descriptor_pool, query_pool, fence, scratch, vk, .. } = c
+    let _ = Vk.device_wait_idle(vk.device_wait_idle, device)
+    Vk.destroy(vk.destroy_fence, device, fence, 0)
+    Vk.destroy(vk.destroy_query_pool, device, query_pool, 0)
+    Vk.destroy(vk.destroy_descriptor_pool, device, descriptor_pool, 0)
+    Vk.destroy(vk.destroy_command_pool, device, command_pool, 0)
+    Vk.destroy_root(vk.destroy_device, device, 0)
+    free_pages(scratch)
+}
+
+priv fn GpuContext.scratch(c: GpuContext) -> Scratch { Scratch { at: c.scratch, end: c.scratch + SCRATCH_BYTES } }
+
+// ---- Buffers -----------------------------------------------------------------------------------
+
+/// Storage both processors address: `addr` for the CPU, for as long as the buffer lives, and
+/// [[GpuBuffer.slice]] for the GPU. `linear`: end it with [[GpuContext.free]].
+pub linear struct GpuBuffer {
+    priv buffer: u64
+    priv memory: u64
+    priv addr: u64
+    priv bytes: u64
+    /// Index into [[DeviceInfo.types]].
+    pub memory_type: u32
+}
+
+pub fn GpuBuffer.addr(b: GpuBuffer) -> u64 { b.addr }
+
+pub fn GpuBuffer.bytes(b: GpuBuffer) -> u64 { b.bytes }
+
+/// Part of a buffer, as a shader binding.
+@derive(Copy)
+pub struct Slice {
+    priv buffer: u64
+    priv offset: u64
+    priv bytes: u64
+}
+
+/// `bytes` at `offset`, which must be a multiple of [[DeviceInfo.storage_alignment]].
+pub fn GpuBuffer.slice(b: GpuBuffer, offset: u64, bytes: u64) -> Slice
+    requires bytes > 0 && offset <= b.bytes && bytes <= b.bytes - offset
+{
+    Slice { buffer: b.buffer, offset, bytes }
+}
+
+/// `bytes` of `s` from `offset` on.
+pub fn Slice.part(s: Slice, offset: u64, bytes: u64) -> Slice
+    requires bytes > 0 && offset <= s.bytes && bytes <= s.bytes - offset
+{
+    Slice { buffer: s.buffer, offset: s.offset + offset, bytes }
+}
+
+/// Allocates device-local memory that is host-visible and coherent, and maps it for good.
+pub fn GpuContext.alloc(c: GpuContext, bytes: u64) -> GpuBuffer needs { Vk, std.Unsafe } fails { Error } {
+    let s = c.scratch()
+    let buffer = create(c.vk.create_buffer, "vkCreateBuffer", c.device, s.put(BufferCreateInfo { size: bytes }))?
+    errdefer Vk.destroy(c.vk.destroy_buffer, c.device, buffer, 0)
+    let need = MemoryRequirements {}
+    Vk.get_buffer_memory_requirements(c.vk.buffer_requirements, c.device, buffer, mut need)
+    let .Some(type_index) = c.info.shared_type(need.type_bits) else {
+        fail Error { op: "find shared memory", code: VK_ERROR_FEATURE_NOT_PRESENT }
+    }
+    let memory = create(c.vk.allocate_memory, "vkAllocateMemory", c.device, s.put(MemoryAllocateInfo { size: need.size, type_index }))?
+    errdefer Vk.destroy(c.vk.free_memory, c.device, memory, 0)
+    check("vkBindBufferMemory", Vk.bind_buffer_memory(c.vk.bind_buffer_memory, c.device, buffer, memory, 0))?
+    let addr: u64 = 0
+    check("vkMapMemory", Vk.map_memory(c.vk.map_memory, c.device, memory, 0, WHOLE_SIZE, 0, mut addr))?
+    GpuBuffer { buffer, memory, addr, bytes, memory_type: type_index }
+}
+
+/// Lets the GPU use the caller's own pages at `addr` (from [[alloc_pages]] or `rpcmem`), without a
+/// copy. `addr` and `bytes` must be multiples of [[DeviceInfo.host_import_alignment]]. The caller
+/// keeps the pages alive until [[GpuContext.free]], which does not free them.
+/// `std.Unsafe`: nothing here can tell whether the pages are really there.
+pub fn GpuContext.import_host(c: GpuContext, addr: u64, bytes: u64) -> GpuBuffer needs { Vk, std.Unsafe } fails { Error } {
+    if !c.info.host_import { fail Error { op: "import_host: no $EXTERNAL_MEMORY_HOST", code: VK_ERROR_EXTENSION_NOT_PRESENT } }
+    let align = c.info.host_import_alignment
+    if bytes == 0 || addr % align != 0 || bytes % align != 0 {
+        fail Error { op: "import_host: not aligned to $align", code: VK_ERROR_MEMORY_MAP_FAILED }
+    }
+    let s = c.scratch()
+    let props = MemoryHostPointerProperties {}
+    check("vkGetMemoryHostPointerPropertiesEXT", Vk.get_memory_host_pointer_properties(c.vk.host_pointer_properties, c.device, HANDLE_TYPE_HOST_ALLOCATION, addr, mut props))?
+    let external = s.put(ExternalMemoryBufferCreateInfo {})
+    let buffer = create(c.vk.create_buffer, "vkCreateBuffer(host)", c.device, s.put(BufferCreateInfo { next: external, size: bytes }))?
+    errdefer Vk.destroy(c.vk.destroy_buffer, c.device, buffer, 0)
+    let need = MemoryRequirements {}
+    Vk.get_buffer_memory_requirements(c.vk.buffer_requirements, c.device, buffer, mut need)
+    let .Some(type_index) = c.info.shared_type(need.type_bits & props.type_bits) else {
+        fail Error { op: "find importable memory", code: VK_ERROR_FEATURE_NOT_PRESENT }
+    }
+    if need.size > bytes { fail Error { op: "import_host: driver wants ${need.size} bytes", code: VK_ERROR_MEMORY_MAP_FAILED } }
+    let import = s.put(ImportMemoryHostPointerInfo { pointer: addr })
+    let memory = create(c.vk.allocate_memory, "vkAllocateMemory(host)", c.device, s.put(MemoryAllocateInfo { next: import, size: bytes, type_index }))?
+    errdefer Vk.destroy(c.vk.free_memory, c.device, memory, 0)
+    check("vkBindBufferMemory(host)", Vk.bind_buffer_memory(c.vk.bind_buffer_memory, c.device, buffer, memory, 0))?
+    GpuBuffer { buffer, memory, addr, bytes, memory_type: type_index }
+}
+
+/// Freeing memory also unmaps it. No submitted work may still use `b`; none does once
+/// [[GpuContext.submit]] has returned.
+pub fn GpuContext.free(c: GpuContext, move b: GpuBuffer) needs { Vk } {
+    let GpuBuffer { buffer, memory, .. } = b
+    Vk.destroy(c.vk.destroy_buffer, c.device, buffer, 0)
+    Vk.destroy(c.vk.free_memory, c.device, memory, 0)
+}
+
+// ---- Pipelines ---------------------------------------------------------------------------------
+
+/// A compiled compute shader. `linear`: end it with [[GpuContext.destroy_pipeline]].
+pub linear struct ComputePipeline {
+    priv pipeline: u64
+    priv layout: u64
+    priv set_layout: u64
+    priv bindings: u32
+    priv push_bytes: u32
+}
+
+/// Compiles `spirv`, whose entry point is `main`, with storage buffers at set 0, bindings
+/// `0..bindings`, and a push-constant block of `push_bytes`. A `subgroup` other than 0 fixes the
+/// subgroup size and demands full subgroups, or fails where the device cannot promise that.
+pub fn GpuContext.pipeline(c: GpuContext, spirv: [u32], bindings: u32, push_bytes: u32, subgroup: u32) -> ComputePipeline needs { Vk, std.Unsafe } fails { Error }
+    requires bindings > 0 && bindings <= 16 && push_bytes > 0 && push_bytes <= 128
+{
+    let d = c.info
+    if subgroup != 0 && (!d.subgroup_pinning || subgroup < d.min_subgroup_size || subgroup > d.max_subgroup_size) {
+        fail Error { op: "pin subgroup size $subgroup", code: VK_ERROR_FEATURE_NOT_PRESENT }
+    }
+    let s = c.scratch()
+    let slots: Vec<DescriptorSetLayoutBinding> = [DescriptorSetLayoutBinding { binding: n } for n in 0..bindings]
+    let slots_at = s.put_all(slots)
+    let set_layout = create(c.vk.create_set_layout, "vkCreateDescriptorSetLayout", c.device, s.put(DescriptorSetLayoutCreateInfo { count: bindings, bindings: slots_at }))?
+    errdefer Vk.destroy(c.vk.destroy_set_layout, c.device, set_layout, 0)
+    let sets = s.put(set_layout)
+    let ranges = s.put(PushConstantRange { size: push_bytes })
+    let layout = create(c.vk.create_pipeline_layout, "vkCreatePipelineLayout", c.device, s.put(PipelineLayoutCreateInfo { sets, ranges }))?
+    errdefer Vk.destroy(c.vk.destroy_pipeline_layout, c.device, layout, 0)
+
+    let code = s.put_all(spirv)
+    let module = create(c.vk.create_shader_module, "vkCreateShaderModule", c.device, s.put(ShaderModuleCreateInfo { code_bytes: spirv.len() * 4, code }))?
+    // Only pipeline creation reads the module.
+    defer Vk.destroy(c.vk.destroy_shader_module, c.device, module, 0)
+    let name = s.put_cstr("main")
+    let pin = s.put(RequiredSubgroupSizeCreateInfo { size: subgroup })
+    let stage = PipelineShaderStageCreateInfo {
+        next: if subgroup != 0 { pin } else { 0 }
+        flags: if subgroup != 0 { SHADER_STAGE_REQUIRE_FULL_SUBGROUPS } else { 0 }
+        module
+        name
+    }
+    let info = s.put(ComputePipelineCreateInfo { stage, layout })
+    let pipeline: u64 = 0
+    check("vkCreateComputePipelines", Vk.create_compute_pipelines(c.vk.create_compute_pipelines, c.device, 0, 1, info, 0, mut pipeline))?
+    ComputePipeline { pipeline, layout, set_layout, bindings, push_bytes }
+}
+
+pub fn GpuContext.destroy_pipeline(c: GpuContext, move p: ComputePipeline) needs { Vk } {
+    let ComputePipeline { pipeline, layout, set_layout, .. } = p
+    Vk.destroy(c.vk.destroy_pipeline, c.device, pipeline, 0)
+    Vk.destroy(c.vk.destroy_pipeline_layout, c.device, layout, 0)
+    Vk.destroy(c.vk.destroy_set_layout, c.device, set_layout, 0)
+}
+
+// ---- Recording and submitting ------------------------------------------------------------------
+
+/// What one submission cost.
+@derive(Copy)
+pub struct Timing {
+    /// Between GPU timestamps around the recorded work.
+    pub gpu_ns: u64
+    /// From before `vkQueueSubmit` until the CPU saw the fence signal.
+    pub host_ns: u64
+}
+
+/// A recorded list of dispatches, which may be submitted any number of times. It lives as long as
+/// its context, and so must every buffer and pipeline it names.
+@derive(Copy)
+pub struct Program { priv cmd: u64 }
+
+/// Starts recording a new program. End it with [[GpuContext.finish]].
+pub fn GpuContext.program(c: GpuContext) -> Program needs { Vk, std.Unsafe } fails { Error } {
+    let s = c.scratch()
+    let cmd: u64 = 0
+    check("vkAllocateCommandBuffers", Vk.allocate(c.vk.allocate_command_buffers, c.device, s.put(CommandBufferAllocateInfo { pool: c.command_pool }), mut cmd))?
+    check("vkBeginCommandBuffer", Vk.begin_command_buffer(c.vk.begin_command_buffer, cmd, s.put(CommandBufferBeginInfo {})))?
+    Vk.cmd_reset_query_pool(c.vk.reset_query_pool, cmd, c.query_pool, 0, 2)
+    Vk.cmd_write_timestamp(c.vk.write_timestamp, cmd, PIPELINE_STAGE_TOP, c.query_pool, 0)
+    Program { cmd }
+}
+
+/// Records `groups` workgroups of `p` over `buffers`, one per binding. Dispatches may overlap
+/// unless [[GpuContext.barrier]] is between them.
+pub fn GpuContext.dispatch(c: GpuContext, to: Program, p: ComputePipeline, buffers: [Slice], push: [u32], groups: u32) needs { Vk, std.Unsafe } fails { Error }
+    requires buffers.len() == p.bindings.to_u64() && push.len() * 4 == p.push_bytes.to_u64()
+{
+    for b in buffers {
+        if b.offset % c.info.storage_alignment != 0 || b.bytes > c.info.max_storage_range.to_u64() {
+            fail Error { op: "bind ${b.bytes} bytes at offset ${b.offset}", code: VK_ERROR_FEATURE_NOT_PRESENT }
+        }
+    }
+    let s = c.scratch()
+    let set: u64 = 0
+    let layouts = s.put(p.set_layout)
+    check("vkAllocateDescriptorSets", Vk.allocate(c.vk.allocate_sets, c.device, s.put(DescriptorSetAllocateInfo { pool: c.descriptor_pool, layouts }), mut set))?
+    let writes: Vec<WriteDescriptorSet> = []
+    for n in 0..buffers.len() {
+        let b = buffers[n]
+        let info = s.put(DescriptorBufferInfo { buffer: b.buffer, offset: b.offset, range: b.bytes })
+        writes.push(WriteDescriptorSet { set, binding: n.to_u32(), buffers: info })
+    }
+    Vk.update_descriptor_sets(c.vk.update_sets, c.device, p.bindings, s.put_all(writes), 0, 0)
+    let cmd = to.cmd
+    Vk.cmd_bind_pipeline(c.vk.bind_pipeline, cmd, BIND_POINT_COMPUTE, p.pipeline)
+    Vk.cmd_bind_descriptor_sets(c.vk.bind_sets, cmd, BIND_POINT_COMPUTE, p.layout, 0, 1, s.put(set), 0, 0)
+    Vk.cmd_push_constants(c.vk.push_constants, cmd, p.layout, STAGE_COMPUTE, 0, p.push_bytes, push)
+    Vk.cmd_dispatch(c.vk.dispatch, cmd, groups, 1, 1)
+}
+
+/// Makes the writes of earlier dispatches visible to later ones.
+pub fn GpuContext.barrier(c: GpuContext, to: Program) needs { Vk, std.Unsafe } { c.sync(to, PIPELINE_STAGE_COMPUTE, ACCESS_SHADER_READ | ACCESS_SHADER_WRITE) }
+
+priv fn GpuContext.sync(c: GpuContext, to: Program, stage: u32, access: u32) needs { Vk, std.Unsafe } {
+    let s = c.scratch()
+    let b = s.put(MemoryBarrier { src: ACCESS_SHADER_WRITE, dst: access })
+    Vk.cmd_pipeline_barrier(c.vk.pipeline_barrier, to.cmd, PIPELINE_STAGE_COMPUTE, stage, 0, 1, b, 0, 0, 0, 0)
+}
+
+/// Ends the recording of `p`, which can then be submitted.
+pub fn GpuContext.finish(c: GpuContext, p: Program) needs { Vk, std.Unsafe } fails { Error } {
+    c.sync(p, PIPELINE_STAGE_HOST, ACCESS_HOST_READ)
+    Vk.cmd_write_timestamp(c.vk.write_timestamp, p.cmd, PIPELINE_STAGE_BOTTOM, c.query_pool, 1)
+    check("vkEndCommandBuffer", Vk.end_command_buffer(c.vk.end_command_buffer, p.cmd))?
+}
+
+/// Runs `p` and waits for it. The GPU sees everything the CPU wrote before the call, and on return
+/// the CPU sees every result. With `spin` the CPU polls the fence instead of sleeping on it, which
+/// burns a core for a faster wake-up.
+pub fn GpuContext.submit(c: GpuContext, p: Program, spin: bool) -> Timing needs { Win32, Vk, std.Unsafe } fails { Error } {
+    let s = c.scratch()
+    let fences = s.put(c.fence)
+    check("vkResetFences", Vk.reset_fences(c.vk.reset_fences, c.device, 1, fences))?
+    let commands = s.put(p.cmd)
+    let info = s.put(SubmitInfo { commands })
+    let t0 = now_ns()
+    check("vkQueueSubmit", Vk.queue_submit(c.vk.queue_submit, c.queue, 1, info, c.fence))?
+    if spin {
+        while Vk.get_fence_status(c.vk.fence_status, c.device, c.fence) == VK_NOT_READY {}
+    }
+    check("vkWaitForFences", Vk.wait_for_fences(c.vk.wait_for_fences, c.device, 1, fences, 1, WHOLE_SIZE))?
+    let host_ns = now_ns() - t0
+    let ticks = s.zeroed(16)
+    check("vkGetQueryPoolResults", Vk.get_query_pool_results(c.vk.query_results, c.device, c.query_pool, 0, 2, 16, ticks, 8, QUERY_RESULT_64_WAIT))?
+    let start: u64 = read_as(ticks)
+    let end: u64 = read_as(ticks + 8)
+    let span = if end > start { end - start } else { 0 }
+    Timing { gpu_ns: (span.to_f64() * c.info.timestamp_period.to_f64()).to_u64(), host_ns }
+}
+
+/// Submission on its own. Blood wires a layer that calls through function pointers, as [[Vk]] does,
+/// only in `main` and in tests, so a layer made later, around an open GPU, asks for this instead.
+pub service Queue { fn submit(c: GpuContext, p: Program, spin: bool) -> Timing fails { Error }; }
+
+pub layer Queue.Live: Queue needs { Win32, Vk, std.Unsafe } {
+    fn submit(c: GpuContext, p: Program, spin: bool) -> Timing fails { Error } { c.submit(p, spin)? }
+}
+
+/// Copies `xs` to `to`, which must have room for it, such as inside a buffer from [[GpuContext.alloc]].
+pub fn copy_bytes(to: u64, xs: [u8]) needs { Win32, std.Unsafe } { Win32.copy_to(to, xs, xs.len()) }
+
+// ---- Clock -------------------------------------------------------------------------------------
+
+/// The monotonic performance counter, in nanoseconds.
+pub fn now_ns() -> u64 needs { Win32 } {
+    let t: i64 = 0
+    let hz: i64 = 0
+    let _ = Win32.query_performance_counter(mut t)
+    let _ = Win32.query_performance_frequency(mut hz)
+    let ticks = t.to_u64()
+    let per_second = hz.to_u64()
+    ticks / per_second * 1_000_000_000 + ticks % per_second * 1_000_000_000 / per_second
+}
+
+// ---- Tests of private companions, which only this file can name -------------------------------
+
+priv fn info_with(move types: Vec<MemoryType>) -> DeviceInfo {
+    DeviceInfo { name: "", driver: "", driver_id: 0, api_version: 0, vendor_id: 0, subgroup_size: 0, subgroup_arithmetic: false, min_subgroup_size: 0, max_subgroup_size: 0, subgroup_pinning: false, float16: false, heaps: [], types, families: [], extensions: 0, host_import: false, host_import_alignment: 0, max_storage_range: 0, storage_alignment: 1, max_shared_memory: 0, max_invocations: 0, timestamp_period: 1.0 }
+}
+
+test "shared memory prefers cached UMA and honours the allowed mask" {
+    let d = info_with([MemoryType { flags: MEMORY_DEVICE_LOCAL, heap: 0 }, MemoryType { flags: MEMORY_UMA, heap: 0 }, MemoryType { flags: MEMORY_UMA | MEMORY_HOST_CACHED, heap: 0 }, MemoryType { flags: MEMORY_SHARED, heap: 0 }])
+    assert d.shared_type(0b1111) == .Some(2)
+    assert d.shared_type(0b1011) == .Some(1)
+    assert d.shared_type(0b1000) == .Some(3)
+    assert d.shared_type(0b0001) == .None
+}
+
+test "scratch hands out aligned, distinct space" {
+    provide { Win32, std.Unsafe } {
+        let base = alloc_pages(SCRATCH_BYTES)?
+        defer free_pages(base)
+        let s = Scratch { at: base, end: base + SCRATCH_BYTES }
+        let a = s.put(FenceCreateInfo { flags: 7 })
+        let b = s.put_cstr("main")
+        assert a % 16 == 0 && b % 16 == 0 && b >= a + 24
+        assert read_as<FenceCreateInfo>(a).flags == 7
+        assert read_cstr(b, 64) == "main" && read_cstr(b, 2) == "ma"
+    }
+}

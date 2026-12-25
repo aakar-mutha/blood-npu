@@ -1,0 +1,46 @@
+Package {
+    name: "tri_compute"
+    version: "0.1.0"
+    entry: "tri_compute.main"
+    ffi: Ffi {
+        symbols: [
+            "VirtualAlloc"
+            "VirtualFree"
+            "VirtualProtect"
+            "CreateFileW"
+            "GetFileSizeEx"
+            "CreateFileMappingW"
+            "MapViewOfFile"
+            "UnmapViewOfFile"
+            "CloseHandle"
+            "GetSystemInfo"
+            "GetCurrentThread"
+            "GetCurrentProcessorNumber"
+            "SetThreadAffinityMask"
+            "QueryPerformanceCounter"
+            "QueryPerformanceFrequency"
+            "LoadLibraryA"
+            "LoadLibraryW"
+            "GetProcAddress"
+            "FreeLibrary"
+            "GetLastError"
+            "GetWindowsDirectoryW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            "RtlMoveMemory"
+            "Sleep"
+            "SwitchToThread"
+            "SetThreadPriority"
+            // Our own kernel, which workers enter through its C symbol (work.Kernel).
+            "tri_work"
+            // Calls through GetProcAddress / vkGet*ProcAddr pointers (fastrpc.Abi, vulkan.Vk).
+            "@indirect"
+        ]
+        windows: Link { libs: ["advapi32"] }
+    }
+}

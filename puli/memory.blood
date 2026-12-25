@@ -40,10 +40,11 @@ pub shareable extern service Win32 {
     fn decode_pointer(code: u64) -> u64 = "DecodePointer";
 }
 
-/// Physical memory free now, in bytes, or 0 if Windows won't say.
+/// Memory this process can still take without paging, in bytes, or 0 if Windows won't say: what is
+/// physically free, or what may still be committed if that is less.
 pub fn available() -> u64 needs { Win32 } {
     let s = Status {}
-    if Win32.global_memory_status_ex(mut s) == 0 { 0 } else { s.avail_phys }
+    if Win32.global_memory_status_ex(mut s) == 0 { 0 } else { std.num.min(s.avail_phys, s.avail_page_file) }
 }
 
 /// This process's counters, all 0 if Windows won't say.

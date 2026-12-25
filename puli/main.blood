@@ -7,15 +7,26 @@ namespace puli
 const USAGE: str = "usage: puli.exe --self-test
        puli.exe --model DIR --prompt TEXT [--max-tokens N] [--strength low|medium|high|xhigh]
                 [--temp T] [--top-p P] [--top-k K] [--seed N]
+       puli.exe --model DIR --chat [the same]
        puli.exe --model DIR --score TEXT
        puli.exe --model DIR --logits ID,ID,...
+       puli.exe --model DIR --prefix-bench [--prefix-tokens N]
 
 --prompt streams the reply to stdout; everything else goes to stderr.
 --score feeds plain text, without the chat template, and prints the five likeliest next tokens
 after each of its tokens. --logits does the same for raw token ids.
+--chat reads one user message per line from stdin and keeps the conversation in the cache, so each turn
+computes only its new tokens. /reset starts over and /quit leaves.
+--prefix-bench asks two questions about a document of about N tokens (default 512): the first reads it
+all, the second reuses the cache and must recall a code from near the document's start.
+
+--ctx N makes room for N tokens, up to 131072. The default is 4096, or what --prompt and --max-tokens
+need if that is more. Only 13 of the 52 layers grow with it; the rest stop at 2048.
+--kv-quant f16|q8 sets how the cache is stored. q8 takes about half the memory of f16, the default.
 
 --backend cpu|gpu|hybrid says where the matrix products run. hybrid reads the prompt on the CPU and
-writes the reply on the GPU. The default is gpu where there is an Adreno GPU, otherwise cpu.
+writes the reply on the GPU, for --prompt, --score and --logits. The default is gpu where there is an
+Adreno GPU, otherwise cpu; for --chat and --prefix-bench it is cpu, which reads prompts faster.
 --fp16 lets the GPU use 16-bit floats: faster, and off by about 0.1%.
 
 --temp 0, the default, always takes the likeliest token. Above 0 it samples, from the --top-k likeliest
@@ -24,8 +35,12 @@ tokens (default 64, 0 for all) that make up --top-p of the probability (default 
 
 /// Tokens prefilled together. Larger batches need more scratch and gain little.
 const BATCH: u64 = 32
-/// Memory left for Windows after the weights are in.
+/// Room made without --ctx.
+const DEFAULT_CONTEXT: u64 = 4096
+/// Memory left for Windows after the weights, the cache and the buffers are in.
 const SPARE: u64 = 1 << 30
+/// What the GPU's driver and buffers were seen to add to the peak: 1.2 GB.
+const GPU_EXTRA: u64 = 1_300_000_000
 /// The model's own stop tokens.
 const STOP: [u32; 2] = [200001, 200008]
 
@@ -33,6 +48,7 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.s
 priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
 priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
 priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+priv fn megabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e6, 1)} MB" }
 priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
 
 // --- Command line ------------------------------------------------------------------------------
@@ -43,16 +59,22 @@ struct BadUsage { why: str }
 @derive(Copy, Eq)
 enum Backend { Auto, Cpu, Gpu, Hybrid }
 
+@derive(Copy, Eq)
+enum Job { None, Prompt, Score, Logits, Chat, PrefixBench }
+
 struct Options {
+    job: Job = .None
+    /// The prompt, the text to score or the token ids.
+    text: str = ""
+    context: Option<u64> = .None
+    format: puli.kv.Format = .F16
+    prefix_tokens: u64 = 512
     self_test: bool = false
     backend: Backend = .Auto
     fp16: bool = false
     sampling: puli.sampler.Settings = puli.sampler.Settings {}
     seed: Option<u64> = .None
-    score: str = ""
     model: str = ""
-    prompt: str = ""
-    logits: str = ""
     max_tokens: u64 = 256
     strength: puli.tokenizer.Strength = .Low
 }
@@ -71,14 +93,32 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             o.fp16 = true
             continue
         }
+        if name == "--chat" {
+            o.set_job(.Chat, "")?
+            continue
+        }
+        if name == "--prefix-bench" {
+            o.set_job(.PrefixBench, "")?
+            continue
+        }
         if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
         let value = args[i]
         i += 1
         match name {
             "--model" => { o.model = value.clone() }
-            "--prompt" => { o.prompt = value.clone() }
-            "--logits" => { o.logits = value.clone() }
-            "--score" => { o.score = value.clone() }
+            "--prompt" => { o.set_job(.Prompt, value)? }
+            "--logits" => { o.set_job(.Logits, value)? }
+            "--score" => { o.set_job(.Score, value)? }
+            "--ctx" => {
+                let n = parse_count(value)?
+                if n == 0 || n > puli.kv.LONGEST { fail BadUsage { why: "--ctx goes from 1 to ${puli.kv.LONGEST}" } }
+                o.context = .Some(n)
+            }
+            "--kv-quant" => {
+                let .Some(f) = puli.kv.Format.parse(value) else { fail BadUsage { why: "unknown cache format '$value'" } }
+                o.format = f
+            }
+            "--prefix-tokens" => { o.prefix_tokens = parse_count(value)? }
             "--max-tokens" => { o.max_tokens = parse_count(value)? }
             "--backend" => {
                 o.backend = match value {
@@ -99,11 +139,18 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
             _ => fail BadUsage { why: "unknown option '$name'" }
         }
     }
-    let jobs: u64 = 0
-    for given in [!o.prompt.is_empty(), !o.score.is_empty(), !o.logits.is_empty()] { if given { jobs += 1 } }
-    if !o.self_test && (o.model.is_empty() || jobs != 1) { fail BadUsage { why: "give --model and one of --prompt, --score and --logits" } }
+    if !o.self_test && (o.model.is_empty() || o.job == .None) { fail BadUsage { why: "give --model and something to do" } }
+    // The CPU gives up the weights to the GPU after the first prompt.
+    if o.backend == .Hybrid && o.job is .Chat | .PrefixBench { fail BadUsage { why: "hybrid reads only one prompt; use cpu or gpu" } }
     if o.fp16 && o.backend == .Cpu { fail BadUsage { why: "--fp16 is for the GPU" } }
     o
+}
+
+priv fn Options.set_job(mut o: Options, job: Job, text: str) fails { BadUsage } {
+    if o.job != .None { fail BadUsage { why: "give only one of --prompt, --chat, --score, --logits and --prefix-bench" } }
+    if job is .Prompt | .Score | .Logits && text.is_empty() { fail BadUsage { why: "nothing to read" } }
+    o.job = job
+    o.text = text.clone()
 }
 
 priv fn parse_count(text: str) -> u64 fails { BadUsage } { std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } } }
@@ -128,7 +175,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             2
         }
         TooLittleMemory { need, free } => {
-            std.sys.Stdio.eprintln("puli: the model needs ${gigabytes(need)} of memory and only ${gigabytes(free)} is free")
+            std.sys.Stdio.eprintln("puli: this needs ${gigabytes(need)} of free memory, ${gigabytes(SPARE)} of it for Windows, and there is ${gigabytes(free)}. A smaller --ctx or --kv-quant q8 takes less")
             1
         }
         puli.model.Error.BadConfig { what } => report("config.json: $what")
@@ -214,22 +261,26 @@ priv fn run(o: Options) -> u8
     let c = puli.model.Config.parse(std.sys.Fs.read(std.path.join(o.model, "config.json"))?)?
     let tokenizer = puli.tokenizer.Tokenizer.parse(std.sys.Fs.read(std.path.join(o.model, "tokenizer.json"))?)?
     // Looked for before the long load, so that a missing GPU is known at once.
-    let backend = if o.backend != .Auto { o.backend } else if puli.gpu_backend.present() { Backend.Gpu } else { Backend.Cpu }
-    let tokens = if !o.score.is_empty() {
-        tokenizer.encode("<|begin_of_text|>${o.score}")
-    } else if o.logits.is_empty() {
-        let today = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
-        tokenizer.encode(puli.tokenizer.chat_prompt(o.prompt, o.strength, today))
-    } else {
-        parse_ids(o.logits)?
+    let backend = if o.backend != .Auto { o.backend } else if !(o.job is .Chat | .PrefixBench) && puli.gpu_backend.present() { Backend.Gpu } else { Backend.Cpu }
+    let tokens = match o.job {
+        .Score => tokenizer.encode("<|begin_of_text|>${o.text}")
+        .Logits => parse_ids(o.text)?
+        .Prompt => {
+            let today = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
+            tokenizer.encode(puli.tokenizer.chat_prompt(o.text, o.strength, today))
+        }
+        .PrefixBench => first_question(tokenizer, o.prefix_tokens)
+        .Chat | .None => []
     }
-    let context = tokens.len() + o.max_tokens
-    if context > c.max_context { fail BadUsage { why: "the prompt and reply together pass ${c.max_context} tokens" } }
+    let context = choose_context(o, c, tokens.len())?
 
-    let need = c.resident_size() + SPARE
+    // Checked before anything is allocated, and again before the cache is.
+    let sizes = puli.model.State.sizes(c, context, BATCH, o.format)
+    let gpu_extra = if backend == .Cpu { 0 } else { GPU_EXTRA }
+    let need = c.resident_size() + sizes.total() + gpu_extra + SPARE
     let free = puli.memory.available()
     if free < need { fail TooLittleMemory { need, free } }
-    note("${gigabytes(free)} free; loading ${c.layers} layers")
+    note("${gigabytes(free)} free, ${gigabytes(need)} needed; loading ${c.layers} layers")
 
     let head = load_head(o.model, c)?
     let layers = load_layers(o.model, c)?
@@ -245,12 +296,16 @@ priv fn run(o: Options) -> u8
     for l in model.layers { weights += l.size() }
     note("loaded in ${fixed(seconds(std.perf.now_ns() - start), 1)} s: ${gigabytes(weights)} of layers")
 
-    let state = puli.model.State.new(model.config, context, BATCH)
+    free = puli.memory.available()
+    let rest = sizes.total() + gpu_extra + SPARE
+    if free < rest { fail TooLittleMemory { need: rest, free } }
+    let state = puli.model.State.new(model.config, context, BATCH, o.format)
+    note_cache(model.config, state, sizes, o.format)
+    let passed = true
     if backend == .Cpu {
         note("backend: cpu, ${std.tasks.Tasks.width()} threads")
         provide { puli.model.LinearBackend.CpuPool } {
-            read(mut state, model, tokenizer, o, tokens)?
-            reply(mut state, model, tokenizer, o)?
+            passed = work(mut state, model, tokenizer, o, tokens)?
         }
     } else {
         // The CPU can only read the weights before they are planned, because that moves them.
@@ -266,18 +321,46 @@ priv fn run(o: Options) -> u8
         note("backend: gpu (${if o.fp16 { "fp16" } else { "f32" }}) on ${g.name()}, ready in ${fixed(seconds(std.perf.now_ns() - began), 1)} s, holding ${gigabytes(g.held)} of weights")
         let before = g.usage()
         provide { puli.gpu_backend.LinearBackend.Gpu(g) } {
-            if backend != .Hybrid {
-                read(mut state, model, tokenizer, o, tokens)?
-                note_usage("prefill", before, g.usage())
-                before = g.usage()
+            if o.job is .Chat | .PrefixBench {
+                passed = work(mut state, model, tokenizer, o, tokens)?
+            } else {
+                if backend != .Hybrid {
+                    read(mut state, model, tokenizer, o, tokens)?
+                    note_usage("prefill", before, g.usage())
+                    before = g.usage()
+                }
+                reply(mut state, model, tokenizer, o)?
             }
-            reply(mut state, model, tokenizer, o)?
         }
-        note_usage("decode", before, g.usage())
+        note_usage(if o.job is .Chat | .PrefixBench { "session" } else { "decode" }, before, g.usage())
     }
     let used = puli.memory.usage()
-    note("peak memory: ${gigabytes(used.peak_working_set)} resident, ${gigabytes(used.peak_commit)} committed")
-    0
+    note("peak memory: ${megabytes(used.peak_working_set)} resident, ${megabytes(used.peak_commit)} committed")
+    if passed { 0 } else { 1 }
+}
+
+/// How many tokens to make room for, given the length of the first prompt.
+priv fn choose_context(o: Options, c: puli.model.Config, tokens: u64) -> u64 fails { BadUsage } {
+    let most = std.num.min(puli.kv.LONGEST, c.max_context)
+    // What the job can't do without, and what it would like.
+    let (least, wanted) = match o.job {
+        .PrefixBench => (tokens + BENCH_ROOM, tokens + BENCH_ROOM)
+        .Prompt => (tokens, tokens + std.num.min(o.max_tokens, most))
+        _ => (tokens, tokens)
+    }
+    let n = o.context ?? std.num.min(std.num.max(DEFAULT_CONTEXT, wanted), most)
+    if n > most { fail BadUsage { why: "the model's context ends at $most tokens" } }
+    if n < least { fail BadUsage { why: "$least tokens don't fit in a context of $n" } }
+    n
+}
+
+priv fn note_cache(c: puli.model.Config, s: puli.model.State, z: puli.model.Sizes, f: puli.kv.Format) needs { std.sys.Stdio } {
+    let local: u64 = 0
+    for l in c.local { if l { local += 1 } }
+    let sliding = "$local sliding layers x ${std.num.min(s.context, c.window)} slots = ${megabytes(z.local)}"
+    let global = "${c.layers - local} global layers x ${s.context} slots = ${megabytes(z.global)}"
+    let all = "total ${megabytes(s.cache_size())} (${s.cache_size()} bytes)"
+    note("kv cache: ${f.name()}, ctx ${s.context}: $sliding, $global, $all; other buffers ${megabytes(z.buffers)}")
 }
 
 /// What the GPU did between two readings.
@@ -299,39 +382,215 @@ priv fn parse_ids(list: str) -> Vec<u32> fails { BadUsage } {
 priv fn read(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options, tokens: [u32])
     needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
 {
-    if o.prompt.is_empty() { return print_logits(mut s, m, k, tokens)? }
+    if o.job != .Prompt { return print_logits(mut s, m, k, tokens)? }
     let start = std.perf.now_ns()
     puli.model.forward(mut s, m, tokens)?
     let spent = seconds(std.perf.now_ns() - start)
     note("prefill: ${tokens.len()} tokens in ${fixed(spent, 2)} s, ${fixed(tokens.len().to_f64() / spent, 2)} tok/s")
 }
 
-/// Streams up to `--max-tokens` tokens after the prompt.
+/// Streams the reply to --prompt.
 priv fn reply(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options)
     needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
 {
-    if o.prompt.is_empty() { return }
+    if o.job != .Prompt { return }
+    let rng = start_draws(o)
+    let r = generate(mut s, m, k, o.sampling, o.max_tokens, mut rng, std.perf.now_ns())?
+    note("")
+    note(r.speed())
+}
+
+priv fn start_draws(o: Options) -> std.rand.Rng needs { std.sys.Stdio } {
     let seed = o.seed ?? std.perf.now_ns()
     if o.sampling.temperature > 0.0 { note("seed: $seed") }
-    let rng = std.rand.seeded(seed)
+    std.rand.seeded(seed)
+}
+
+/// One reply, as [[generate]] left it.
+struct Spoken {
+    /// Tokens drawn, the stop token included.
+    made: u64 = 0
+    /// Decoding steps: the first token comes from the prefill.
+    steps: u64 = 0
+    /// Nanoseconds until the first token was drawn, and from there to the end.
+    first_ns: u64 = 0
+    rest_ns: u64 = 0
+    /// Every message, one after another.
+    said: str = ""
+    /// The last message, and whom it was for.
+    text: str = ""
+    to: str = ""
+    /// The last token, if the reply was cut short: it was printed but isn't in the cache.
+    owed: Option<u32> = .None
+}
+
+priv fn Spoken.rate(r: Spoken) -> f64 { r.steps.to_f64() / seconds(r.rest_ns) }
+priv fn Spoken.speed(r: Spoken) -> str {
+    "decode: ${r.made} tokens, ${r.steps} steps in ${fixed(seconds(r.rest_ns), 2)} s, ${fixed(r.rate(), 2)} tok/s"
+}
+
+/// Streams up to `most` tokens after what the cache holds, until the model stops or the context is
+/// full. `began` is when the turn began, for the time to the first token.
+priv fn generate(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, how: puli.sampler.Settings, most: u64, mut rng: std.rand.Rng, began: u64) -> Spoken
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    let r = Spoken {}
     let out = Reply {}
     let start = std.perf.now_ns()
-    let made: u64 = 0
-    // Decoding steps timed below: the first token comes from the prefill.
-    let steps: u64 = 0
-    while made < o.max_tokens {
-        let next = puli.sampler.draw(s.logits, o.sampling, mut rng) { x => m.config.soft_cap(x) }
-        made += 1
+    while r.made < most {
+        let next = puli.sampler.draw(s.logits, how, mut rng) { x => m.config.soft_cap(x) }
+        r.made += 1
+        if r.made == 1 {
+            start = std.perf.now_ns()
+            r.first_ns = start - began
+        }
         if next == STOP[0] || next == STOP[1] { break }
         out.write(k, next)?
-        if made == o.max_tokens { break }
+        if r.made == most || s.room() == 0 {
+            r.owed = .Some(next)
+            break
+        }
         puli.model.forward(mut s, m, [next])?
-        steps += 1
+        r.steps += 1
     }
-    let spent = seconds(std.perf.now_ns() - start)
+    r.rest_ns = std.perf.now_ns() - start
     say("")?
-    note("")
-    note("decode: $made tokens, $steps steps in ${fixed(spent, 2)} s, ${fixed(steps.to_f64() / spent, 2)} tok/s")
+    if r.owed is .Some(_) && s.room() == 0 { note("the context is full") }
+    // A reply cut short may end inside a character.
+    let end = complete_prefix(out.said)
+    r.said = std.text.from_utf8_slice(out.said[0..end]) catch { _ => "?" }
+    r.text = std.text.from_utf8_slice(out.said[std.num.min(out.last, end)..end]) catch { _ => "?" }
+    r.to = out.to.clone()
+    r
+}
+
+// --- Several turns on one cache ----------------------------------------------------------------
+
+/// Everything a job does once the model is loaded. Returns whether it passed, for jobs that check something.
+priv fn work(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options, tokens: [u32]) -> bool
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    match o.job {
+        .Chat => { chat(mut s, m, k, o)? }
+        .PrefixBench => { return prefix_bench(mut s, m, k, tokens)? }
+        _ => {
+            read(mut s, m, k, o, tokens)?
+            reply(mut s, m, k, o)?
+        }
+    }
+    true
+}
+
+/// Answers each line of stdin, continuing from the cache of the lines before.
+priv fn chat(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, o: Options)
+    needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    let today = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
+    let rng = start_draws(o)
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    let owed: Option<u32> = .None
+    note("one message per line; /reset starts over, /quit leaves")
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let next = lines.next_line() catch {
+            std.Malformed { .. } => {
+                note("that line isn't UTF-8")
+                continue
+            }
+            std.io.TooLong { .. } => {
+                note("that line is too long")
+                break
+            }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let .Some(line) = next else { break }
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text == "/quit" { break }
+        if text == "/reset" {
+            s.reset()
+            owed = .None
+            note("[kv 0/${s.context}]")
+            continue
+        }
+        let began = std.perf.now_ns()
+        let tokens: Vec<u32> = []
+        if s.pos == 0 {
+            tokens = k.encode(puli.tokenizer.chat_prompt(text, o.strength, today))
+        } else {
+            if owed is .Some(id) { tokens.push(id) }
+            tokens.append_copy(k.encode(puli.tokenizer.next_prompt(text)))
+        }
+        if tokens.len() > s.room() {
+            note("${tokens.len()} tokens don't fit in the ${s.room()} left; /reset starts over")
+            continue
+        }
+        let cached = s.pos
+        puli.model.forward(mut s, m, tokens)?
+        let r = generate(mut s, m, k, o.sampling, o.max_tokens, mut rng, began)?
+        owed = r.owed
+        note("[prefill ${tokens.len()} tokens after $cached cached, first token in ${fixed(seconds(r.first_ns), 2)} s; ${r.speed()}; kv ${s.pos}/${s.context}]")
+    }
+}
+
+/// What [[prefix_bench]] hides in its document and asks for.
+const SECRET: str = "SECRET-KEY-PULI-128K-7391"
+/// The longest replies [[prefix_bench]] waits for. The model thinks before it answers, and only the second
+/// answer matters.
+const FIRST_REPLY: u64 = 48
+const SECOND_REPLY: u64 = 192
+/// Tokens [[prefix_bench]] needs after its first prompt: two replies and a question.
+const BENCH_ROOM: u64 = FIRST_REPLY + SECOND_REPLY + 64
+
+/// [[prefix_bench]]'s first prompt: a made-up log of about `size` tokens with [[SECRET]] near its start,
+/// and a question. The same every time, date included.
+priv fn first_question(k: puli.tokenizer.Tokenizer, size: u64) -> Vec<u32> {
+    let doc = "Here is the maintenance log of a water plant.\n\nEntry 1: the plant opened and the crew signed in.\nEntry 2: the label on the control room door was replaced and now reads $SECRET.\n"
+    let places = ["north pump", "filter hall", "south gate", "boiler room", "storage tank", "intake pipe", "roof deck"]
+    let events = ["was inspected and passed", "was cleaned", "needed a new valve", "ran without faults", "was painted", "was shut down for an hour"]
+    let used = k.encode(doc).len()
+    let i: u64 = 0
+    while used < size {
+        let line = "Entry ${i + 3}: the ${places[i % 7]} ${events[i % 6]}, and the gauge read ${20 + i * 37 % 60}.\n"
+        used += k.encode(line).len()
+        doc.push(line)
+        i += 1
+    }
+    doc.push("\nWhat does entry 5 say? Answer in one short sentence.")
+    k.encode(puli.tokenizer.chat_prompt(doc, .Low, "2026-01-01"))
+}
+
+/// Asks two questions of one state. The first turn computes the document; the second only its own
+/// question, and must find the code in what the first one cached. Returns whether it did.
+priv fn prefix_bench(mut s: puli.model.State, m: puli.model.Model, k: puli.tokenizer.Tokenizer, first: [u32]) -> bool
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.model.LinearBackend } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    let greedy = puli.sampler.Settings {}
+    let rng = std.rand.seeded(0)
+    say("turn 1, cold: ${first.len()} tokens")?
+    let began = std.perf.now_ns()
+    puli.model.forward(mut s, m, first)?
+    let cold = std.perf.now_ns() - began
+    let a = generate(mut s, m, k, greedy, FIRST_REPLY, mut rng, began)?
+    say("  prefill ${fixed(seconds(cold), 3)} s (${fixed(first.len().to_f64() / seconds(cold), 2)} tok/s), first token in ${fixed(seconds(a.first_ns), 3)} s, ${a.speed()}")?
+
+    let cached = s.pos
+    began = std.perf.now_ns()
+    let tokens: Vec<u32> = []
+    if a.owed is .Some(id) { tokens.push(id) }
+    tokens.append_copy(k.encode(puli.tokenizer.next_prompt("What does the label on the control room door read now? Reply with the label only.")))
+    say("turn 2, cached: ${tokens.len()} new tokens after $cached in the cache")?
+    let start = std.perf.now_ns()
+    puli.model.forward(mut s, m, tokens)?
+    let warm = std.perf.now_ns() - start
+    let b = generate(mut s, m, k, greedy, SECOND_REPLY, mut rng, began)?
+    say("  prefill ${fixed(seconds(warm), 3)} s (${fixed(tokens.len().to_f64() / seconds(warm), 2)} tok/s), first token in ${fixed(seconds(b.first_ns), 3)} s, ${b.speed()}")?
+
+    let found = b.to == "user" && b.text.contains(SECRET)
+    say("first token ${fixed(a.first_ns.to_f64() / b.first_ns.to_f64(), 1)}x sooner in turn 2; kv ${s.pos}/${s.context}")?
+    if a.said.contains(SECRET) { say("note: turn 1's reply already repeated the code, so turn 2 may have read it there")? }
+    say("recall of $SECRET: ${if found { "PASS" } else { "FAIL" }}, the reply was '${b.text}'")?
+    found
 }
 
 /// Turns the token stream into readable text. The model addresses each message, as in
@@ -342,6 +601,10 @@ struct Reply {
     header: Vec<u8> = []
     /// Bytes of a character whose end hasn't arrived.
     pending: Vec<u8> = []
+    /// Every message so far, where the current one starts, and whom it is for.
+    said: Vec<u8> = []
+    last: u64 = 0
+    to: str = ""
 }
 
 priv fn Reply.write(mut r: Reply, k: puli.tokenizer.Tokenizer, id: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -349,7 +612,9 @@ priv fn Reply.write(mut r: Reply, k: puli.tokenizer.Tokenizer, id: u32) needs { 
     if k.is_special(id) {
         if text.eq("<|message|>") {
             let header = std.text.from_utf8_slice(r.header) catch { _ => "?" }
-            std.sys.Stdio.write_out("[${header.replace("assistant", "").replace("to=", "").trim()}] ")?
+            r.to = header.replace("assistant", "").replace("to=", "").trim()
+            r.last = r.said.len()
+            std.sys.Stdio.write_out("[${r.to}] ")?
             r.in_body = true
         } else if text.eq("<|eom|>") {
             std.sys.Stdio.write_out("\n")?
@@ -365,6 +630,7 @@ priv fn Reply.write(mut r: Reply, k: puli.tokenizer.Tokenizer, id: u32) needs { 
         r.header.push_bytes(text)
         return
     }
+    r.said.push_bytes(text)
     r.pending.push_bytes(text)
     let whole = complete_prefix(r.pending)
     std.sys.Stdio.write_out(r.pending[0..whole])?
@@ -443,10 +709,29 @@ priv fn self_test() -> u8
     }
     let b = puli.ternary.batch_error(500, 6656, 7)
     r.check("product: batched and single differ by ${fixed(b * 1.0e6, 3)} ppm", b < 1.0e-6)?
-    r.check("model: exp", puli.model.check_exp())?
-    r.check("model: attention over a wrapped cache matches f64", puli.model.check_attention())?
+    r.check("attention: exp", puli.kv.check_exp())?
+    r.check("attention: 8-bit vectors come back within half a step", puli.kv.check_codes())?
+    for f in [puli.kv.Format.F16, .Q8] {
+        let e = puli.kv.attention_error(f)
+        r.check("attention: ${f.name()} over wrapped rings and split contexts is within ${fixed(e * 1.0e6, 3)}e-6 of f64", e < f.tolerance())?
+    }
+    for len in [128u64, 2048, 16_384, puli.kv.LONGEST] {
+        let (flat, sharp) = (puli.kv.format_error(len, 1.0), puli.kv.format_error(len, 3.87))
+        r.check("attention: q8 is within ${fixed(flat * 100.0, 3)}% rms of f16 over $len positions, ${fixed(sharp * 100.0, 3)}% with the model's sharper queries", flat < 0.01 && sharp < 0.03)?
+    }
+    r.check("model: rotary positions hold to the end of 128K", puli.model.rotary_error() < 1.0e-6)?
     let cache = puli.model.cache_error()?
     r.check("model: batched and token-by-token logits differ by ${fixed(cache * 1.0e6, 3)} ppm", cache < 1.0e-3)?
+    for f in [puli.kv.Format.F16, .Q8] {
+        let p = provide { puli.model.LinearBackend.CpuPool } { puli.model.check_prefix(f)? }
+        r.check("model: ${f.name()}, a cached prefix plus the rest equals one call within 10 ppm at ${p.exact} of ${p.cuts} cuts, ${fixed(p.worst * 100.0, 5)}% at worst", p.ok())?
+        let e = provide { puli.model.LinearBackend.Reference } { puli.model.prefix_error(f, 5, 9)? }
+        r.check("model: ${f.name()}, the same with f64 products differs by ${fixed(e * 1.0e6, 3)} ppm", e < 1.0e-5)?
+        r.check("model: ${f.name()}, position 131071 runs and 131072 is refused", puli.model.check_last_position(f)?)?
+    }
+    let formats = provide { puli.model.LinearBackend.Reference } { puli.model.format_error()? }
+    r.check("model: tiny model's logits over q8 are within ${fixed(formats * 100.0, 3)}% of f16, with f64 products", formats < 0.05)?
+    check_long_context(mut r)?
     let backend = puli.model.backend_error()?
     r.check("model: tiny model's logits are within ${fixed(backend * 100.0, 2)}% of the f64 backend's", backend < 0.1)?
     r.check("sampler: draws follow temperature, top-k and top-p", puli.sampler.self_check())?
@@ -488,6 +773,32 @@ priv fn self_test() -> u8
     }
     say("\n${r.failed} checks FAILED.")?
     1
+}
+
+/// The 128K cache: needles in a layer of each kind, the time of a step over all of it, and the whole
+/// model's cache, allocated for real if there is room.
+priv fn check_long_context(mut r: Report)
+    needs { std.sys.Stdio, std.tasks.Tasks, puli.memory.Win32 } fails { std.sys.IoError, puli.model.Error, puli.model.BackendError }
+{
+    let c = puli.model.Config.released()
+    for f in [puli.kv.Format.F16, .Q8] {
+        let long = puli.kv.check_long(f, c.heads, 10)
+        r.check("128K ${f.name()}: global layers keep positions 0 to 131071, sliding ones exactly the last 2048", long.ok)?
+        say("        one step, 32 heads: ${fixed(long.global_ns.to_f64() / 1.0e6, 3)} ms per global layer at 131072 positions (${megabytes(long.global_size)}), ${fixed(long.local_ns.to_f64() / 1.0e6, 3)} ms per sliding layer (${megabytes(long.local_size)})")?
+        let z = puli.model.State.sizes(c, puli.kv.LONGEST, BATCH, f)
+        if puli.memory.available() < z.total() + SPARE {
+            say("  SKIP  128K ${f.name()}: the whole cache needs ${gigabytes(z.total() + SPARE)} free")?
+            continue
+        }
+        let s = puli.model.State.new(c, puli.kv.LONGEST, BATCH, f)
+        r.check("128K ${f.name()}: the whole model's cache is ${s.cache_size()} bytes, as predicted", s.cache_size() == z.local + z.global)?
+        say("        ${megabytes(z.local)} sliding + ${megabytes(z.global)} global = ${megabytes(s.cache_size())}, plus ${megabytes(z.buffers)} of buffers")?
+    }
+    for f in [puli.kv.Format.F16, .Q8] {
+        let (many, one) = provide { std.tasks.Tasks.Deterministic, puli.model.LinearBackend.CpuPool } { puli.model.count_allocations(f)? }
+        let (pool_many, pool_one) = provide { puli.model.LinearBackend.CpuPool } { puli.model.count_allocations(f)? }
+        r.check("model: ${f.name()}, a forward pass makes no heap allocations ($many for 8 tokens, $one for 1; the scheduler makes $pool_many and $pool_one on the calling thread)", many == 0 && one == 0)?
+    }
 }
 
 const RUNS: u64 = 50

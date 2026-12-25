@@ -1,0 +1,276 @@
+/// Everything that is open while the engines work together, and one run of them.
+namespace tri_compute.rig
+
+const CPU: u64 = tri_compute.layout.CPU
+const GPU: u64 = tri_compute.layout.GPU
+const NPU: u64 = tri_compute.layout.NPU
+const SEED: u64 = 0x7075_6c69
+
+/// What each engine's results may be off by, relative to a row's sum of |w * x|. The first is against `x`
+/// as that engine rounds it. The CPU and the NPU then differ from `f64` by the rounding of `f32` sums and
+/// by an element or two that lie halfway between two steps; the GPU doesn't round `x` but works in FP16.
+const MAX_ROUNDED: [f64; 3] = [1.0e-5, 1.0e-4, 1.0e-5]
+/// Against `x` itself: 8 bits are the limit.
+const MAX_EXACT: [f64; 3] = [5.0e-3, 1.0e-4, 5.0e-3]
+/// The root-mean-square error against `x` itself, relative to the output.
+const MAX_RMS: [f64; 3] = [1.5e-2, 5.0e-3, 1.5e-2]
+
+/// Memory of our own beside the slab: the flush buffer, the tables and what the checks compare with.
+pub struct Private {
+    base: u64
+    bytes: u64
+    job: u64
+    runs: u64
+}
+
+const JOB_BYTES: u64 = 65_536
+const RUNS_AT: u64 = 1024
+const FINDINGS_BYTES: u64 = 65_536
+
+/// Allocates it and fills all that doesn't depend on a plan, but for what [[Rig.prepare]] does.
+pub fn Private.open(slab: u64) -> Private needs { tri_compute.vulkan.Win32, std.Unsafe } fails { tri_compute.vulkan.Error } {
+    let plain = JOB_BYTES + FINDINGS_BYTES + tri_compute.work.FLUSH_BYTES
+    let exact = plain + tri_compute.synth.PLAIN_BYTES
+    let wants = exact + 3 * tri_compute.synth.WIDE_BYTES
+    let bytes = wants + tri_compute.synth.WANT_BYTES
+    let base = tri_compute.vulkan.alloc_pages(bytes)?
+    let job = tri_compute.work.Job {
+        slab
+        findings: base + JOB_BYTES
+        flush: base + JOB_BYTES + FINDINGS_BYTES
+        plain: base + plain
+        exact: base + exact
+        cpu: base + exact + tri_compute.synth.WIDE_BYTES
+        npu: base + exact + 2 * tri_compute.synth.WIDE_BYTES
+        wants: base + wants
+        seed: SEED
+        runs: base + RUNS_AT
+    }
+    let p: std.ffi.MutPtr<tri_compute.work.Job> = std.ffi.MutPtr.from_raw(base)
+    p.write(job)
+    tri_compute.synth.Inputs.make(tri_compute.synth.Inputs { plain: job.plain, exact: job.exact, cpu: job.cpu, npu: job.npu }, SEED + 1)
+    Private { base, bytes, job: base, runs: base + RUNS_AT }
+}
+
+pub fn Private.close(p: Private) needs { tri_compute.vulkan.Win32 } { tri_compute.vulkan.free_pages(p.base) }
+
+/// The open devices and the shared slab, lent to one [[Rig]].
+pub struct Rig {
+    pub crew: view tri_compute.crew.Crew
+    pub gpu: view tri_compute.vulkan.GpuContext
+    pub slab: view tri_compute.vulkan.GpuBuffer
+    pub session: view tri_compute.blood_htp.Session
+    pub buffer: view tri_compute.blood_htp.MappedBuf
+    pub memory: view Private
+}
+
+/// A plan whose weights lie in the slab. Loading another one ends it.
+pub struct Loaded {
+    pub plan: tri_compute.layout.Plan
+    half: view tri_compute.gpu.Kernels
+    /// Recorded for 1, 8 and 16 vectors.
+    programs: [Option<tri_compute.vulkan.Program>; 3]
+    /// Reads and writes nothing.
+    empty: tri_compute.vulkan.Program
+    /// Whether the DSP has read the weights since they were written.
+    seen: bool
+}
+
+/// The vectors a run can take.
+pub const TOKENS: [u64; 3] = [1, 8, 16]
+
+/// How one run went. Times are in ns from its start.
+@derive(Copy)
+pub struct Sample {
+    pub wall: u64
+    pub cpu: tri_compute.crew.Span
+    pub gpu: tri_compute.crew.Span
+    pub npu: tri_compute.crew.Span
+    /// What the GPU and the DSP themselves measured.
+    pub gpu_busy: u64
+    pub npu_busy: u64
+}
+
+/// What checking one engine's rows found, over one run or more.
+@derive(Copy)
+pub struct Verdict {
+    /// Outputs compared.
+    pub count: u64 = 0
+    pub nans: u64 = 0
+    /// See [[tri_compute.work.Finding]].
+    pub rounded: f64 = 0.0
+    pub exact: f64 = 0.0
+    /// `rounded` of the 32 rows at each end of each segment.
+    pub edge: f64 = 0.0
+    off: f64 = 0.0
+    all: f64 = 0.0
+}
+
+pub fn Verdict.rms(v: Verdict) -> f64 { if v.all > 0.0 { std.f64.sqrt(v.off / v.all) } else { 0.0 } }
+
+pub fn Verdict.passes(v: Verdict, engine: u64) -> bool requires engine < 3 {
+    v.nans == 0 && v.rounded <= MAX_ROUNDED[engine] && v.exact <= MAX_EXACT[engine] && v.rms() <= MAX_RMS[engine]
+}
+
+pub fn Verdict.merge(mut v: Verdict, w: Verdict) {
+    v.count += w.count
+    v.nans += w.nans
+    v.rounded = std.num.max(v.rounded, w.rounded)
+    v.exact = std.num.max(v.exact, w.exact)
+    v.edge = std.num.max(v.edge, w.edge)
+    v.off += w.off
+    v.all += w.all
+}
+
+/// How a run is to be made.
+@derive(Copy)
+pub struct Way {
+    pub tokens: u64
+    /// Threads for the CPU's rows, if it has any; see [[tri_compute.crew.Orders]].
+    pub threads: u64
+    /// Whether to read 64 MiB of other memory first, so that no cache holds the weights.
+    pub cold: bool
+}
+
+priv fn Rig.job(r: Rig) -> std.ffi.MutPtr<tri_compute.work.Job> needs { std.Unsafe } { std.ffi.MutPtr.from_raw(r.memory.job) }
+
+/// Fills the flush buffer and computes the references, on all threads.
+pub fn Rig.prepare(r: Rig) needs { tri_compute.work.Kernel } {
+    r.crew.work(tri_compute.work.PREPARE_FLUSH, tri_compute.work.FLUSH_UNITS)
+    r.crew.work(tri_compute.work.REFERENCE, tri_compute.work.UNITS)
+}
+
+/// Writes the weights in the order of `plan` and records the GPU's work.
+pub fn Rig.load(r: Rig, move plan: tri_compute.layout.Plan, kernels: view tri_compute.gpu.Kernels) -> Loaded
+    needs { tri_compute.work.Kernel, tri_compute.vulkan.Vk, std.Unsafe } fails { tri_compute.vulkan.Error }
+{
+    assert plan.is_sound()
+    tri_compute.work.put_runs(r.memory.runs, r.slab.addr(), plan)
+    let p = r.job()
+    let job = p.read()
+    job.run_count = plan.segments.len()
+    p.write(job)
+    r.crew.work(tri_compute.work.FILL, tri_compute.work.UNITS)
+    let programs: [Option<tri_compute.vulkan.Program>; 3] = [.None, .None, .None]
+    for i in 0..3u64 { programs[i] = kernels.record(r.gpu, r.slab, plan, TOKENS[i])? }
+    let empty = r.gpu.program()?
+    r.gpu.finish(empty)?
+    Loaded { plan: move plan, half: kernels, programs, empty, seen: false }
+}
+
+/// Copies the run's inputs to the shared slab. The next `offset` gives every token another vector.
+@overflow(wrap)
+priv fn Rig.put_inputs(r: Rig, tokens: u64, offset: u64) needs { std.Unsafe } {
+    let words = tri_compute.layout.X_BYTES / 16
+    let plain = r.job().read().plain
+    for m in 0..tri_compute.layout.MATRICES {
+        for t in 0..tokens {
+            let from: std.ffi.Ptr<simd<f32, 4>> = std.ffi.Ptr.from_raw(plain + (m * tri_compute.synth.VECTORS + offset + t) * tri_compute.layout.X_BYTES)
+            let to: std.ffi.MutPtr<simd<f32, 4>> = std.ffi.MutPtr.from_raw(r.slab.addr() + tri_compute.layout.X_AT + (m * tri_compute.layout.MAX_TOKENS + t) * tri_compute.layout.X_BYTES)
+            for i in 0..words { to.write_at(i, from.read_at(i)) }
+        }
+    }
+}
+
+/// One FastRPC call for all of the NPU's segments and vectors.
+priv fn Rig.put_batch(r: Rig, l: Loaded, tokens: u64) needs { std.Unsafe } {
+    let ops: Vec<tri_compute.blood_htp.OpReq> = []
+    let buf = r.buffer.buf_id
+    // The weights don't change after the DSP has seen them once. The inputs do, in every run.
+    let flags = if l.seen { tri_compute.blood_htp.F_A_CLEAN } else { 0 }
+    for s in l.plan.segments {
+        if s.engine != NPU { continue }
+        for t in 0..tokens {
+            let x = tri_compute.layout.X_AT + (s.matrix * tri_compute.layout.MAX_TOKENS + t) * tri_compute.layout.X_BYTES
+            let y = tri_compute.layout.Y_AT + (t * tri_compute.layout.OUTPUTS + s.out()) * 4
+            ops.push(tri_compute.blood_htp.tern_puli_gemv_req(
+                s.rows.to_u32(),
+                tri_compute.layout.COLS.to_u32(),
+                tri_compute.blood_htp.BufRef { buf, off: s.at.to_u32() },
+                tri_compute.blood_htp.BufRef { buf, off: x.to_u32() },
+                tri_compute.blood_htp.BufRef { buf, off: y.to_u32() },
+                flags,
+            ))
+        }
+    }
+    r.session.prepare_batch(ops)
+}
+
+/// Runs the plan once, all of its engines at the same time, on the inputs that `offset` picks, after
+/// filling the outputs with NaN. [[Rig.check]] then tells whether the results are right.
+pub fn Rig.run(r: Rig, d: tri_compute.fastrpc.Driver, mut l: Loaded, w: Way, offset: u64) -> Sample
+    needs { tri_compute.work.Kernel, tri_compute.vulkan.Win32, tri_compute.vulkan.Vk, std.Unsafe }
+    fails { tri_compute.vulkan.Error, tri_compute.fastrpc.Error }
+    requires offset < tri_compute.synth.OFFSETS && w.tokens <= tri_compute.layout.MAX_TOKENS
+{
+    let cpu_rows = l.plan.rows(CPU)
+    let npu = l.plan.rows(NPU) > 0
+    let first_matrix: u64 = 1
+    let last_matrix: u64 = 0
+    for s in l.plan.segments {
+        if s.engine == CPU {
+            first_matrix = std.num.min(first_matrix, s.matrix)
+            last_matrix = std.num.max(last_matrix, s.matrix)
+        }
+    }
+    let p = r.job()
+    let job = p.read()
+    job.tokens = w.tokens
+    job.offset = offset
+    job.first_matrix = first_matrix
+    p.write(job)
+    r.put_inputs(w.tokens, offset)
+    r.crew.work(tri_compute.work.POISON, tri_compute.work.UNITS)
+    if npu { r.put_batch(l, w.tokens) }
+    if w.cold { r.crew.work(tri_compute.work.FLUSH, tri_compute.work.FLUSH_UNITS) }
+
+    // The GPU falls asleep during the flush, which it wouldn't between two layers of a model. An empty
+    // submission wakes it; no cache learns anything from that.
+    if l.plan.rows(GPU) > 0 { let _ = r.gpu.submit(l.empty, true)? }
+    let program = l.programs[if w.tokens == 1 { 0 } else { w.tokens / 8 }]
+    r.crew.launch(tri_compute.crew.Orders {
+        threads: if cpu_rows > 0 { w.threads } else { 0 }
+        quantize_units: if cpu_rows > 0 { (last_matrix + 1 - first_matrix) * w.tokens * tri_compute.work.QUANTIZE_PARTS } else { 0 }
+        row_units: cpu_rows / tri_compute.work.UNIT_ROWS
+        npu
+    })
+    let gpu = tri_compute.crew.Span {}
+    let gpu_busy: u64 = 0
+    let gpu_error: Option<tri_compute.vulkan.Error> = .None
+    if program is .Some(q) {
+        gpu.start = r.crew.clock()
+        match try r.gpu.submit(q, true) {
+            .Ok(t) => { gpu_busy = t.gpu_ns }
+            .Err(e) => { gpu_error = .Some(e) }
+        }
+        gpu.end = r.crew.clock()
+    }
+    // Whatever happened to the GPU, the others are still at work.
+    let j = r.crew.join()
+    if gpu_error is .Some(e) { fail e }
+    if j.npu_code != 0 { fail tri_compute.fastrpc.Error { op: "remote_handle64_invoke(exec_batch)", code: j.npu_code.to_u32() } }
+    let npu_busy: u64 = 0
+    if npu {
+        npu_busy = r.session.batch_result()?.total_dsp_us * 1000
+        l.seen = true
+    }
+    Sample { wall: j.wall, cpu: j.cpu, gpu, npu: j.npu, gpu_busy, npu_busy }
+}
+
+/// Compares every output of the last run with its reference. One verdict per engine.
+pub fn Rig.check(r: Rig, l: Loaded, tokens: u64) -> [Verdict; 3] needs { tri_compute.work.Kernel, std.Unsafe } {
+    r.crew.work(tri_compute.work.CHECK, tri_compute.work.UNITS)
+    let findings: std.ffi.Ptr<tri_compute.work.Finding> = std.ffi.Ptr.from_raw(r.job().read().findings)
+    let out: [Verdict; 3] = [Verdict {}; 3]
+    let unit: u64 = 0
+    for s in l.plan.segments {
+        let units = s.rows / tri_compute.work.UNIT_ROWS
+        for i in 0..units {
+            let f = findings.read_at(unit + i)
+            let edge = if i == 0 || i + 1 == units { f.rounded } else { 0.0 }
+            out[s.engine].merge(Verdict { count: tri_compute.work.UNIT_ROWS * tokens, nans: f.nans, rounded: f.rounded, exact: f.exact, edge, off: f.off, all: f.all })
+        }
+        unit += units
+    }
+    out
+}

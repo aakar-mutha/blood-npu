@@ -1,0 +1,256 @@
+/// The CPU's share: the NEON `SDOT` kernels of `puli.ternary`, on raw addresses because their operands lie
+/// in memory from the DSP's driver, which Blood has no slice of.
+///
+/// `x` is quantized to 8 bits, one scale per 128. The gains are exact multiples of 1/50, so within a block
+/// all arithmetic is exact in `i32` and the 8-bit `x` is the only approximation.
+namespace tri_compute.cpu
+
+/// Weights per scale byte, and elements of `x` per scale.
+pub const BLOCK: u64 = 128
+const COLS: u64 = tri_compute.layout.COLS
+/// Blocks in a row.
+pub const BLOCKS: u64 = COLS / BLOCK
+
+/// The gains `[0.62, 0.86, 1.12, 1.48]` times 50.
+const GAINS: [i32; 4] = [31, 43, 56, 74]
+/// Undoes the 50 in [[GAINS]] and the 64 of a weight held in a byte's top two bits.
+const TERN_UNIT: f32 = 0.0003125
+
+/// `2^((code - 128) / 24)` for each scale byte.
+priv fn exp2_table() -> [f32; 256] {
+    let t: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 { t[i] = std.f64.pow(2.0, (i.to_f64() - 128.0) / 24.0).to_f32() }
+    t
+}
+
+/// The four [[GAINS]] named by each gain byte.
+priv fn gain_table() -> [i32; 1024] {
+    let t: [i32; 1024] = [0; 1024]
+    for i in 0..256u64 {
+        for k in 0..4u64 { t[i * 4 + k] = GAINS[(i >> (2 * k)) & 3] }
+    }
+    t
+}
+
+/// The same as `i8`, four copies of each.
+priv fn wide_gain_table() -> [u8; 4096] {
+    let t: [u8; 4096] = [0; 4096]
+    for i in 0..256u64 {
+        for k in 0..16u64 { t[i * 16 + k] = GAINS[(i >> (2 * (k / 4))) & 3].to_u8() }
+    }
+    t
+}
+
+const EXP2: [f32; 256] = exp2_table()
+const GAIN_LUT: [i32; 1024] = gain_table()
+const WIDE_GAIN_LUT: [u8; 4096] = wide_gain_table()
+
+/// Addresses of a segment's arrays.
+@derive(Copy)
+pub struct Weights {
+    pub q2: u64
+    pub g: u64
+    pub s: u64
+    pub r: u64
+}
+
+/// Addresses of vector 0's quantized elements and scales, and of its outputs. The next vector's follow
+/// after [[COLS]] elements, [[BLOCKS]] scales and `layout.OUTPUTS` outputs.
+@derive(Copy)
+pub struct Vectors {
+    pub q8: u64
+    pub scale: u64
+    pub y: u64
+}
+
+// --- Quantization ------------------------------------------------------------------------------
+
+/// Quantizes `blocks` blocks of the `f32` at `x`, to `z[i] = q[i] * scale[i / 128]`. Each run of 64 is
+/// stored as elements 0, 4, 8 and so on, then 1, 5, 9, and likewise from 2 and from 3, which is how the
+/// kernels unpack the weights.
+@overflow(wrap)
+pub fn quantize(q8: u64, scale: u64, x: u64, blocks: u64) needs { std.Unsafe } {
+    let from: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(x)
+    let to: std.ffi.MutPtr<u8> = std.ffi.MutPtr.from_raw(q8)
+    let scales: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(scale)
+    for b in 0..blocks {
+        let peak = peak_abs(x + b * BLOCK * 4)
+        // A block of zeros, or one too small to divide by, quantizes to zero.
+        let inv: f32 = if peak > 1.0e-30 { 127.0 / peak } else { 0.0 }
+        scales.write_at(b, if peak > 1.0e-30 { peak / 127.0 } else { 0.0 })
+        for run in 0..2u64 {
+            let at = b * BLOCK + run * 64
+            for i in 0..16u64 {
+                for lane in 0..4u64 { to.write_at(at + lane * 16 + i, nearest(from.read_at(at + 4 * i + lane) * inv)) }
+            }
+        }
+    }
+}
+
+/// `x` rounded to the nearest integer, ties to even, as an `i8`'s bits. For `|x| <= 127`: adding
+/// 1.5 * 2^23 leaves the integer in the low mantissa bits.
+@inline(always)
+priv fn nearest(x: f32) -> u8 { (x + 12_582_912.0).to_bits().to_u8() }
+
+@inline @overflow(wrap)
+priv fn peak_abs(x: u64) -> f32 needs { std.Unsafe } {
+    let from: std.ffi.Ptr<simd<f32, 4>> = std.ffi.Ptr.from_raw(x)
+    let m = std.simd.f32x4.splat(0.0)
+    for i in 0..BLOCK / 4 { m = std.simd.f32x4.max(m, std.simd.f32x4.abs(from.read_at(i))) }
+    std.simd.f32x4.reduce_max(m)
+}
+
+// --- One vector --------------------------------------------------------------------------------
+
+/// Writes the products of `rows` rows from row `first` of the segment `w` to `y`, on.
+@overflow(wrap)
+pub fn rows_one(w: Weights, first: u64, rows: u64, v: Vectors) needs { std.Unsafe } {
+    let z: std.ffi.Ptr<simd<i8, 16>> = std.ffi.Ptr.from_raw(v.q8)
+    let zs: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(v.scale)
+    let y: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(v.y)
+    let factor: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(w.r)
+    for i in 0..rows {
+        let r = first + i
+        let bits: std.ffi.Ptr<simd<i8, 16>> = std.ffi.Ptr.from_raw(w.q2 + r * (COLS / 4))
+        let gain: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(w.g + r * (COLS / 64))
+        let scale: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(w.s + r * BLOCKS)
+        let acc = std.simd.f32x4.splat(0.0)
+        for b in 0..BLOCKS {
+            let s = add_64(std.simd.i32x4.splat(0), bits.read_at(b * 2), gain.read_at(b * 2), z.add(b * 8))
+            s = add_64(s, bits.read_at(b * 2 + 1), gain.read_at(b * 2 + 1), z.add(b * 8 + 4))
+            acc = std.simd.f32x4.fma(s.to_f32(), std.simd.f32x4.splat(EXP2[scale.read_at(b).to_u64()] * zs.read_at(b)), acc)
+        }
+        y.write_at(i, acc.reduce_add() * (factor.read_at(r) * TERN_UNIT))
+    }
+}
+
+/// Adds 64 weights' products. A shift brings one weight of every byte to its top two bits, where the
+/// masked byte reads as -64, 0 or 64. Lane `i` of the products then covers bytes `4i..4i + 4`, whose
+/// 16 weights share gain `i`.
+@inline(always) @overflow(wrap)
+priv fn add_64(sum: simd<i32, 4>, v: simd<i8, 16>, gain: u8, z: std.ffi.Ptr<simd<i8, 16>>) -> simd<i32, 4> needs { std.Unsafe } {
+    let top = std.simd.i8x16.splat(-64)
+    let s = std.simd.i8x16.sdot(std.simd.i32x4.splat(0), v << std.simd.i8x16.splat(6), z.read_at(0))
+    s = std.simd.i8x16.sdot(s, (v << std.simd.i8x16.splat(4)) & top, z.read_at(1))
+    s = std.simd.i8x16.sdot(s, (v << std.simd.i8x16.splat(2)) & top, z.read_at(2))
+    s = std.simd.i8x16.sdot(s, v & top, z.read_at(3))
+    sum + s * std.simd.i32x4.load_slice(GAIN_LUT, gain.to_u64() * 4)
+}
+
+// --- Several vectors ---------------------------------------------------------------------------
+
+/// Rows expanded together by [[rows_many]].
+const TILE_ROWS: u64 = 16
+/// Columns per pass: with 16 vectors, a pass stays inside the L1 cache.
+const TILE_COLS: u64 = 1024
+const TILE_BYTES: u64 = TILE_ROWS * TILE_COLS
+
+/// [[rows_one]] for `n` vectors, each row's weights read and expanded to 8 bits once for all of them.
+@overflow(wrap)
+pub fn rows_many(w: Weights, first: u64, rows: u64, v: Vectors, n: u64) needs { std.Unsafe }
+    requires n > 0 && n <= tri_compute.layout.MAX_TOKENS
+{
+    let tile: [u8; 16384] = [0; 16384]
+    let factor: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(w.r)
+    let y: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(v.y)
+    let i: u64 = 0
+    while i < rows {
+        let count = std.num.min(TILE_ROWS, rows - i)
+        let sums: [f32; 256] = [0.0; 256]
+        let c: u64 = 0
+        while c < COLS {
+            let cols = std.num.min(TILE_COLS, COLS - c)
+            for r in 0..count { expand_row(mut tile[r * TILE_COLS..r * TILE_COLS + cols], w, first + i + r, c) }
+            for r in 0..count {
+                let row = tile[r * TILE_COLS..r * TILE_COLS + cols]
+                let scale = w.s + (first + i + r) * BLOCKS + c / BLOCK
+                let t: u64 = 0
+                while t < n {
+                    if t + 4 <= n {
+                        dot_4(mut sums[r * 16 + t..r * 16 + t + 4], row, scale, v, t, c)
+                        t += 4
+                    } else {
+                        sums[r * 16 + t] += dot_1(row, scale, v, t, c)
+                        t += 1
+                    }
+                }
+            }
+            c += cols
+        }
+        for t in 0..n {
+            for r in 0..count {
+                // The expanded weights carry the gains but not the 64 of the packed form.
+                y.write_at(t * tri_compute.layout.OUTPUTS + i + r, sums[r * 16 + t] * (factor.read_at(first + i + r) * (TERN_UNIT * 64.0)))
+            }
+        }
+        i += count
+    }
+}
+
+/// Columns `from..` of row `r` as `trit * GAINS[gain]`, which fits an `i8`, in the order of [[quantize]].
+@overflow(wrap)
+priv fn expand_row(mut out: [u8], w: Weights, r: u64, from: u64) needs { std.Unsafe } {
+    let bits: std.ffi.Ptr<simd<i8, 16>> = std.ffi.Ptr.from_raw(w.q2 + (r * COLS + from) / 4)
+    let gain: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(w.g + (r * COLS + from) / 64)
+    let six = std.simd.i8x16.splat(6)
+    for i in 0..out.len() / 64 {
+        let b = bits.read_at(i)
+        let g = std.simd.i8x16.load(WIDE_GAIN_LUT, gain.read_at(i).to_u64() * 16)
+        std.simd.i8x16.store(((b << six) >> six) * g, mut out, i * 64)
+        std.simd.i8x16.store(((b << std.simd.i8x16.splat(4)) >> six) * g, mut out, i * 64 + 16)
+        std.simd.i8x16.store(((b << std.simd.i8x16.splat(2)) >> six) * g, mut out, i * 64 + 32)
+        std.simd.i8x16.store((b >> six) * g, mut out, i * 64 + 48)
+    }
+}
+
+/// The exact dot product of 128 pairs of `i8`, spread over four lanes.
+@inline(always) @overflow(wrap)
+priv fn dot_128(w: [u8], z: std.ffi.Ptr<simd<i8, 16>>) -> simd<i32, 4> needs { std.Unsafe } {
+    let s = std.simd.i32x4.splat(0)
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 0), z.read_at(0))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 16), z.read_at(1))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 32), z.read_at(2))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 48), z.read_at(3))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 64), z.read_at(4))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 80), z.read_at(5))
+    s = std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 96), z.read_at(6))
+    std.simd.i8x16.sdot(s, std.simd.i8x16.load(w, 112), z.read_at(7))
+}
+
+@overflow(wrap)
+priv fn dot_1(row: [u8], scale: u64, v: Vectors, t: u64, from: u64) -> f32 needs { std.Unsafe } {
+    let z: std.ffi.Ptr<simd<i8, 16>> = std.ffi.Ptr.from_raw(v.q8 + t * COLS + from)
+    let zs: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(v.scale + (t * BLOCKS + from / BLOCK) * 4)
+    let codes: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(scale)
+    let acc = std.simd.f32x4.splat(0.0)
+    for b in 0..row.len() / BLOCK {
+        let s = dot_128(row[b * BLOCK..(b + 1) * BLOCK], z.add(b * 8))
+        acc = std.simd.f32x4.fma(s.to_f32(), std.simd.f32x4.splat(EXP2[codes.read_at(b).to_u64()] * zs.read_at(b)), acc)
+    }
+    acc.reduce_add()
+}
+
+/// Adds one row's products with vectors `t..t + 4`, for the columns from `from` that `row` holds.
+@overflow(wrap)
+priv fn dot_4(mut out: [f32], row: [u8], scale: u64, v: Vectors, t: u64, from: u64) needs { std.Unsafe } requires out.len() == 4 {
+    let z: std.ffi.Ptr<simd<i8, 16>> = std.ffi.Ptr.from_raw(v.q8 + t * COLS + from)
+    let zs: std.ffi.Ptr<f32> = std.ffi.Ptr.from_raw(v.scale + (t * BLOCKS + from / BLOCK) * 4)
+    let codes: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw(scale)
+    let next = COLS / 16
+    let a0 = std.simd.f32x4.splat(0.0)
+    let a1 = a0
+    let a2 = a0
+    let a3 = a0
+    for b in 0..row.len() / BLOCK {
+        let w = row[b * BLOCK..(b + 1) * BLOCK]
+        let e = EXP2[codes.read_at(b).to_u64()]
+        a0 = std.simd.f32x4.fma(dot_128(w, z.add(b * 8)).to_f32(), std.simd.f32x4.splat(e * zs.read_at(b)), a0)
+        a1 = std.simd.f32x4.fma(dot_128(w, z.add(next + b * 8)).to_f32(), std.simd.f32x4.splat(e * zs.read_at(BLOCKS + b)), a1)
+        a2 = std.simd.f32x4.fma(dot_128(w, z.add(2 * next + b * 8)).to_f32(), std.simd.f32x4.splat(e * zs.read_at(2 * BLOCKS + b)), a2)
+        a3 = std.simd.f32x4.fma(dot_128(w, z.add(3 * next + b * 8)).to_f32(), std.simd.f32x4.splat(e * zs.read_at(3 * BLOCKS + b)), a3)
+    }
+    out[0] += a0.reduce_add()
+    out[1] += a1.reduce_add()
+    out[2] += a2.reduce_add()
+    out[3] += a3.reduce_add()
+}

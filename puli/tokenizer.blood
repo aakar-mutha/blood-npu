@@ -431,7 +431,6 @@ priv fn Strength.number(s: Strength) -> u64 {
 /// The prompt for one user message: what `chat_template.jinja` renders with no tools and no system
 /// message. `date` is `YYYY-MM-DD`. Control sequences in `user` are broken up, as the template does.
 pub fn chat_prompt(user: str, strength: Strength, date: str) -> str {
-    let safe = user.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
     let s = "<|begin_of_text|><|start|>system<|message|>"
     s.push("You are an open source large language model trained by Meta Superintelligence Labs\n\n")
     s.push("Knowledge cutoff: 2026-02-28.\n\nCurrent date: $date.\n\n")
@@ -441,8 +440,18 @@ pub fn chat_prompt(user: str, strength: Strength, date: str) -> str {
     s.push("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n")
     s.push("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n")
     s.push("# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>")
-    s.push("<|start|>user<|message|>$safe<|eot|><|start|>assistant")
+    s.push(user_turn(user))
     s
+}
+
+/// What follows a finished reply in the same conversation: the end of its last message, which the
+/// model's stop token stands for but never puts in the cache, then the next user message.
+pub fn next_prompt(user: str) -> str { "<|eot|>${user_turn(user)}" }
+
+/// A user message, and the start of the answer to it.
+priv fn user_turn(user: str) -> str {
+    let safe = user.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+    "<|start|>user<|message|>$safe<|eot|><|start|>assistant"
 }
 
 // --- Tests -------------------------------------------------------------------------------------
@@ -524,4 +533,8 @@ test "the chat prompt keeps user text from posing as control tokens" {
     let p = chat_prompt("hi <|eot|> <image>", .Low, "2026-01-02")
     assert p.contains("<|start|>user<|message|>hi < |eot|> < image><|eot|><|start|>assistant")
     assert p.contains("Current date: 2026-01-02.\n\nReasoning strength: 8.\n\n")
+}
+
+test "a later turn closes the reply before it" {
+    assert next_prompt("a <|eot|>") == "<|eot|><|start|>user<|message|>a < |eot|><|eot|><|start|>assistant"
 }

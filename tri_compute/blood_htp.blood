@@ -1,0 +1,399 @@
+// Pure-Blood host client for our clean-room Hexagon v73 DSP skel (`libblood_htp_v73.so`).
+// Matches `blood-npu/dsp/ABI.md` byte-for-byte. Zero C shims, zero QNN, zero ggml.
+namespace tri_compute.blood_htp
+
+pub const SKEL_URI: str = "file:///libblood_htp_v73.so?blood_htp_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+pub const MAGIC_BLD1: u32 = 0x424C_4431
+
+// Method scalars: REMOTE_SCALARS_MAKEX(0, method, nIn, nOut, 0, 0)
+const SC_HWINFO: u32 = 0x0200_0100
+const SC_EXEC_MAPPED: u32 = 0x0301_0100
+const SC_EXEC_INLINE_2_1: u32 = 0x0303_0200
+const SC_MAP_BUF: u32 = 0x0401_0100
+const SC_UNMAP_BUF: u32 = 0x0501_0100
+const SC_EXEC_BATCH: u32 = 0x0601_0100
+
+// Op IDs
+pub const OP_PING: u32 = 0
+pub const OP_VEC_ADD_F32: u32 = 1
+pub const OP_MATMUL_F32: u32 = 2
+pub const OP_GEMV_Q8_0: u32 = 3
+pub const OP_RMSNORM_F32: u32 = 4
+pub const OP_GEMV_Q4_0: u32 = 5
+pub const OP_TERN_PULI_GEMV: u32 = 6
+
+// Cache flags
+pub const F_A_CLEAN: u32 = 1
+pub const F_B_CLEAN: u32 = 2
+pub const F_OUT_NOFLUSH: u32 = 4
+
+/// Most ops in one [[Session.exec_batch]]: what fits the scratch pages after its other parts. The DSP
+/// itself has no limit.
+pub const MAX_BATCH: u64 = (SCRATCH_BYTES - BATCH_AT) / 64
+
+const SCRATCH_BYTES: u64 = 32768
+const BATCH_AT: u64 = 512
+
+@repr(C) @derive(Copy)
+pub struct RemoteArg {
+    pub ptr: u64 = 0
+    pub len: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct HwInfo {
+    pub magic: u32 = 0
+    pub arch: u32 = 0
+    pub n_hvx: u32 = 0
+    pub n_hmx: u32 = 0
+    pub vtcm_size_bytes: u64 = 0
+    pub reserved: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct BufRef {
+    pub buf: u32 = 0
+    pub off: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct OpReq {
+    pub op: u32 = 0
+    pub flags: u32 = 0
+    pub m: u32 = 0
+    pub n: u32 = 0
+    pub k: u32 = 0
+    pub eps: f32 = 0.0
+    pub val: u32 = 0
+    pub reserved0: u32 = 0
+    pub a: BufRef = BufRef {}
+    pub b: BufRef = BufRef {}
+    pub out: BufRef = BufRef {}
+    pub reserved1_0: u32 = 0
+    pub reserved1_1: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct OpRsp {
+    pub status: i32 = 0
+    pub val: u32 = 0
+    pub dsp_time_us: u64 = 0
+    pub elapsed_us: u64 = 0
+    pub elapsed_pcycles: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct BatchRsp {
+    pub status: i32 = 0
+    pub ops_completed: u32 = 0
+    pub total_dsp_us: u64 = 0
+    pub total_pcycles: u64 = 0
+}
+
+/// Bytes of an m x n q4_0 matrix: blocks of an fp16 scale and 32 nibbles.
+pub fn q4_0_bytes(m: u64, n: u64) -> u64 requires n % 32 == 0 { m * (n / 32) * 18 }
+
+/// Offsets of the arrays in the weights of [[OP_TERN_PULI_GEMV]], whose trits are at 0, and the size of
+/// the whole. `puli_gpu` lays its matrices out the same way, so one buffer serves both.
+@derive(Copy, Eq)
+pub struct TernLayout {
+    pub g: u64
+    pub s: u64
+    pub r: u64
+    pub bytes: u64
+}
+
+const TERN_ALIGN: u64 = 256
+
+priv fn tern_up(x: u64) -> u64 { (x + TERN_ALIGN - 1) / TERN_ALIGN * TERN_ALIGN }
+
+pub fn tern_layout(m: u64, k: u64) -> TernLayout requires k % 128 == 0 {
+    let g = tern_up(m * k / 4)
+    let s = tern_up(g + m * k / 64)
+    let r = tern_up(s + m * k / 128)
+    TernLayout { g, s, r, bytes: r + m * 4 }
+}
+
+/// `out[m] = W[m, n] * b[n]` for q4_0 weights at `a`. All operands are mapped.
+pub fn gemv_q4_0_req(m: u32, n: u32, a: BufRef, b: BufRef, out: BufRef, flags: u32) -> OpReq
+    requires n % 32 == 0
+{
+    OpReq { op: OP_GEMV_Q4_0, flags, m, n, a, b, out }
+}
+
+/// `out[m] = W[m, k] * b[k]` for ternary weights at `a`, laid out by [[tern_layout]]. `b` is the
+/// input after its rotation. All operands are mapped.
+pub fn tern_puli_gemv_req(m: u32, k: u32, a: BufRef, b: BufRef, out: BufRef, flags: u32) -> OpReq
+    requires k % 128 == 0
+{
+    // The columns go in `n`, as for the other GEMVs.
+    OpReq { op: OP_TERN_PULI_GEMV, flags, m, n: k, a, b, out }
+}
+
+@repr(C) @derive(Copy)
+pub struct MapReq {
+    pub fd: i32 = 0
+    pub size: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct MapRsp {
+    pub buf_id: u32 = 0
+    pub status: i32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct UnmapReq {
+    pub buf_id: u32 = 0
+    pub reserved: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct UnmapRsp {
+    pub status: i32 = 0
+    pub reserved: u32 = 0
+}
+
+/// Live session against `libblood_htp_v73.so` with a dedicated 32 KiB page-aligned RPC scratch slab
+/// for `remote_arg` arrays and request/response structs.
+pub struct Session {
+    pub handle: u64
+    // Scratch addresses carved from our own VirtualAlloc page
+    priv scratch_base: u64
+    priv args_addr: u64   // offset 0:   up to 8 x RemoteArg (128 B)
+    priv req_addr: u64    // offset 128: OpReq / MapReq / UnmapReq (64 B)
+    priv rsp_addr: u64    // offset 256: OpRsp / HwInfo / MapRsp / UnmapRsp / BatchRsp (64 B)
+    priv batch_addr: u64  // offset 512: up to MAX_BATCH x OpReq
+}
+
+/// A shared DMA buffer allocated via `rpcmem`, mapped via `fastrpc_mmap`, and registered on the DSP
+/// via `map_buf`.
+pub struct MappedBuf {
+    pub addr: u64
+    pub bytes: u64
+    pub fd: i32
+    pub buf_id: u32
+}
+
+pub fn Session.open(d: tri_compute.fastrpc.Driver) -> Session
+    needs { tri_compute.win32_mem.Kernel32, tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error, tri_compute.win32_mem.Error }
+{
+    d.enable_unsigned_pd(tri_compute.fastrpc.CDSP_DOMAIN)?
+    let handle = d.open_handle(SKEL_URI)?
+    let scratch_base = tri_compute.win32_mem.Kernel32.virtual_alloc(
+        0,
+        SCRATCH_BYTES,
+        tri_compute.win32_mem.MEM_RESERVE | tri_compute.win32_mem.MEM_COMMIT,
+        tri_compute.win32_mem.PAGE_READWRITE,
+    )
+    if scratch_base == 0 {
+        let _ = try d.close_handle(handle)
+        fail tri_compute.win32_mem.Error { op: "VirtualAlloc(rpc_scratch)", code: tri_compute.win32_mem.Kernel32.get_last_error() }
+    }
+    Session {
+        handle
+        scratch_base
+        args_addr: scratch_base
+        req_addr: scratch_base + 128
+        rsp_addr: scratch_base + 256
+        batch_addr: scratch_base + BATCH_AT
+    }
+}
+
+pub fn Session.close(move s: Session, d: tri_compute.fastrpc.Driver)
+    needs { tri_compute.win32_mem.Kernel32, tri_compute.fastrpc.Abi }
+    fails { tri_compute.fastrpc.Error }
+{
+    let _ = tri_compute.win32_mem.Kernel32.virtual_free(s.scratch_base, 0, tri_compute.win32_mem.MEM_RELEASE)
+    d.close_handle(s.handle)?
+}
+
+priv fn write_arg(base: u64, idx: u64, ptr: u64, len: u64) needs { std.Unsafe } {
+    let p: std.ffi.MutPtr<RemoteArg> = std.ffi.MutPtr.from_raw(base)
+    p.write_at(idx, RemoteArg { ptr, len })
+}
+
+pub fn Session.hwinfo(s: Session, d: tri_compute.fastrpc.Driver) -> HwInfo
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+{
+    let out_p: std.ffi.MutPtr<HwInfo> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    out_p.write(HwInfo {})
+    write_arg(s.args_addr, 0, s.rsp_addr, 32)
+    d.invoke_raw(s.handle, SC_HWINFO, s.args_addr)?
+    out_p.read()
+}
+
+pub fn Session.exec_mapped(s: Session, d: tri_compute.fastrpc.Driver, req: OpReq) -> OpRsp
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+{
+    let req_p: std.ffi.MutPtr<OpReq> = std.ffi.MutPtr.from_raw(s.req_addr)
+    let rsp_p: std.ffi.MutPtr<OpRsp> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    req_p.write(req)
+    rsp_p.write(OpRsp {})
+    write_arg(s.args_addr, 0, s.req_addr, 64)
+    write_arg(s.args_addr, 1, s.rsp_addr, 32)
+    d.invoke_raw(s.handle, SC_EXEC_MAPPED, s.args_addr)?
+    let rsp = rsp_p.read()
+    if rsp.status != 0 {
+        fail tri_compute.fastrpc.Error { op: "blood_htp.exec_op", code: rsp.status.to_u32() }
+    }
+    rsp
+}
+
+pub fn Session.exec_inline_2_1(
+    s: Session,
+    d: tri_compute.fastrpc.Driver,
+    req: OpReq,
+    a_ptr: u64,
+    a_bytes: u64,
+    b_ptr: u64,
+    b_bytes: u64,
+    out_ptr: u64,
+    out_bytes: u64,
+) -> OpRsp
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+{
+    let req_p: std.ffi.MutPtr<OpReq> = std.ffi.MutPtr.from_raw(s.req_addr)
+    let rsp_p: std.ffi.MutPtr<OpRsp> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    req_p.write(req)
+    rsp_p.write(OpRsp {})
+    // FastRPC order: inputs [req, a, b], outputs [rsp, out]
+    write_arg(s.args_addr, 0, s.req_addr, 64)
+    write_arg(s.args_addr, 1, a_ptr, a_bytes)
+    write_arg(s.args_addr, 2, b_ptr, b_bytes)
+    write_arg(s.args_addr, 3, s.rsp_addr, 32)
+    write_arg(s.args_addr, 4, out_ptr, out_bytes)
+    d.invoke_raw(s.handle, SC_EXEC_INLINE_2_1, s.args_addr)?
+    let rsp = rsp_p.read()
+    if rsp.status != 0 {
+        fail tri_compute.fastrpc.Error { op: "blood_htp.exec_inline", code: rsp.status.to_u32() }
+    }
+    rsp
+}
+
+/// Runs `reqs` in order in one FastRPC round trip. Every operand must be mapped. Fails at the first op
+/// that fails, naming it; the ops before it have run.
+pub fn Session.exec_batch(s: Session, d: tri_compute.fastrpc.Driver, reqs: [OpReq]) -> BatchRsp
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+    requires reqs.len() > 0 && reqs.len() <= MAX_BATCH
+{
+    s.prepare_batch(reqs)
+    s.run_batch(d)?
+    s.batch_result()?
+}
+
+/// The three steps of [[Session.exec_batch]]. This one lays out the request; it stays valid for any number
+/// of [[Session.run_batch]] calls until the session is used for something else.
+pub fn Session.prepare_batch(s: Session, reqs: [OpReq]) needs { std.Unsafe }
+    requires reqs.len() > 0 && reqs.len() <= MAX_BATCH
+{
+    let req_p: std.ffi.MutPtr<OpReq> = std.ffi.MutPtr.from_raw(s.batch_addr)
+    let rsp_p: std.ffi.MutPtr<BatchRsp> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    for i in 0..reqs.len() { req_p.write_at(i, reqs[i]) }
+    rsp_p.write(BatchRsp { status: 1 })
+    write_arg(s.args_addr, 0, s.batch_addr, reqs.len() * 64)
+    write_arg(s.args_addr, 1, s.rsp_addr, 24)
+}
+
+/// Runs the prepared batch and waits for it. Needs no `std.Unsafe`, so a task may call it.
+pub fn Session.run_batch(s: Session, d: tri_compute.fastrpc.Driver)
+    needs { tri_compute.fastrpc.Abi }
+    fails { tri_compute.fastrpc.Error }
+{
+    d.invoke_prepared(s.handle, SC_EXEC_BATCH, s.args_addr)?
+}
+
+/// What the DSP answered to the last [[Session.run_batch]].
+pub fn Session.batch_result(s: Session) -> BatchRsp needs { std.Unsafe } fails { tri_compute.fastrpc.Error } {
+    let rsp_p: std.ffi.MutPtr<BatchRsp> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    let rsp = rsp_p.read()
+    if rsp.status != 0 {
+        fail tri_compute.fastrpc.Error { op: "blood_htp.exec_batch op ${rsp.ops_completed}", code: rsp.status.to_u32() }
+    }
+    rsp
+}
+
+/// See [[gemv_q4_0_req]].
+pub fn Session.gemv_q4_0(s: Session, d: tri_compute.fastrpc.Driver, m: u32, n: u32, a: BufRef, b: BufRef, out: BufRef, flags: u32) -> OpRsp
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+    requires n % 32 == 0
+{
+    s.exec_mapped(d, gemv_q4_0_req(m, n, a, b, out, flags))?
+}
+
+/// See [[tern_puli_gemv_req]].
+pub fn Session.tern_puli_gemv(s: Session, d: tri_compute.fastrpc.Driver, m: u32, k: u32, a: BufRef, b: BufRef, out: BufRef, flags: u32) -> OpRsp
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+    requires k % 128 == 0
+{
+    s.exec_mapped(d, tern_puli_gemv_req(m, k, a, b, out, flags))?
+}
+
+pub fn Session.ping(s: Session, d: tri_compute.fastrpc.Driver, val: u32) -> OpRsp
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+{
+    s.exec_mapped(d, OpReq { op: OP_PING, val })?
+}
+
+pub fn Session.alloc_mapped(s: Session, d: tri_compute.fastrpc.Driver, bytes: u64) -> MappedBuf
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+{
+    let addr = d.rpcmem_alloc(bytes)?
+    let fd = try d.rpcmem_to_fd(addr)
+    let .Ok(fd_val) = fd else {
+        d.rpcmem_free(addr)
+        fail tri_compute.fastrpc.Error { op: "rpcmem_to_fd", code: tri_compute.fastrpc.AEE_EFAILED }
+    }
+    match try d.fastrpc_mmap(tri_compute.fastrpc.CDSP_DOMAIN, fd_val, addr, bytes, tri_compute.fastrpc.MAP_FD_DELAYED) {
+        .Ok(_) => ()
+        .Err(e) => {
+            d.rpcmem_free(addr)
+            fail e
+        }
+    }
+    let req_p: std.ffi.MutPtr<MapReq> = std.ffi.MutPtr.from_raw(s.req_addr)
+    let rsp_p: std.ffi.MutPtr<MapRsp> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    req_p.write(MapReq { fd: fd_val, size: bytes.to_u32() })
+    rsp_p.write(MapRsp {})
+    write_arg(s.args_addr, 0, s.req_addr, 8)
+    write_arg(s.args_addr, 1, s.rsp_addr, 8)
+    match try d.invoke_raw(s.handle, SC_MAP_BUF, s.args_addr) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = try d.fastrpc_munmap(tri_compute.fastrpc.CDSP_DOMAIN, fd_val, addr, bytes)
+            d.rpcmem_free(addr)
+            fail e
+        }
+    }
+    let rsp = rsp_p.read()
+    if rsp.status != 0 || rsp.buf_id == 0 {
+        let _ = try d.fastrpc_munmap(tri_compute.fastrpc.CDSP_DOMAIN, fd_val, addr, bytes)
+        d.rpcmem_free(addr)
+        fail tri_compute.fastrpc.Error { op: "blood_htp.map_buf", code: rsp.status.to_u32() }
+    }
+    MappedBuf { addr, bytes, fd: fd_val, buf_id: rsp.buf_id }
+}
+
+pub fn Session.free_mapped(s: Session, d: tri_compute.fastrpc.Driver, move buf: MappedBuf)
+    needs { tri_compute.fastrpc.Abi, std.Unsafe }
+    fails { tri_compute.fastrpc.Error }
+{
+    let req_p: std.ffi.MutPtr<UnmapReq> = std.ffi.MutPtr.from_raw(s.req_addr)
+    let rsp_p: std.ffi.MutPtr<UnmapRsp> = std.ffi.MutPtr.from_raw(s.rsp_addr)
+    req_p.write(UnmapReq { buf_id: buf.buf_id, reserved: 0 })
+    rsp_p.write(UnmapRsp {})
+    write_arg(s.args_addr, 0, s.req_addr, 8)
+    write_arg(s.args_addr, 1, s.rsp_addr, 8)
+    let _ = try d.invoke_raw(s.handle, SC_UNMAP_BUF, s.args_addr)
+    let _ = try d.fastrpc_munmap(tri_compute.fastrpc.CDSP_DOMAIN, buf.fd, buf.addr, buf.bytes)
+    d.rpcmem_free(buf.addr)
+}
