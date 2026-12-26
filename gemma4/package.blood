@@ -1,0 +1,38 @@
+Package {
+    name: "gemma4"
+    version: "0.1.0"
+    entry: "gemma4.main"
+    ffi: Ffi {
+        symbols: [
+            // Memory (memory.Win32, memory.Copies).
+            "GlobalMemoryStatusEx"
+            "K32GetProcessMemoryInfo"
+            "GetCurrentProcess"
+            "EncodePointer"
+            "DecodePointer"
+            "VirtualUnlock"
+            "VirtualAlloc"
+            "VirtualFree"
+            "RtlMoveMemory"
+            // The NPU's driver (npu.Win32).
+            "GetLastError"
+            "GetProcAddress"
+            "LoadLibraryW"
+            "GetWindowsDirectoryW"
+            "GetModuleFileNameW"
+            "GetFullPathNameW"
+            "FindFirstFileW"
+            "FindNextFileW"
+            "FindClose"
+            "SetEnvironmentVariableA"
+            "_putenv_s"
+            "OpenSCManagerW"
+            "OpenServiceW"
+            "QueryServiceConfigW"
+            "CloseServiceHandle"
+            // Calls through GetProcAddress pointers (npu.Abi).
+            "@indirect"
+        ]
+        windows: Link { libs: ["advapi32"] }
+    }
+}

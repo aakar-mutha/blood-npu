@@ -1,0 +1,828 @@
+/// `gemma4.exe`: runs Gemma 4 E2B, text and vision, from its Hugging Face files, on the CPU and the Hexagon NPU's matrix
+/// unit, with no runtime but Blood's own.
+///
+/// Build with `BLOOD_CPU=oryon-1`. Without it the compiler assumes no dot-product instruction, and the kernels are
+/// built around that one.
+namespace gemma4
+
+const USAGE: str = "usage: gemma4.exe --model DIR --prompt TEXT [--prompt-file FILE] [--max-tokens N] [--raw] [--no-think]
+                  [--vision] [--image PATH --image-size WxH]
+                  [--backend cpu|tri] [--ctx N] [--kv-quant f16|q8] [--q8 | --bf16]
+                  [--temp T] [--top-p P] [--top-k K] [--seed N] [--dsp-dir DIR]
+       gemma4.exe --model DIR --chat [the options above, but no --prompt or --raw]
+       gemma4.exe --model DIR --score TEXT [--no-think] [--image PATH --image-size WxH] [--backend cpu|tri] [--q8 | --bf16]
+       gemma4.exe --help
+
+DIR holds Gemma 4 E2B's config.json, tokenizer.json and model.safetensors. With --vision or --image, the vision
+encoder is loaded too.
+
+--prompt streams the reply to stdout; everything else goes to stderr. --raw continues the text as it is, without the
+chat format. The model may think before it answers unless --no-think is given.
+--image PATH --image-size WxH passes a raw RGB24 image (W and H from 16 to 4096) along with --prompt or --score, and
+enables --vision.
+--chat answers one line of stdin at a time (or /file PATH for a message from a file, or /image W H RGB|PROMPT with
+--vision) and keeps the conversation in memory. /ingest W H RGB|META and /ingest_text META take in a screen or a note
+without answering. /status tells how full the memory is, /reset forgets it, /quit leaves.
+--score prints the five likeliest tokens after TEXT, taken as it is (or formatted with the image when --image is given),
+with their logits and probabilities.
+--backend tri reads prompts on the Hexagon NPU's matrix unit. All layers lie in memory that the NPU and the CPU share.
+--ctx sets the most tokens a conversation may have, 8192 unless given.
+--bf16 keeps the weights in twice the memory, for comparisons, and is slow. The default is --q8.
+--temp 0, the default, always takes the likeliest token."
+
+@derive(Copy, Eq)
+enum Backend { Cpu, Tri }
+
+/// Memory left for Windows and everything else.
+const SPARE: u64 = 512 << 20
+const CONTEXT: u64 = 8192
+/// The smallest and largest sides of an image.
+const SMALLEST_SIDE: u64 = 16
+const LARGEST_SIDE: u64 = 4096
+/// The token that starts every Gemma text.
+const BOS: u32 = 2
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn note(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+priv fn megabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e6, 1)} MB" }
+priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
+priv fn millis(ns: u64) -> str { fixed(ns.to_f64() / 1.0e6, 1) }
+
+/// `text` with spaces after it up to `width`.
+priv fn padded(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+// --- Command line ------------------------------------------------------------------------------
+
+@derive(Show)
+struct BadUsage { why: str }
+
+@derive(Show)
+struct BadImage { why: str }
+
+/// The weights, caches and buffers would take more than there is.
+@derive(Show)
+struct TooLittleMemory { need: u64, free: u64 }
+
+struct Options {
+    help: bool = false
+    model: str = ""
+    prompt: Option<str> = .None
+    prompt_file: str = ""
+    score: Option<str> = .None
+    chat: bool = false
+    raw: bool = false
+    think: bool = true
+    vision: bool = false
+    image: str = ""
+    image_w: u64 = 0
+    image_h: u64 = 0
+    form: gemma4.quant.Form = .Q8_0
+    backend: Backend = .Cpu
+    dsp_dir: str = ""
+    /// 0 for the default.
+    context: u64 = 0
+    format: gemma4.kv.Format = .F16
+    max_tokens: u64 = 256
+    sampling: gemma4.sampler.Settings = gemma4.sampler.Settings {}
+    seed: Option<u64> = .None
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options { help: args.is_empty() }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        let flag = true
+        match name {
+            "--help" | "-h" | "/?" => { o.help = true }
+            "--chat" => { o.chat = true }
+            "--raw" => { o.raw = true }
+            "--no-think" => { o.think = false }
+            "--vision" => { o.vision = true }
+            "--q8" => { o.form = .Q8_0 }
+            "--bf16" => { o.form = .BF16 }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--model" => { o.model = value.clone() }
+            "--prompt" => { o.prompt = .Some(value.clone()) }
+            "--prompt-file" => { o.prompt_file = value.clone() }
+            "--score" => { o.score = .Some(value.clone()) }
+            "--image" => {
+                o.image = value.clone()
+                o.vision = true
+            }
+            "--image-size" => {
+                let (w, h) = parse_image_size(value)?
+                o.image_w = w
+                o.image_h = h
+            }
+            "--backend" => {
+                o.backend = match value {
+                    "cpu" => .Cpu
+                    "tri" => .Tri
+                    _ => fail BadUsage { why: "unknown backend '$value'" }
+                }
+            }
+            "--dsp-dir" => { o.dsp_dir = value.clone() }
+            "--ctx" => {
+                o.context = parse_count(value)?
+                if o.context == 0 { fail BadUsage { why: "--ctx starts at 1" } }
+            }
+            "--kv-quant" => {
+                let .Some(f) = gemma4.kv.Format.parse(value) else { fail BadUsage { why: "--kv-quant is f16 or q8, not '$value'" } }
+                o.format = f
+            }
+            "--max-tokens" => { o.max_tokens = parse_count(value)? }
+            "--temp" => { o.sampling.temperature = parse_real(value, 100.0)? }
+            "--top-p" => { o.sampling.top_p = parse_real(value, 1.0)? }
+            "--top-k" => { o.sampling.top_k = parse_count(value)? }
+            "--seed" => { o.seed = .Some(parse_count(value)?) }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    if o.help { return o }
+    let jobs: u64 = 0
+    for asked in [o.prompt.is_some() || !o.prompt_file.is_empty(), o.score.is_some(), o.chat] { if asked { jobs += 1 } }
+    if o.model.is_empty() || jobs != 1 { fail BadUsage { why: "give --model with one of --prompt, --chat and --score" } }
+    if o.raw && o.prompt.is_none() && o.prompt_file.is_empty() { fail BadUsage { why: "--raw goes with --prompt only" } }
+    if o.form == .BF16 && o.backend == .Tri { fail BadUsage { why: "the NPU takes --q8 weights only" } }
+    if !o.image.is_empty() && (o.image_w == 0 || o.image_h == 0) { fail BadUsage { why: "--image requires --image-size WxH" } }
+    o
+}
+
+priv fn sides_fit(w: u64, h: u64) -> bool { w >= SMALLEST_SIDE && h >= SMALLEST_SIDE && w <= LARGEST_SIDE && h <= LARGEST_SIDE }
+
+priv fn parse_image_size(text: str) -> (u64, u64) fails { BadUsage } {
+    let sep = text.find("x") ?? (text.find("X") ?? text.len())
+    if sep == 0 || sep + 1 >= text.len() { fail BadUsage { why: "--image-size expects WxH, not '$text'" } }
+    let w = parse_count(text[..sep])?
+    let h = parse_count(text[sep + 1..])?
+    if !sides_fit(w, h) { fail BadUsage { why: "--image-size '$text' needs a width and height from $SMALLEST_SIDE to $LARGEST_SIDE" } }
+    (w, h)
+}
+
+priv fn parse_count(text: str) -> u64 fails { BadUsage } {
+    let n = std.num.parse_u64(text) catch { _ => fail BadUsage { why: "bad count '$text'" } }
+    if n > 1 << 40 { fail BadUsage { why: "'$text' is too large" } }
+    n
+}
+
+/// A number from 0 to `most`.
+priv fn parse_real(text: str, most: f64) -> f64 fails { BadUsage } {
+    let x = std.num.parse_f64(text) catch { _ => fail BadUsage { why: "bad number '$text'" } }
+    if !(x >= 0.0 && x <= most) { fail BadUsage { why: "'$text' isn't between 0 and $most" } }
+    x
+}
+
+test "options are read, and wrong ones refused" {
+    let o = parse_args(["--model", "a", "--prompt", "hi", "--backend", "tri", "--ctx", "99", "--kv-quant", "q8", "--temp", "0.5", "--no-think"])?
+    assert o.backend == .Tri && o.context == 99 && o.format == .Q8 && o.sampling.temperature == 0.5 && !o.think && o.prompt == .Some("hi") && o.form == .Q8_0
+    let v = parse_args(["--model", "a", "--prompt", "hi", "--image", "pic.rgb", "--image-size", "130x97"])?
+    assert v.vision && v.image == "pic.rgb" && v.image_w == 130 && v.image_h == 97
+    let v2 = parse_args(["--model", "a", "--chat", "--vision", "--bf16"])?
+    assert v2.chat && v2.vision && v2.image.is_empty() && v2.form == .BF16
+    let v3 = parse_args(["--model", "a", "--score", "hi", "--image", "pic.rgb", "--image-size", "64X16"])?
+    assert v3.vision && v3.image_w == 64 && v3.image_h == 16
+    assert parse_args([])?.help && parse_args(["--help"])?.help && !o.help
+    let model = "--model a"
+    for line in [model, "--model", "$model --prompt x --chat", "$model --prompt x --ctx 0", "$model --prompt x --top-p 2", "$model --prompt x --kv-quant q4", "--what x", "--chat --raw $model", "$model --prompt x --backend npu", "$model --prompt x --backend tri --bf16", "$model --prompt x --image pic.rgb", "$model --prompt x --image pic.rgb --image-size 15x32", "$model --prompt x --image pic.rgb --image-size 32x4097", "$model --prompt x --image pic.rgb --image-size 64"] {
+        let refused = false
+        let _ = parse_args(line.split(" ")) catch { BadUsage { .. } => {
+            refused = true
+            Options {}
+        } }
+        assert refused
+    }
+}
+
+test "the usage text lists every option in the form that blood_infer looks for" {
+    for option in ["--model", "--prompt", "--max-tokens", "--ctx", "--temp", "--top-p", "--top-k", "--seed"] { assert USAGE.contains("$option ") }
+    for option in ["--raw", "--no-think"] { assert USAGE.contains("[$option]") }
+    // It reads the values after an option's first mention.
+    let at = USAGE.find("--backend ") ?? 0
+    assert USAGE[at..].starts_with("--backend cpu|tri]") && USAGE.contains("--kv-quant f16|q8]") && USAGE.contains("--chat")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    try {
+        let o = parse_args(args)?
+        if o.help {
+            say(USAGE)?
+            return 0
+        }
+        if !o.prompt_file.is_empty() {
+            let raw = std.sys.Fs.read_regular_bounded(o.prompt_file, 32 << 20)?
+            o.prompt = .Some(std.text.from_utf8_lossy(raw))
+        }
+        provide { std.tasks.PoolTasks, gemma4.memory.Win32, gemma4.memory.Copies, gemma4.npu.Win32, std.Unsafe, gemma4.model.LinearBackend.CpuPool } {
+            provide { gemma4.npu.Abi, gemma4.npu.Calls.Live } { run(o)? }
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("gemma4: $why\n$USAGE")
+            2
+        }
+        BadImage { why } => report(why)
+        NoLibrary { places } => report("no ${gemma4.npu.SKEL} in $places; give its directory with --dsp-dir")
+        TooLittleMemory { need, free } => report("this needs ${gigabytes(need)} of free memory, ${gigabytes(SPARE)} of it to spare, and there is ${gigabytes(free)}")
+        gemma4.memory.NoPages { code } => report("Windows refused memory: error $code")
+        gemma4.safetensors.Error.Truncated => report("model.safetensors ends inside its header: it is damaged, or still downloading")
+        gemma4.safetensors.Error.BadHeader { at } => report("model.safetensors has a bad header near byte $at")
+        gemma4.safetensors.Error.BadDtype { name } => report("tensor $name has a type this engine doesn't know")
+        gemma4.safetensors.Error.BadRange { name } => report("tensor $name lies outside model.safetensors: the file is damaged, or still downloading")
+        gemma4.safetensors.Error.Missing { name } => report("model.safetensors has no tensor $name")
+        gemma4.safetensors.Error.Unexpected { name } => report("tensor $name doesn't have the type or shape that config.json calls for")
+        gemma4.tokenizer.Error.BadJson { at } => report("tokenizer.json isn't what this engine expects near byte $at")
+        gemma4.tokenizer.Error.BadVocab => report("tokenizer.json lacks single bytes, or has an id out of place")
+        gemma4.tokenizer.Error.BadToken { text } => report("the tokenizer can't place '$text'")
+        gemma4.model.Error.BadConfig { key } => report("config.json: this engine needs a $key that it can run")
+        gemma4.model.Error.BadToken { token } => report("token $token isn't in the vocabulary")
+        gemma4.model.Error.ContextFull { pos, more } => report("the context is full: no room for $more tokens after $pos; --ctx sets its size")
+        gemma4.npu.Error { op, code } => report("couldn't $op: status 0x${std.text.fmt_hex_u64(code.to_u64(), 8)}")
+        gemma4.model.BackendError { code } => report("a product failed with status $code")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+    }
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("gemma4: $what")
+    1
+}
+
+// --- Running -----------------------------------------------------------------------------------
+
+/// The NPU's library isn't in any of these places.
+@derive(Show)
+struct NoLibrary { places: str }
+
+/// Makes sure the NPU's driver will find our DSP library: in `asked`, or else where `ADSP_LIBRARY_PATH` says, or else in
+/// the first likely place that has it. Returns the directory, or nothing if there is none and none was asked for.
+priv fn find_library(asked: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, gemma4.npu.Win32, gemma4.memory.Win32 } fails { gemma4.npu.Error, NoLibrary }
+{
+    let set = if asked.is_empty() { std.sys.Env.var(gemma4.npu.PATH_VARIABLE) ?? "" } else { "" }
+    for p in set.split(";") { if !p.is_empty() && (std.sys.Fs.exists("$p\\${gemma4.npu.SKEL}") ?? false) { return .Some(p.clone()) } }
+    for p in library_places(asked) {
+        if !(std.sys.Fs.exists("$p\\${gemma4.npu.SKEL}") ?? false) { continue }
+        // The driver doesn't look relative to our directory.
+        let whole = gemma4.npu.full_path(p)
+        // Whoever set the variable may have meant another library, so what it names stays.
+        gemma4.npu.set_library_dir(if set.is_empty() { whole.clone() } else { "$set;$whole" })?
+        return .Some(whole)
+    }
+    if !set.is_empty() { return .Some(set) }
+    if asked.is_empty() { .None } else { fail NoLibrary { places: asked.clone() } }
+}
+
+priv fn library_places(asked: str) -> Vec<str> needs { gemma4.npu.Win32 } {
+    if !asked.is_empty() { return [asked.clone()] }
+    let near = gemma4.npu.program_dir()
+    ["$near\\..\\dsp_hmx\\build", "$near\\dsp_hmx\\build", near, "..\\dsp_hmx\\build", "dsp_hmx\\build"]
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.Unsafe, gemma4.memory.Win32, gemma4.memory.Copies, gemma4.model.LinearBackend, gemma4.npu.Win32, gemma4.npu.Abi, gemma4.npu.Calls }
+    fails { std.sys.IoError, gemma4.safetensors.Error, gemma4.tokenizer.Error, gemma4.model.Error, gemma4.model.BackendError, gemma4.memory.NoPages, gemma4.npu.Error, TooLittleMemory, NoLibrary, BadImage }
+{
+    let start = std.perf.now_ns()
+    let config_bytes = std.sys.Fs.read_regular_bounded("${o.model}\\config.json", 1 << 20)?
+    let c = gemma4.model.Config.parse(config_bytes)?
+    let vc: Option<gemma4.vision.VisionConfig> = if o.vision {
+        let p = gemma4.vision.VisionConfig.parse(config_bytes)?
+        if p.is_none() { fail gemma4.model.Error.BadConfig { key: "vision_config for --vision" } }
+        p
+    } else { .None }
+    let k = gemma4.tokenizer.Tokenizer.parse(std.sys.Fs.read_regular_bounded("${o.model}\\tokenizer.json", 64 << 20)?)?
+    let context = if o.context == 0 { CONTEXT } else { o.context }
+    if context > c.context {
+        note("the model was trained for ${c.context} tokens, so --ctx is ${c.context}")
+        context = c.context
+    }
+    let (layers, cpu_bytes) = gemma4.model.sizes_of(c, o.form)
+    let vision_bytes: u64 = if vc is .Some(v) { gemma4.vision.sizes_of(v, o.form) } else { 0 }
+    let total_npu = layers + vision_bytes
+    let need = total_npu + cpu_bytes + gemma4.model.sizes(c, context, gemma4.tri.BATCH, o.format).total() + SPARE
+    let free = gemma4.memory.available()
+    if free < need { fail TooLittleMemory { need, free } }
+    let with_vision = if vision_bytes > 0 { " (including ${megabytes(vision_bytes)} vision)" } else { "" }
+
+    if o.backend == .Cpu {
+        // A page of cells for slices, the layers (and vision), then what only the CPU reads.
+        let pages = gemma4.memory.alloc_pages(4096 + total_npu + cpu_bytes)?
+        defer gemma4.memory.free_pages(pages)
+        let (npu_room, cpu_room) = (gemma4.memory.bytes_at(pages, pages + 4096, total_npu), gemma4.memory.bytes_at(pages, pages + 4096 + total_npu, cpu_bytes))
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${o.model}\\model.safetensors"))?
+        defer close_map(move map)
+        let st = gemma4.safetensors.parse(map.view_of())?
+        let m = gemma4.model.Model.load(move c, st, map.view_of(), o.form, npu_room, cpu_room)?
+        let vm: Option<gemma4.vision.VisionModel> = if vc is .Some(v) {
+            let vcfg = v.clone()
+            .Some(gemma4.vision.VisionModel.load(move vcfg, st, map.view_of(), o.form, npu_room, layers)?)
+        } else { .None }
+        note("loaded ${gigabytes(total_npu + cpu_bytes)} of ${o.form.name()} weights$with_vision in ${fixed(seconds(std.perf.now_ns() - start), 2)} s, ${std.tasks.Tasks.width()} threads")
+        return work(m, vm, k, o, context)?
+    }
+    if find_library(o.dsp_dir)?.is_none() { fail NoLibrary { places: std.text.join(library_places(""), ", ") } }
+    let (rows, cols) = gemma4.model.extent(c)
+    if vc is .Some(v) {
+        let (vision_rows, vision_cols) = gemma4.vision.extent(v)
+        rows = std.num.max(rows, vision_rows)
+        cols = std.num.max(cols, vision_cols)
+    }
+    let t = gemma4.tri.Tri.open(total_npu, rows, cols)?
+    defer gemma4.tri.Tri.close(move t)
+    let pages = gemma4.memory.alloc_pages(4096 + cpu_bytes)?
+    defer gemma4.memory.free_pages(pages)
+    let (npu_room, cpu_room) = (gemma4.memory.bytes_at(pages, t.room_at, total_npu), gemma4.memory.bytes_at(pages, pages + 4096, cpu_bytes))
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${o.model}\\model.safetensors"))?
+    defer close_map(move map)
+    let st = gemma4.safetensors.parse(map.view_of())?
+    let m = gemma4.model.Model.load(move c, st, map.view_of(), o.form, npu_room, cpu_room)?
+    let vm: Option<gemma4.vision.VisionModel> = if vc is .Some(v) {
+        let vcfg = v.clone()
+        .Some(gemma4.vision.VisionModel.load(move vcfg, st, map.view_of(), o.form, npu_room, layers)?)
+    } else { .None }
+    let all_slots = m.matrices()
+    if vm is .Some(v) { for slot in v.matrices() { all_slots.push(slot) } }
+    t.work.warm(all_slots)?
+    note("loaded ${gigabytes(total_npu)} of ${o.form.name()} weights for the NPU's matrix unit and the CPU alike$with_vision, and ${gigabytes(cpu_bytes)} for the CPU, in ${fixed(seconds(std.perf.now_ns() - start), 2)} s, ${std.tasks.Tasks.width()} threads")
+    let code = work_on(t.work, m, vm, k, o, context)?
+    for line in t.work.report() { note(line) }
+    code
+}
+
+/// Unmapping can only fail for a bad address, and then nothing is left to release.
+priv fn close_map(move m: std.ReadMap) { std.ReadMap.close(move m) catch { std.os.Errno { .. } => () } }
+
+/// [[work]] on the NPU. A layer may borrow only what a parameter lends it.
+priv fn work_on(w: view gemma4.tri.Work, m: gemma4.model.Model, vm: Option<gemma4.vision.VisionModel>, k: gemma4.tokenizer.Tokenizer, o: Options, context: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Unsafe, gemma4.memory.Win32, gemma4.memory.Copies, gemma4.npu.Calls }
+    fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError, BadImage }
+{
+    provide { gemma4.tri.LinearBackend.Tri(w) } { work(m, vm, k, o, context)? }
+}
+
+/// Reads and checks a raw RGB24 file of `w` x `h` pixels.
+priv fn load_rgb(path: str, w: u64, h: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, BadImage } {
+    if !sides_fit(w, h) { fail BadImage { why: "image size ${w}x${h} needs a width and height from $SMALLEST_SIDE to $LARGEST_SIDE" } }
+    let rgb = std.sys.Fs.read_regular_bounded(path, 64 << 20)?
+    let want = w * h * 3
+    if rgb.len() != want { fail BadImage { why: "$path: expected $want bytes for ${w}x${h} RGB24, got ${rgb.len()}" } }
+    rgb
+}
+
+/// Appends `text` as it is, after the token that starts every Gemma text.
+priv fn encode_plain(k: gemma4.tokenizer.Tokenizer, mut tokens: Vec<u32>, text: str) {
+    let body: Vec<u32> = []
+    k.encode(mut body, text, true)
+    if body.is_empty() || body[0] != BOS { tokens.push(BOS) }
+    for t in body { tokens.push(t) }
+}
+
+/// Whatever the options ask for, on the backend at hand.
+priv fn work(m: gemma4.model.Model, vm: Option<gemma4.vision.VisionModel>, k: gemma4.tokenizer.Tokenizer, o: Options, context: u64) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gemma4.memory.Win32, gemma4.model.LinearBackend }
+    fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError, BadImage }
+{
+    let s = gemma4.model.State.new(m, context, gemma4.tri.BATCH, o.format)
+    let z = gemma4.model.sizes(m.config, context, gemma4.tri.BATCH, o.format)
+    note("${o.format.name()} cache for $context tokens: ${megabytes(z.cache)} once full; buffers: ${megabytes(z.buffers)}")
+    let seed = o.seed ?? std.perf.now_ns()
+    if o.sampling.temperature > 0.0 { note("seed: $seed") }
+    let g = Picker { settings: o.sampling, dist: gemma4.sampler.Dist.new(), rng: std.rand.seeded(seed) }
+    if o.chat {
+        chat(mut s, mut g, m, vm, k, o)?
+    } else if o.score is .Some(text) {
+        score(mut s, m, vm, k, o, text)?
+    } else {
+        let tokens: Vec<u32> = []
+        let text = o.prompt ?? ""
+        let img_span: Option<gemma4.model.ImageSpan> = .None
+        let img_embeds: Vec<f32> = []
+        if !o.image.is_empty() {
+            let .Some(v) = vm else { fail BadImage { why: "vision model not loaded" } }
+            let rgb = load_rgb(o.image, o.image_w, o.image_h)?
+            let vbegan = std.perf.now_ns()
+            let (n_img, embeds) = v.encode(rgb, o.image_w, o.image_h)?
+            let vns = std.perf.now_ns() - vbegan
+            img_embeds = embeds
+            let img_start = k.turn_vision(mut tokens, text, n_img, true, false, o.think)
+            img_span = .Some(gemma4.model.ImageSpan { start: img_start, count: n_img })
+            note("vision: ${o.image_w}x${o.image_h} -> $n_img tokens in ${millis(vns)} ms")
+        } else if o.raw {
+            encode_plain(k, mut tokens, text)
+        } else {
+            k.turn(mut tokens, text, true, false, o.think)
+        }
+        if tokens.is_empty() || o.max_tokens == 0 { note("there is nothing to do") } else {
+            let r = answer_vision(mut s, mut g, m, k, tokens, img_span, img_embeds, o.max_tokens)?
+            note("prefill: ${tokens.len()} tokens in ${fixed(seconds(r.prefill_ns), 3)} s, ${fixed(tokens.len().to_f64() / seconds(r.prefill_ns), 1)} tok/s")
+            note("decode: ${r.count} tokens in ${fixed(seconds(r.decode_ns), 3)} s, ${fixed(r.speed(), 2)} tok/s")
+        }
+    }
+    let used = gemma4.memory.usage()
+    note("cache: ${megabytes(s.cache_size())} written for ${s.pos} tokens")
+    note("memory: ${gigabytes(used.working_set)} resident now, ${gigabytes(used.peak_working_set)} at most while loading or since, ${gigabytes(used.peak_commit)} committed")
+    0
+}
+
+// --- Replies -----------------------------------------------------------------------------------
+
+/// What draws the next token.
+struct Picker {
+    settings: gemma4.sampler.Settings
+    dist: gemma4.sampler.Dist
+    rng: std.rand.Rng
+}
+
+priv fn Picker.pick(mut p: Picker, logits: [f32]) -> u32 requires logits.len() > 0 {
+    p.dist.fill(logits, p.settings) { x => x }
+    p.dist.pick(mut p.rng)
+}
+
+/// One finished reply.
+struct Reply {
+    /// Tokens drawn, the stop token too if there was one.
+    count: u64 = 0
+    /// Whether the model stopped by itself.
+    ended: bool = false
+    /// The last token, if it is text that the state hasn't taken in.
+    owed: Option<u32> = .None
+    prefill_ns: u64 = 0
+    first_ns: u64 = 0
+    decode_ns: u64 = 0
+}
+
+/// Tokens per second after the first, which comes from the prompt's pass.
+priv fn Reply.speed(r: Reply) -> f64 { if r.count < 2 { 0.0 } else { (r.count - 1).to_f64() / seconds(r.decode_ns) } }
+
+/// Takes in `tokens` and streams what the model says to them.
+priv fn answer(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, k: gemma4.tokenizer.Tokenizer, tokens: [u32], most: u64) -> Reply
+    needs { std.sys.Stdio, std.tasks.Tasks, gemma4.model.LinearBackend } fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError } requires tokens.len() > 0
+{
+    answer_vision(mut s, mut g, m, k, tokens, .None, [], most)?
+}
+
+/// Takes in `tokens` (with an optional embedded image) and streams what the model says to them.
+priv fn answer_vision(
+    mut s: gemma4.model.State,
+    mut g: Picker,
+    m: gemma4.model.Model,
+    k: gemma4.tokenizer.Tokenizer,
+    tokens: [u32],
+    img: Option<gemma4.model.ImageSpan>,
+    img_embeds: [f32],
+    most: u64,
+) -> Reply
+    needs { std.sys.Stdio, std.tasks.Tasks, gemma4.model.LinearBackend } fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError } requires tokens.len() > 0
+{
+    let r = Reply {}
+    let out = Text {}
+    let began = std.perf.now_ns()
+    gemma4.model.forward(mut s, m, tokens, img, img_embeds, true)?
+    let read = std.perf.now_ns()
+    r.prefill_ns = read - began
+    while r.count < most {
+        let id = g.pick(s.logits[0..m.config.vocab])
+        r.count += 1
+        if r.count == 1 { r.first_ns = std.perf.now_ns() - began }
+        if k.is_stop(id) {
+            r.ended = true
+            break
+        }
+        if !k.is_control(id) { out.write(k.bytes(id))? }
+        // The last token drawn is not taken in: the next turn does that.
+        if r.count == most {
+            r.owed = .Some(id)
+            break
+        }
+        if s.room() == 0 {
+            note("\nthe context is full")
+            r.owed = .Some(id)
+            break
+        }
+        gemma4.model.forward(mut s, m, [id], .None, [], true)?
+    }
+    r.decode_ns = std.perf.now_ns() - read
+    out.close()?
+    r
+}
+
+/// Streams bytes as whole characters.
+struct Text { pending: Vec<u8> = [] }
+
+priv fn Text.write(mut t: Text, bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    t.pending.push_bytes(bytes)
+    let whole = complete_prefix(t.pending)
+    std.sys.Stdio.write_out(t.pending[0..whole])?
+    t.pending = t.pending.slice(whole, t.pending.len())
+}
+
+/// Ends the reply with a line break.
+priv fn Text.close(t: Text) needs { std.sys.Stdio } fails { std.sys.IoError } { say(std.text.from_utf8_lossy(t.pending))? }
+
+/// How many leading bytes of `b` end on a character boundary: all of them, unless the last character is cut short.
+priv fn complete_prefix(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let c = b[n - back]
+        if c & 0xc0 == 0x80 { continue }
+        let size: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+        return if size > back { n - back } else { n }
+    }
+    n
+}
+
+test "a character split between tokens is held back" {
+    assert complete_prefix("ice") == 3
+    assert complete_prefix([0x61, 0xe2]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82]) == 1
+    assert complete_prefix([0x61, 0xe2, 0x82, 0xac]) == 4
+    assert complete_prefix([0xf0, 0x9f, 0x98]) == 0
+    assert complete_prefix([]) == 0
+}
+
+// --- Scoring -----------------------------------------------------------------------------------
+
+/// Prints the five likeliest tokens after `text` (or with an embedded image when `--image` is given).
+priv fn score(mut s: gemma4.model.State, m: gemma4.model.Model, vm: Option<gemma4.vision.VisionModel>, k: gemma4.tokenizer.Tokenizer, o: Options, text: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gemma4.model.LinearBackend } fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError, BadImage }
+{
+    let tokens: Vec<u32> = []
+    let img_span: Option<gemma4.model.ImageSpan> = .None
+    let img_embeds: Vec<f32> = []
+    if !o.image.is_empty() {
+        let .Some(v) = vm else { fail BadImage { why: "vision model not loaded" } }
+        let rgb = load_rgb(o.image, o.image_w, o.image_h)?
+        let vbegan = std.perf.now_ns()
+        let (n_img, embeds) = v.encode(rgb, o.image_w, o.image_h)?
+        let vns = std.perf.now_ns() - vbegan
+        img_embeds = embeds
+        let img_start = k.turn_vision(mut tokens, text, n_img, true, false, o.think)
+        img_span = .Some(gemma4.model.ImageSpan { start: img_start, count: n_img })
+        note("vision: ${o.image_w}x${o.image_h} -> $n_img tokens in ${millis(vns)} ms")
+    } else {
+        if text.is_empty() { return note("there is no text to score") }
+        encode_plain(k, mut tokens, text)
+    }
+    let ids = ""
+    for t in tokens { ids.push(" $t") }
+    note("${tokens.len()} tokens:$ids")
+    gemma4.model.forward(mut s, m, tokens, img_span, img_embeds, true)?
+    let logits = s.logits[0..m.config.vocab].to_vec()
+    let top = logits[gemma4.sampler.best(logits).to_u64()].to_f64()
+    let all: f64 = 0.0
+    for x in logits { all += std.f64.exp(x.to_f64() - top) }
+    for place in 1..6u64 {
+        let id = gemma4.sampler.best(logits)
+        let x = logits[id.to_u64()].to_f64()
+        say("$place  ${padded("$id", 7)} logit ${fixed(x, 4)}  probability ${fixed(std.f64.exp(x - top) / all, 4)}  '${std.text.from_utf8_lossy(k.bytes(id))}'")?
+        logits[id.to_u64()] = std.f32.NEG_INFINITY
+    }
+}
+
+// --- Chat --------------------------------------------------------------------------------------
+
+/// Parses `<width> <height> <rgb_path>|<prompt_file>` after `/image ` or `/ingest `.
+priv fn parse_image_cmd(raw: str) -> (u64, u64, str, str) fails { BadImage } {
+    let usage = "expected <width> <height> <rgb_path>|<text_file>"
+    let rest = raw.trim()
+    let s1 = rest.find(" ") ?? rest.len()
+    if s1 == 0 || s1 >= rest.len() { fail BadImage { why: usage.clone() } }
+    let w = std.num.parse_u64(rest[..s1]) catch { _ => fail BadImage { why: "bad image width" } }
+    let after1 = rest[s1 + 1..].trim()
+    let s2 = after1.find(" ") ?? after1.len()
+    if s2 == 0 || s2 >= after1.len() { fail BadImage { why: usage.clone() } }
+    let h = std.num.parse_u64(after1[..s2]) catch { _ => fail BadImage { why: "bad image height" } }
+    let after2 = after1[s2 + 1..].trim()
+    let bar = after2.find("|") ?? after2.len()
+    if bar >= after2.len() { fail BadImage { why: usage.clone() } }
+    let rgb_path = after2[..bar].trim().clone()
+    let text_path = after2[bar + 1..].trim().clone()
+    if rgb_path.is_empty() || text_path.is_empty() { fail BadImage { why: usage.clone() } }
+    if !sides_fit(w, h) { fail BadImage { why: "image size ${w}x${h} needs a width and height from $SMALLEST_SIDE to $LARGEST_SIDE" } }
+    (w, h, rgb_path, text_path)
+}
+
+test "the /image chat command parses dimensions and paths" {
+    let (w, h, rgb, p) = parse_image_cmd("130 97 C:\\my dir\\a.rgb | C:\\my dir\\p.txt")?
+    assert w == 130 && h == 97 && rgb == "C:\\my dir\\a.rgb" && p == "C:\\my dir\\p.txt"
+    for bad in ["", "128", "128 96", "128 96 no_pipe", "128 96 |only_prompt", "128 96 only_rgb|", "15 32 a|b", "32 4097 a|b", "x 32 a|b"] {
+        let refused = false
+        let _ = parse_image_cmd(bad) catch { BadImage { .. } => {
+            refused = true
+            (0u64, 0u64, "", "")
+        } }
+        assert refused
+    }
+}
+
+/// Answers each line of stdin, continuing from what the lines before left in the state.
+priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm: Option<gemma4.vision.VisionModel>, k: gemma4.tokenizer.Tokenizer, o: Options)
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gemma4.model.LinearBackend } fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError }
+{
+    let owed: Option<u32> = .None
+    let needs_close: bool = false
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    note("one message per line, /file PATH, /image W H RGB|PROMPT, /ingest W H RGB|META, /ingest_text META, /status, /reset, or /quit")
+    loop {
+        std.sys.Stdio.write_err_bytes("> ")?
+        let next = lines.next_line() catch {
+            std.Malformed { .. } => {
+                note("that line isn't UTF-8")
+                continue
+            }
+            std.io.TooLong { .. } => {
+                note("that line is too long")
+                break
+            }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        let .Some(line) = next else { break }
+        let text = line.trim()
+        if text.is_empty() { continue }
+        if text == "/quit" { break }
+        if text == "/status" {
+            say("OK pos=${s.pos} ctx=${s.context}")?
+            continue
+        }
+        if text == "/reset" {
+            s.clear()
+            owed = .None
+            needs_close = false
+            note("[0 of ${s.context} tokens in memory]")
+            continue
+        }
+        if text.starts_with("/ingest ") {
+            let .Some(v) = vm else {
+                say("ERR no_vision")?
+                note("vision not loaded; restart with --vision")
+                continue
+            }
+            let (w, h, rgb_path, meta_path) = parse_image_cmd(text[8..]) catch {
+                BadImage { why } => {
+                    say("ERR bad_image")?
+                    note(why)
+                    continue
+                }
+            }
+            let rgb = load_rgb(rgb_path, w, h) catch {
+                BadImage { why } => {
+                    say("ERR bad_image")?
+                    note(why)
+                    continue
+                }
+                std.sys.IoError { path, kind } => {
+                    say("ERR bad_image")?
+                    note("couldn't read the image: $path: $kind")
+                    continue
+                }
+            }
+            let raw_meta = std.sys.Fs.read_regular_bounded(meta_path, 32 << 20) catch {
+                e => {
+                    say("ERR bad_image")?
+                    note("couldn't read the metadata file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let meta_trimmed = std.text.from_utf8_lossy(raw_meta).trim().clone()
+            let meta_text = if meta_trimmed.is_empty() { "[Screen]" } else { meta_trimmed }
+            let vbegan = std.perf.now_ns()
+            let (n_img, img_embeds) = v.encode(rgb, w, h)?
+            let vns = std.perf.now_ns() - vbegan
+            let tokens: Vec<u32> = []
+            // A reply that was cut short still lacks its last token.
+            if needs_close { if owed is .Some(id) { tokens.push(id) } }
+            let img_start = k.ingest_vision(mut tokens, meta_text, n_img, s.pos == 0, needs_close)
+            if tokens.len() + 64 >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /ingest: ${tokens.len()} + 64 >= ${s.room()} left")
+                continue
+            }
+            let pbegan = std.perf.now_ns()
+            let span = gemma4.model.ImageSpan { start: img_start, count: n_img }
+            gemma4.model.forward(mut s, m, tokens, .Some(span), img_embeds, false)?
+            let pns = std.perf.now_ns() - pbegan
+            owed = .None
+            needs_close = false
+            say("OK pos=${s.pos} ctx=${s.context}")?
+            note("[ingest ${w}x${h} -> $n_img img, ${tokens.len()} tok in ${millis(vns)} ms + ${millis(pns)} ms; ${s.pos}/${s.context}]")
+            continue
+        }
+        if text.starts_with("/ingest_text ") {
+            let meta_path = text[13..].trim()
+            let raw_meta = std.sys.Fs.read_regular_bounded(meta_path, 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read the metadata file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let meta_text = std.text.from_utf8_lossy(raw_meta).trim().clone()
+            if meta_text.is_empty() {
+                say("OK pos=${s.pos} ctx=${s.context}")?
+                continue
+            }
+            let tokens: Vec<u32> = []
+            if needs_close { if owed is .Some(id) { tokens.push(id) } }
+            k.ingest_text(mut tokens, meta_text, s.pos == 0, needs_close)
+            if tokens.len() + 64 >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /ingest_text: ${tokens.len()} + 64 >= ${s.room()} left")
+                continue
+            }
+            let pbegan = std.perf.now_ns()
+            gemma4.model.forward(mut s, m, tokens, .None, [], false)?
+            let pns = std.perf.now_ns() - pbegan
+            owed = .None
+            needs_close = false
+            say("OK pos=${s.pos} ctx=${s.context}")?
+            note("[ingest_text ${tokens.len()} tok in ${millis(pns)} ms; ${s.pos}/${s.context}]")
+            continue
+        }
+        if text.starts_with("/image ") {
+            let .Some(v) = vm else {
+                note("vision not loaded; restart with --vision")
+                continue
+            }
+            let (w, h, rgb_path, prompt_path) = parse_image_cmd(text[7..]) catch {
+                BadImage { why } => {
+                    note(why)
+                    continue
+                }
+            }
+            let rgb = load_rgb(rgb_path, w, h) catch {
+                BadImage { why } => {
+                    note(why)
+                    continue
+                }
+                std.sys.IoError { path, kind } => {
+                    note("couldn't read the image: $path: $kind")
+                    continue
+                }
+            }
+            let raw_prompt = std.sys.Fs.read_regular_bounded(prompt_path, 32 << 20) catch {
+                e => {
+                    note("couldn't read the prompt file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let prompt_text = std.text.from_utf8_lossy(raw_prompt).trim().clone()
+            let vbegan = std.perf.now_ns()
+            let (n_img, img_embeds) = v.encode(rgb, w, h)?
+            let vns = std.perf.now_ns() - vbegan
+            let tokens: Vec<u32> = []
+            if needs_close { if owed is .Some(id) { tokens.push(id) } }
+            let img_start = k.turn_vision(mut tokens, prompt_text, n_img, s.pos == 0, needs_close, o.think)
+            if tokens.len() >= s.room() {
+                note("the context is full: ${tokens.len()} tokens don't fit in the ${s.room()} left; /reset forgets the conversation")
+                continue
+            }
+            let cached = s.pos
+            let span = gemma4.model.ImageSpan { start: img_start, count: n_img }
+            let r = answer_vision(mut s, mut g, m, k, tokens, .Some(span), img_embeds, std.num.max(o.max_tokens, 1))?
+            owed = r.owed
+            needs_close = true
+            note("[vision ${w}x${h} -> $n_img tokens in ${millis(vns)} ms; ${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${s.pos} of ${s.context}]")
+            continue
+        }
+        if text.starts_with("/file ") {
+            let raw = std.sys.Fs.read_regular_bounded(text[6..].trim(), 32 << 20) catch {
+                e => {
+                    note("couldn't read the file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            text = std.text.from_utf8_lossy(raw).trim().clone()
+            if text.is_empty() { continue }
+        } else if text.starts_with("/") {
+            note("unknown command; there are /status, /reset, /file PATH, /image W H RGB|PROMPT, /ingest W H RGB|META, /ingest_text META and /quit")
+            continue
+        }
+        let tokens: Vec<u32> = []
+        if needs_close { if owed is .Some(id) { tokens.push(id) } }
+        k.turn(mut tokens, text, s.pos == 0, needs_close, o.think)
+        if tokens.len() >= s.room() {
+            note("the context is full: ${tokens.len()} tokens don't fit in the ${s.room()} left; /reset forgets the conversation")
+            continue
+        }
+        let cached = s.pos
+        let r = answer(mut s, mut g, m, k, tokens, std.num.max(o.max_tokens, 1))?
+        owed = r.owed
+        needs_close = true
+        note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${s.pos} of ${s.context}]")
+    }
+}

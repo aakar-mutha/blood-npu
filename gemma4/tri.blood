@@ -1,0 +1,158 @@
+/// Prompts on the Hexagon NPU's matrix unit, HMX, and everything else on the CPU: `--backend tri`.
+///
+/// Every matrix but the output's lies in one buffer that the NPU and the CPU share, and nowhere else. A batch of at
+/// least [[FROM]] vectors is multiplied on the NPU. For fewer, as when tokens come one by one, a call to the NPU takes
+/// longer than the CPU does, so the CPU multiplies them, reading the same bytes where they lie.
+///
+/// The NPU multiplies the vectors as 16-bit floats and the CPU rounds them to 8 bits, so the two don't agree to the bit.
+namespace gemma4.tri
+
+/// The most vectors in one product. The NPU spends most of a call unpacking weights, whatever their number.
+pub const BATCH: u64 = 128
+/// Batches with fewer vectors don't go to the NPU.
+pub const FROM: u64 = 16
+/// Failures in a row after which the NPU is left alone.
+const PATIENCE: u64 = 3
+/// Floats copied by one task.
+const PIECE: u64 = 1 << 16
+
+const RELAXED: std.sync.Ordering = std.sync.Ordering.Relaxed
+
+/// Where the time of the NPU's products went, in ns, summed over them.
+struct Clocks {
+    products: std.sync.Atomic<u64>
+    total: std.sync.Atomic<u64>
+    /// The calls, and the DSP's own time in them.
+    call: std.sync.Atomic<u64>
+    dsp: std.sync.Atomic<u64>
+}
+
+priv fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+priv fn add(to: std.sync.Atomic<u64>, x: u64) { let _ = to.fetch_add(x, RELAXED) }
+
+/// All that a product needs. It owns no device, so a layer may borrow it.
+pub struct Work {
+    npu: gemma4.npu.Caller
+    /// The matrices' buffer, and the vectors' and outputs'.
+    room: gemma4.npu.Shared
+    io: gemma4.npu.Shared
+    /// Where the outputs start in the latter.
+    y_at: u64
+    /// Room for a call's arguments.
+    call_at: u64
+    /// Calls that failed, and how many of them just now, one after another.
+    failed: std.sync.Atomic<u64>
+    streak: std.sync.Atomic<u64>
+    code: std.sync.Atomic<u64>
+    clocks: Clocks
+}
+
+/// The open device. End it with [[Tri.close]].
+pub linear struct Tri {
+    session: gemma4.npu.Session
+    pages: u64
+    /// Where the matrices go.
+    pub room_at: u64
+    pub work: Work
+}
+
+priv fn page_up(x: u64) -> u64 { (x + 4095) / 4096 * 4096 }
+
+/// Starts the NPU, with room for `bytes` of matrices of at most `rows` rows and `cols` columns.
+pub fn Tri.open(bytes: u64, rows: u64, cols: u64) -> Tri needs { gemma4.npu.Win32, gemma4.npu.Abi, gemma4.memory.Win32, std.Unsafe } fails { gemma4.npu.Error, gemma4.memory.NoPages } {
+    let pages = gemma4.memory.alloc_pages(4096)?
+    errdefer gemma4.memory.free_pages(pages)
+    let session = gemma4.npu.Session.open()?
+    errdefer gemma4.npu.Session.close(move session)
+    let y_at = page_up(BATCH * cols * 4)
+    let io = session.share(y_at + page_up(BATCH * rows * 4))?
+    let room = session.share(page_up(bytes))?
+    let clocks = Clocks { products: zero(), total: zero(), call: zero(), dsp: zero() }
+    let work = Work { npu: session.caller, room, io, y_at, call_at: pages, failed: zero(), streak: zero(), code: zero(), clocks: move clocks }
+    Tri { session: move session, pages, room_at: room.addr, work: move work }
+}
+
+pub fn Tri.close(move t: Tri) needs { gemma4.memory.Win32, gemma4.npu.Abi, std.Unsafe } {
+    let Tri { session, pages, .. } = t
+    gemma4.npu.Session.close(move session)
+    gemma4.memory.free_pages(pages)
+}
+
+/// Runs each matrix once for one vector, now that they are in place, without the flag that says the DSP's cache is
+/// right about them: it drops what that held for these addresses.
+pub fn Work.warm(w: Work, slots: [gemma4.quant.Slot]) needs { gemma4.npu.Calls, gemma4.memory.Copies, std.Unsafe } fails { gemma4.npu.Error } {
+    for s in slots {
+        gemma4.memory.Copies.copy_out(w.io.addr, Vec.filled(s.cols, 0.0f32), s.cols * 4)
+        let p = w.prepare(s, s.at)
+        let code: u32 = 1
+        for _ in 0..PATIENCE {
+            if code == 0 { break }
+            p.arm(1, 0)
+            code = w.npu.run(p)
+            if code == 0 { code = p.answer().0 }
+        }
+        if code != 0 { fail gemma4.npu.Error { op: "multiply on the NPU", code } }
+    }
+}
+
+/// The product of the matrix at `at` in the room.
+priv fn Work.prepare(w: Work, s: gemma4.quant.Slot, at: u64) -> gemma4.npu.Prepared needs { std.Unsafe } {
+    gemma4.npu.prepare(w.call_at, s.form, s.rows, s.cols, gemma4.npu.Place { buf: w.io.buf }, gemma4.npu.Place { buf: w.room.buf, off: at.to_u32() }, gemma4.npu.Place { buf: w.io.buf, off: w.y_at.to_u32() })
+}
+
+/// What [[gemma4.model.LinearBackend.mul]] asks for. Whatever the NPU can't do or fails at goes to the CPU.
+pub fn Work.mul(w: Work, mut out: [f32], m: gemma4.quant.Weight, x: [f32], n: u64, mut s: gemma4.quant.Scratch)
+    needs { gemma4.npu.Calls, gemma4.memory.Copies, gemma4.memory.Win32, std.Unsafe, std.tasks.Tasks }
+    requires out.len() == n * m.rows && x.len() == n * m.cols
+{
+    if n < FROM || n > BATCH || w.streak.load(RELAXED) >= PATIENCE { return gemma4.quant.mul(mut out, m, x, n, mut s) }
+    let at = gemma4.memory.address(m.data)
+    if at < w.room.addr || at + m.data.len() > w.room.addr + w.room.bytes || !gemma4.npu.takes(m.form, m.cols) || n * m.rows * 4 > w.io.bytes - w.y_at || n * m.cols * 4 > w.y_at {
+        return gemma4.quant.mul(mut out, m, x, n, mut s)
+    }
+    let began = std.perf.now_ns()
+    let to = w.io.addr
+    std.tasks.parallel_for((x.len() + PIECE - 1) / PIECE) { i =>
+        let some = x[i * PIECE..std.num.min((i + 1) * PIECE, x.len())]
+        gemma4.memory.Copies.copy_out(to + i * PIECE * 4, some, some.len() * 4)
+    }
+    let p = w.prepare(gemma4.quant.Slot { form: m.form, rows: m.rows, cols: m.cols, at: 0 }, at - w.room.addr)
+    p.arm(n, gemma4.npu.F_W_CLEAN)
+    let start = std.perf.now_ns()
+    let code = w.npu.run(p)
+    let end = std.perf.now_ns()
+    let (status, dsp) = p.answer()
+    if code == 0 { code = status }
+    if code != 0 {
+        add(w.failed, 1)
+        add(w.streak, 1)
+        w.code.store(code.to_u64(), RELAXED)
+        return gemma4.quant.mul(mut out, m, x, n, mut s)
+    }
+    w.streak.store(0, RELAXED)
+    let from = w.io.addr + w.y_at
+    std.tasks.par_for_chunks_mut(mut out, PIECE) { i, mut part => gemma4.memory.Copies.copy_in(mut part, from + i * PIECE * 4, part.len() * 4) }
+    add(w.clocks.call, end - start)
+    add(w.clocks.dsp, dsp)
+    add(w.clocks.total, std.perf.now_ns() - began)
+    add(w.clocks.products, 1)
+}
+
+/// Large batches on the NPU, the rest on the CPU.
+pub layer LinearBackend.Tri(w: Work): gemma4.model.LinearBackend needs { gemma4.npu.Calls, gemma4.memory.Copies, gemma4.memory.Win32, std.Unsafe, std.tasks.Tasks } {
+    fn mul(mut out: [f32], m: gemma4.quant.Weight, x: [f32], n: u64, mut s: gemma4.quant.Scratch) { w.mul(mut out, m, x, n, mut s) }
+}
+
+/// How many products the NPU did, and how many failed there.
+pub fn Work.count(w: Work) -> (u64, u64) { (w.clocks.products.load(RELAXED), w.failed.load(RELAXED)) }
+
+/// Where the time of the NPU's products went, and whether any failed, in lines for a log, and forgets it.
+pub fn Work.report(w: Work) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = w.clocks.products.swap(0, RELAXED)
+    let ms: Vec<str> = [std.text.fmt_f64_fixed(c.to_f64() / 1.0e6, 1) for c in [w.clocks.total.swap(0, RELAXED), w.clocks.call.swap(0, RELAXED), w.clocks.dsp.swap(0, RELAXED)]]
+    if n > 0 { lines.push("NPU: $n products in ${ms[0]} ms, ${ms[1]} of it in calls and ${ms[2]} on the DSP") }
+    let failed = w.failed.swap(0, RELAXED)
+    if failed > 0 { lines.push("warning: $failed products failed on the NPU, the last with status ${w.code.load(RELAXED)}, and were computed on the CPU${if w.streak.load(RELAXED) < PATIENCE { "" } else { "; after $PATIENCE in a row it was left alone" }}") }
+    lines
+}

@@ -1,0 +1,1229 @@
+/// Gemma 4's text model as Google ships it for phones: 35 layers with weights of 2, 4 and 8 bits, and with activations
+/// rounded to 8 bits before and after nearly every matrix.
+///
+/// The first layers, 15 of them, have their own keys and values. [[Model.load]] rewrites their matrices as `Q8_0` into
+/// one piece of memory, which the NPU may share. The other layers read what the last of those layers cached, so a
+/// prompt's tokens need not pass through them: only its last token does. Their wide MLPs, the output matrix and the
+/// embeddings stay packed as in the file, in the other piece of memory.
+///
+/// [[State]] holds one conversation: every cache and buffer that a forward pass writes.
+namespace gemma4.model
+
+// --- The backend -------------------------------------------------------------------------------
+
+/// A device refused or lost a product. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The products with matrices in `Q8_0` or `BF16`. Those with packed matrices always run on the CPU.
+pub service LinearBackend default LinearBackend.CpuPool {
+    /// Multiplies `w` by the `n` vectors in `x`. The outputs are `[n, rows]`.
+    fn mul(mut out: [f32], w: gemma4.quant.Weight, x: [f32], n: u64, mut s: gemma4.quant.Scratch) fails { BackendError };
+}
+
+/// NEON on every core.
+pub layer LinearBackend.CpuPool: LinearBackend needs { std.tasks.Tasks } {
+    fn mul(mut out: [f32], w: gemma4.quant.Weight, x: [f32], n: u64, mut s: gemma4.quant.Scratch) { gemma4.quant.mul(mut out, w, x, n, mut s) }
+}
+
+// --- Configuration -----------------------------------------------------------------------------
+
+@derive(Show)
+pub enum Error {
+    /// `config.json` lacks `key`, or this engine can't run a model that has this value for it.
+    BadConfig { key: str }
+    BadToken { token: u32 }
+    /// The tokens would run past the context the state was made for. The state is unchanged.
+    ContextFull { pos: u64, more: u64 }
+}
+
+pub struct Config {
+    pub dim: u64
+    /// Width of the MLPs. Layers without keys of their own have twice that with `double_wide_mlp`.
+    pub hidden: u64
+    pub vocab: u64
+    /// Whether each layer sees every position, or only the last `sliding_window`.
+    pub full: Vec<bool>
+    pub heads: u64
+    pub kv_heads: u64
+    /// Width of a head in a sliding layer, and in a full one.
+    pub head_dim: u64
+    pub global_head_dim: u64
+    pub sliding_window: u64
+    /// Layers at the end that read an earlier layer's keys and values.
+    pub kv_shared_layers: u64
+    /// Width of what each layer is told about each token (its per-layer embedding, PLE), and how many tokens have one.
+    pub ple_dim: u64
+    pub ple_vocab: u64
+    pub double_wide_mlp: bool
+    /// Logits go through `softcap tanh(x / softcap)`.
+    pub softcap: f32
+    pub eps: f32
+    pub context: u64
+    pub sliding_theta: f64
+    pub full_theta: f64
+    /// The part of a full layer's head that turns with the position.
+    pub full_rotary_factor: f64
+}
+
+/// The widest per-layer embedding.
+const MOST_PLE: u64 = 1024
+
+/// Reads `config.json`.
+pub fn Config.parse(json: [u8]) -> Config fails { Error } {
+    parse_config(json) catch {
+        std.json.Bad { at, .. } => fail Error.BadConfig { key: "valid JSON at byte $at" }
+        e => fail e
+    }
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 fails { Error, std.json.Bad } { c.opt_u64(key)? ?? fail Error.BadConfig { key: key.clone() } }
+
+priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let c = if top.get_field("text_config")? is .Some(t) { t } else { top }
+    let full: Vec<bool> = []
+    let kinds = c.field("layer_types")?
+    while kinds.next_elem()? is .Some(k) {
+        full.push(match k.as_str()? {
+            "full_attention" => true
+            "sliding_attention" => false
+            _ => fail Error.BadConfig { key: "layer_types" }
+        })
+    }
+    let rope = c.field("rope_parameters")?
+    let (near, far) = (rope.field("sliding_attention")?, rope.field("full_attention")?)
+    let head_dim = number(c, "head_dim")?
+    let o = Config {
+        dim: number(c, "hidden_size")?
+        hidden: number(c, "intermediate_size")?
+        vocab: number(c, "vocab_size")?
+        full: move full
+        heads: number(c, "num_attention_heads")?
+        kv_heads: number(c, "num_key_value_heads")?
+        head_dim
+        global_head_dim: c.u64_or("global_head_dim", head_dim)?
+        sliding_window: number(c, "sliding_window")?
+        kv_shared_layers: c.u64_or("num_kv_shared_layers", 0)?
+        ple_dim: number(c, "hidden_size_per_layer_input")?
+        ple_vocab: number(c, "vocab_size_per_layer_input")?
+        double_wide_mlp: c.bool_or("use_double_wide_mlp", false)?
+        softcap: c.f64_or("final_logit_softcapping", 0.0)?.to_f32()
+        eps: c.f64_or("rms_norm_eps", 0.000001)?.to_f32()
+        context: number(c, "max_position_embeddings")?
+        sliding_theta: near.f64_or("rope_theta", 0.0)?
+        full_theta: far.f64_or("rope_theta", 0.0)?
+        full_rotary_factor: far.f64_or("partial_rotary_factor", 1.0)?
+    }
+    let layers = o.full.len()
+    for (key, ok) in [
+        ("num_hidden_layers", number(c, "num_hidden_layers")? == layers && layers > 0),
+        ("hidden_size", o.dim > 0 && o.dim % 32 == 0 && o.dim <= 8192),
+        ("intermediate_size", o.hidden > 0 && o.hidden % 32 == 0 && 2 * o.hidden <= gemma4.quant.MOST_COLS),
+        ("vocab_size", o.vocab > 0 && o.vocab < 1 << 24),
+        ("head_dim", head_dim > 0 && head_dim % 32 == 0 && head_dim <= gemma4.kv.MAX_HEAD),
+        ("global_head_dim", o.global_head_dim > 0 && o.global_head_dim % 32 == 0 && o.global_head_dim <= gemma4.kv.MAX_HEAD),
+        ("num_attention_heads", o.heads > 0 && o.heads <= 64 && o.kv_heads > 0 && o.heads % o.kv_heads == 0 && o.heads / o.kv_heads <= gemma4.kv.MAX_SHARE),
+        ("num_global_key_value_heads", c.u64_or("num_global_key_value_heads", o.kv_heads)? == o.kv_heads),
+        ("sliding_window", o.sliding_window > 0),
+        ("num_kv_shared_layers", o.can_share()),
+        ("hidden_size_per_layer_input", o.ple_dim > 0 && o.ple_dim % 32 == 0 && o.ple_dim <= MOST_PLE),
+        ("vocab_size_per_layer_input", o.ple_vocab >= o.vocab && o.ple_vocab < 1 << 24),
+        ("final_logit_softcapping", o.softcap > 0.0),
+        ("rope_parameters", o.sliding_theta > 1.0 && o.full_theta > 1.0 && o.full_rotary_factor > 0.0 && o.full_rotary_factor <= 1.0 && o.full_turning() > 0),
+        ("rope_type", near.str_or("rope_type", "default")? == "default" && far.str_or("rope_type", "default")? == "proportional"),
+        ("max_position_embeddings", o.context > 0),
+        ("hidden_activation", c.str_or("hidden_activation", "")? == "gelu_pytorch_tanh"),
+        ("attention_bias", !c.bool_or("attention_bias", false)?),
+        ("attention_k_eq_v", !c.bool_or("attention_k_eq_v", false)?),
+        ("enable_moe_block", !c.bool_or("enable_moe_block", false)?),
+    ] { if !ok { fail Error.BadConfig { key: key.clone() } } }
+    o
+}
+
+pub fn Config.layers(c: Config) -> u64 { c.full.len() }
+/// Layers with keys and values of their own.
+pub fn Config.kv_layers(c: Config) -> u64 { c.layers() - c.kv_shared_layers }
+
+/// Whether each layer that shares has an earlier one of its kind to share with.
+priv fn Config.can_share(c: Config) -> bool {
+    if c.kv_shared_layers >= c.layers() { return false }
+    for l in c.kv_layers()..c.layers() {
+        let found = false
+        for e in 0..c.kv_layers() { if c.full[e] == c.full[l] { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// The layer whose keys and values layer `l` reads: itself, or the last of its kind that has its own.
+priv fn Config.source(c: Config, l: u64) -> u64 {
+    if l < c.kv_layers() { return l }
+    let last: u64 = 0
+    for e in 0..c.kv_layers() { if c.full[e] == c.full[l] { last = e } }
+    last
+}
+
+/// Width of a head in layer `l`.
+priv fn Config.width(c: Config, l: u64) -> u64 { if c.full[l] { c.global_head_dim } else { c.head_dim } }
+/// Width of layer `l`'s MLP.
+priv fn Config.hidden_of(c: Config, l: u64) -> u64 { if c.double_wide_mlp && l >= c.kv_layers() { 2 * c.hidden } else { c.hidden } }
+/// How many pairs of values of a full layer's head turn. In a sliding layer all do.
+priv fn Config.full_turning(c: Config) -> u64 { (c.global_head_dim.to_f64() * c.full_rotary_factor).to_u64() / 2 }
+/// Values that a token is told, for all layers.
+priv fn Config.ple_width(c: Config) -> u64 { c.layers() * c.ple_dim }
+
+// --- Weights -----------------------------------------------------------------------------------
+
+/// A matrix, and the steps to which its inputs and outputs are rounded, or 0 for none.
+struct Linear {
+    slot: gemma4.quant.Slot
+    into: f32
+    out: f32
+}
+
+/// The same for a matrix that keeps its file's 2 bits per weight, at `at` in the memory for the CPU.
+struct Packed {
+    at: u64
+    rows: u64
+    cols: u64
+    scales: Vec<f32>
+    into: f32
+    out: f32
+}
+
+struct Narrow {
+    /// `gate_proj`, then `up_proj`.
+    wide: Linear
+    down: Linear
+}
+
+struct Wide {
+    gate: Packed
+    up: Packed
+    down: Packed
+}
+
+enum Mlp { Narrow(Narrow), Wide(Wide) }
+
+struct Layer {
+    attention_in: Vec<f32>
+    attention_out: Vec<f32>
+    q_norm: Vec<f32>
+    /// Empty if the layer has no keys of its own.
+    k_norm: Vec<f32>
+    /// `q_proj`, and in a layer with its own keys then `k_proj` and `v_proj`. `out` is for the queries.
+    wide: Linear
+    /// The step of the keys and the values.
+    kv_out: f32
+    back: Linear
+    mlp_in: Vec<f32>
+    mlp_out: Vec<f32>
+    mlp: Mlp
+    ple_gate: Linear
+    ple_back: Linear
+    ple_out: Vec<f32>
+    /// What the whole stream is multiplied by at the layer's end.
+    scalar: f32
+}
+
+pub struct Model {
+    pub config: Config
+    pub form: gemma4.quant.Form
+    layers: Vec<Layer>
+    norm: Vec<f32>
+    /// The output matrix. The embedding has the very same codes.
+    head: Packed
+    embed_scales: Vec<f32>
+    /// The per-layer embeddings, 4 bits a value, `[token][layer][ple_dim]`, with a scale for each token and layer.
+    ple_at: u64
+    ple_scales: Vec<f32>
+    /// Works out from a token's embedding what else its layers are told.
+    ple_model: gemma4.quant.Slot
+    ple_norm: Vec<f32>
+    /// What the matrices of the layers with their own keys lie in, and all the rest.
+    npu_room: [u8]
+    cpu_room: [u8]
+    /// How fast each pair of a head turns, in radians per position, in sliding layers and in full ones.
+    speeds: Vec<f64>
+    full_speeds: Vec<f64>
+}
+
+/// Matrices start at multiples of this.
+const ALIGN: u64 = 128
+priv fn aligned(x: u64) -> u64 { (x + ALIGN - 1) / ALIGN * ALIGN }
+
+priv fn room(form: gemma4.quant.Form, rows: u64, cols: u64) -> u64 { aligned(rows * form.row_bytes(cols)) }
+
+/// Bytes of memory that [[Model.load]] needs: for the layers with their own keys, which the NPU may share, and for the
+/// rest. Both are multiples of 128.
+pub fn sizes_of(c: Config, form: gemma4.quant.Form) -> (u64, u64) {
+    let (near, far): (u64, u64) = (room(form, c.ple_width(), c.dim), aligned(c.vocab * c.dim / 4) + aligned(c.ple_vocab * c.ple_width() / 2))
+    for l in 0..c.layers() {
+        let (q, kv, hidden) = (c.heads * c.width(l), c.kv_heads * c.width(l), c.hidden_of(l))
+        let both = room(form, c.dim, q) + room(form, c.ple_dim, c.dim) + room(form, c.dim, c.ple_dim)
+        if l < c.kv_layers() {
+            near += both + room(form, q + 2 * kv, c.dim) + room(form, 2 * hidden, c.dim) + room(form, c.dim, hidden)
+        } else { far += both + room(form, q, c.dim) + 3 * aligned(hidden * c.dim / 4) }
+    }
+    (near, far)
+}
+
+/// The most outputs and the most inputs of any matrix that the NPU may share.
+pub fn extent(c: Config) -> (u64, u64) {
+    let (rows, cols) = (std.num.max(c.ple_width(), c.dim), c.dim)
+    for l in 0..c.kv_layers() {
+        let q = c.heads * c.width(l)
+        rows = std.num.max(rows, std.num.max(q + 2 * c.kv_heads * c.width(l), 2 * c.hidden_of(l)))
+        cols = std.num.max(cols, std.num.max(q, c.hidden_of(l)))
+    }
+    (rows, cols)
+}
+
+/// Puts matrices into place one after another.
+struct Placer {
+    form: gemma4.quant.Form
+    at: u64
+}
+
+/// Rows that a task converts.
+const ROWS_PER_TASK: u64 = 64
+/// Bytes that a task copies, and bytes copied before their pages in the file are let go.
+const PIECE: u64 = 1 << 20
+const STRETCH: u64 = 1 << 26
+
+/// Converts the named matrices of `cols` columns, one below the other. The file has `bits` for each weight: 4 or 8 with
+/// a scale for each row, or 16 for `BF16`.
+priv fn Placer.put(mut p: Placer, room: [u8], f: gemma4.safetensors.File, data: [u8], cols: u64, bits: u64, parts: [(str, u64)]) -> gemma4.quant.Slot
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } fails { gemma4.safetensors.Error }
+{
+    let (form, start, each) = (p.form, p.at, p.form.row_bytes(cols))
+    let base = gemma4.memory.address(room) + start
+    let size = cols * bits / 8
+    let dtype: gemma4.safetensors.Dtype = if bits == 16 { .BF16 } else if bits == 8 { .I8 } else { .U8 }
+    let all: u64 = 0
+    for (name, rows) in parts {
+        let src = f.expect(data, "$name.weight", dtype, [rows, if bits == 16 { cols } else { size }])?
+        let scales: Vec<f32> = if bits == 16 { [] } else { f.floats(data, "$name.weight_scale", .F32, [rows, 1])? }
+        let to = base + all * each
+        let firsts: Vec<u64> = Vec.from_fn((rows + ROWS_PER_TASK - 1) / ROWS_PER_TASK) { i => i * ROWS_PER_TASK }
+        std.tasks.par_for(firsts) { first =>
+            let row = Vec.zeroed_u8(each)
+            let wide: Vec<f32> = Vec.filled(cols, 0.0)
+            for r in first..std.num.min(first + ROWS_PER_TASK, rows) {
+                let codes = src[r * size..(r + 1) * size]
+                match form {
+                    .Q8_0 => { if bits == 16 { gemma4.quant.quantize_row(mut row, codes) } else { gemma4.quant.quantize_gemma_row(mut row, codes, cols, bits, scales[r]) } }
+                    .BF16 => {
+                        if bits == 16 { let _ = std.slice.copy_from(mut row, codes) } else {
+                            gemma4.quant.unpack_gemma_row(mut wide, codes, bits, scales[r])
+                            to_brain(mut row, wide)
+                        }
+                    }
+                }
+                gemma4.memory.Copies.copy_bytes_out(to + r * each, row, each)
+            }
+        }
+        gemma4.memory.forget(src)
+        all += rows
+    }
+    p.at = aligned(start + all * each)
+    gemma4.quant.Slot { form, rows: all, cols, at: start }
+}
+
+/// Rounds floats to `BF16`, halves to even.
+@overflow(wrap)
+priv fn to_brain(mut out: [u8], x: [f32]) requires out.len() == 2 * x.len() {
+    for i in 0..x.len() {
+        let bits = x[i].to_bits()
+        std.bytes.store_u16_le_slice(mut out, 2 * i, ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16).to_u16())
+    }
+}
+
+/// Copies bytes as they are, and says where they went.
+priv fn Placer.copy_raw(mut p: Placer, room: [u8], src: [u8]) -> u64 needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } {
+    let start = p.at
+    let base = gemma4.memory.address(room) + start
+    let done: u64 = 0
+    while done < src.len() {
+        let some = src[done..std.num.min(done + STRETCH, src.len())]
+        let to = base + done
+        std.tasks.parallel_for((some.len() + PIECE - 1) / PIECE) { i =>
+            let piece = some[i * PIECE..std.num.min((i + 1) * PIECE, some.len())]
+            gemma4.memory.Copies.copy_bytes_out(to + i * PIECE, piece, piece.len())
+        }
+        gemma4.memory.forget(some)
+        done += some.len()
+    }
+    p.at = aligned(start + src.len())
+    start
+}
+
+const INTO: str = "input_activation_scale"
+const OUT: str = "output_activation_scale"
+
+/// The rounding step that the named matrices have in common, which they must if they are to be multiplied as one.
+priv fn step_of(f: gemma4.safetensors.File, data: [u8], kind: str, parts: [(str, u64)]) -> f32 fails { gemma4.safetensors.Error } {
+    let step: Option<f32> = .None
+    for (name, _) in parts {
+        let x = f.floats(data, "$name.$kind", .F32, [])?[0]
+        if step is .Some(other) { if x != other { fail gemma4.safetensors.Error.Unexpected { name: "$name.$kind" } } }
+        step = .Some(x)
+    }
+    step ?? 0.0
+}
+
+/// [[Placer.put]] for matrices that also share their outputs' step.
+priv fn Placer.linear(mut p: Placer, room: [u8], f: gemma4.safetensors.File, data: [u8], cols: u64, bits: u64, parts: [(str, u64)]) -> Linear
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } fails { gemma4.safetensors.Error }
+{
+    Linear { slot: p.put(room, f, data, cols, bits, parts)?, into: step_of(f, data, INTO, parts)?, out: step_of(f, data, OUT, parts)? }
+}
+
+/// Copies a matrix of 2 bits per weight.
+priv fn Placer.packed(mut p: Placer, room: [u8], f: gemma4.safetensors.File, data: [u8], name: str, rows: u64, cols: u64) -> Packed
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } fails { gemma4.safetensors.Error }
+{
+    let src = f.expect(data, "$name.weight", .U8, [rows, cols / 4])?
+    let at = p.copy_raw(room, src)
+    Packed {
+        at
+        rows
+        cols
+        scales: f.floats(data, "$name.weight_scale", .F32, [rows, 1])?
+        into: f.floats(data, "$name.$INTO", .F32, [])?[0]
+        out: f.floats(data, "$name.$OUT", .F32, [])?[0]
+    }
+}
+
+/// A norm's weights, which are used as they are.
+priv fn norm_of(f: gemma4.safetensors.File, data: [u8], name: str, n: u64) -> Vec<f32> fails { gemma4.safetensors.Error } { f.floats(data, name, .BF16, [n])? }
+
+priv fn Placer.mlp(mut p: Placer, room: [u8], f: gemma4.safetensors.File, data: [u8], c: Config, l: u64, at: str) -> Mlp
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } fails { gemma4.safetensors.Error }
+{
+    let hidden = c.hidden_of(l)
+    if l < c.kv_layers() {
+        return Mlp.Narrow(Narrow {
+            wide: p.linear(room, f, data, c.dim, 4, [("$at.mlp.gate_proj", hidden), ("$at.mlp.up_proj", hidden)])?
+            down: p.linear(room, f, data, hidden, 4, [("$at.mlp.down_proj", c.dim)])?
+        })
+    }
+    Mlp.Wide(Wide {
+        gate: p.packed(room, f, data, "$at.mlp.gate_proj", hidden, c.dim)?
+        up: p.packed(room, f, data, "$at.mlp.up_proj", hidden, c.dim)?
+        down: p.packed(room, f, data, "$at.mlp.down_proj", c.dim, hidden)?
+    })
+}
+
+priv fn Placer.layer(mut p: Placer, room: [u8], f: gemma4.safetensors.File, data: [u8], c: Config, l: u64) -> Layer
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } fails { gemma4.safetensors.Error }
+{
+    let at = "model.language_model.layers.$l"
+    let (d, own) = (c.width(l), l < c.kv_layers())
+    let (q, kv) = (c.heads * d, c.kv_heads * d)
+    // The file has keys and values for the layers that share too, but nothing uses them.
+    let parts: Vec<(str, u64)> = [("$at.self_attn.q_proj", q)]
+    if own {
+        parts.push(("$at.self_attn.k_proj", kv))
+        parts.push(("$at.self_attn.v_proj", kv))
+    }
+    let wide = Linear { slot: p.put(room, f, data, c.dim, 4, parts)?, into: step_of(f, data, INTO, parts)?, out: step_of(f, data, OUT, parts.view_of()[0..1])? }
+    Layer {
+        attention_in: norm_of(f, data, "$at.input_layernorm.weight", c.dim)?
+        attention_out: norm_of(f, data, "$at.post_attention_layernorm.weight", c.dim)?
+        q_norm: norm_of(f, data, "$at.self_attn.q_norm.weight", d)?
+        k_norm: if own { norm_of(f, data, "$at.self_attn.k_norm.weight", d)? } else { [] }
+        wide: move wide
+        kv_out: step_of(f, data, OUT, parts.view_of()[1..])?
+        back: p.linear(room, f, data, q, 4, [("$at.self_attn.o_proj", c.dim)])?
+        mlp_in: norm_of(f, data, "$at.pre_feedforward_layernorm.weight", c.dim)?
+        mlp_out: norm_of(f, data, "$at.post_feedforward_layernorm.weight", c.dim)?
+        mlp: p.mlp(room, f, data, c, l, at)?
+        ple_gate: p.linear(room, f, data, c.dim, 8, [("$at.per_layer_input_gate", c.ple_dim)])?
+        ple_back: p.linear(room, f, data, c.ple_dim, 8, [("$at.per_layer_projection", c.dim)])?
+        ple_out: norm_of(f, data, "$at.post_per_layer_input_norm.weight", c.dim)?
+        scalar: f.floats(data, "$at.layer_scalar", .BF16, [1])?[0]
+    }
+}
+
+/// `theta^(-2 i / width)` for the first `pairs` pairs.
+priv fn speeds_of(theta: f64, width: u64, pairs: u64) -> Vec<f64> { Vec.from_fn(pairs) { i => std.f64.exp(-std.f64.ln(theta) * (2 * i).to_f64() / width.to_f64()) } }
+
+/// Finds and checks every tensor of the text model in `data`, and writes the matrices to `npu_room` and `cpu_room`,
+/// memory of the sizes that [[sizes_of]] says, which nobody else reads yet and which isn't Blood's own (see
+/// [[gemma4.memory.bytes_at]]). `form` is for the matrices that don't stay packed.
+pub fn Model.load(
+    move config: Config,
+    f: gemma4.safetensors.File,
+    data: [u8],
+    form: gemma4.quant.Form,
+    npu_room: [u8],
+    cpu_room: [u8],
+) -> Model from { npu_room, cpu_room }
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe }
+    fails { gemma4.safetensors.Error }
+{
+    let c = config.clone()
+    let (near, far) = (Placer { form, at: 0 }, Placer { form, at: 0 })
+    let root = "model.language_model"
+    let layers: Vec<Layer> = Vec.with_capacity(c.layers())
+    for l in 0..c.layers() { layers.push(if l < c.kv_layers() { near.layer(npu_room, f, data, c, l)? } else { far.layer(cpu_room, f, data, c, l)? }) }
+    let ple_model = near.put(npu_room, f, data, c.dim, 16, [("$root.per_layer_model_projection", c.ple_width())])?
+    // One copy serves as embedding and as output matrix, so the two must be the same.
+    let codes = f.expect(data, "$root.embed_tokens.embedding_quantized", .U8, [c.vocab, c.dim / 4])?
+    if !codes.eq(f.expect(data, "lm_head.weight", .U8, [c.vocab, c.dim / 4])?) { fail gemma4.safetensors.Error.Unexpected { name: "$root.embed_tokens.embedding_quantized" } }
+    gemma4.memory.forget(codes)
+    let head = far.packed(cpu_room, f, data, "lm_head", c.vocab, c.dim)?
+    let ple_at = far.copy_raw(cpu_room, f.expect(data, "$root.embed_tokens_per_layer.embedding_quantized", .U8, [c.ple_vocab, c.ple_width() / 2])?)
+    Model {
+        form
+        layers: move layers
+        norm: norm_of(f, data, "$root.norm.weight", c.dim)?
+        head: move head
+        embed_scales: f.floats(data, "$root.embed_tokens.embedding_scale", .F32, [c.vocab, 1])?
+        ple_at
+        ple_scales: f.floats(data, "$root.embed_tokens_per_layer.embedding_scale", .F32, [c.ple_vocab, c.layers()])?
+        ple_model
+        ple_norm: norm_of(f, data, "$root.per_layer_projection_norm.weight", c.ple_dim)?
+        npu_room
+        cpu_room
+        speeds: speeds_of(c.sliding_theta, c.head_dim, c.head_dim / 2)
+        full_speeds: speeds_of(c.full_theta, c.global_head_dim, c.full_turning())
+        config: move config
+    }
+}
+
+/// Every matrix in the memory that the NPU may share.
+pub fn Model.matrices(m: Model) -> Vec<gemma4.quant.Slot> {
+    let out: Vec<gemma4.quant.Slot> = [m.ple_model]
+    for l in 0..m.config.kv_layers() {
+        let w = m.layers[l]
+        for x in [w.wide.slot, w.back.slot, w.ple_gate.slot, w.ple_back.slot] { out.push(x) }
+        if w.mlp is .Narrow(a) {
+            out.push(a.wide.slot)
+            out.push(a.down.slot)
+        }
+    }
+    out
+}
+
+/// Where layer `l`'s matrices lie.
+priv fn Model.room_of(m: Model, l: u64) -> [u8] from { m } { if l < m.config.kv_layers() { m.npu_room } else { m.cpu_room } }
+
+/// Writes token `id`'s embedding.
+priv fn Model.embed(m: Model, mut out: [f32], id: u64) {
+    let (dim, each) = (out.len(), out.len() / 4)
+    let at = m.head.at + id * each
+    gemma4.quant.unpack_gemma_row(mut out, m.cpu_room[at..at + each], 2, m.embed_scales[id] * std.f32.sqrt(dim.to_f32()))
+}
+
+/// Writes token `id`'s own embedding for layer `l`.
+priv fn Model.embed_for(m: Model, mut out: [f32], id: u64, l: u64) {
+    let place = id * m.config.layers() + l
+    let (dim, each) = (out.len(), out.len() / 2)
+    let at = m.ple_at + place * each
+    gemma4.quant.unpack_gemma_row(mut out, m.cpu_room[at..at + each], 4, m.ple_scales[place] * std.f32.sqrt(dim.to_f32()))
+}
+
+// --- State -------------------------------------------------------------------------------------
+
+/// `count` tokens from the `start`th on that stand for an image. Their embeddings come from elsewhere.
+@derive(Copy)
+pub struct ImageSpan {
+    pub start: u64
+    pub count: u64
+}
+
+/// Whether token `at` stands for a piece of the image.
+priv fn covers(img: Option<ImageSpan>, at: u64) -> bool { if img is .Some(span) { at >= span.start && at - span.start < span.count } else { false } }
+
+/// Bytes a [[State]] takes: the caches when full, and buffers.
+@derive(Copy)
+pub struct Sizes {
+    pub cache: u64
+    pub buffers: u64
+}
+
+pub fn Sizes.total(s: Sizes) -> u64 { s.cache + s.buffers }
+
+pub struct State {
+    /// Tokens already taken in.
+    pub pos: u64
+    pub context: u64
+    pub format: gemma4.kv.Format
+    /// The logits of the last token, if the last [[forward]] was asked for them.
+    pub logits: Vec<f32>
+    batch: u64
+    /// For the layers with their own keys.
+    caches: Vec<gemma4.kv.Cache>
+    /// Cosines, then sines, of each token's angles, in sliding layers and in full ones.
+    turns: Vec<f32>
+    full_turns: Vec<f32>
+    /// The stream.
+    x: Vec<f32>
+    /// The input of a layer's part, normalized and rounded.
+    h: Vec<f32>
+    /// Outputs of a part's first matrix.
+    wide: Vec<f32>
+    /// Inputs of its last one, and what that gives.
+    mixed: Vec<f32>
+    delta: Vec<f32>
+    /// What each token's layers are told, `[token][layer][ple_dim]`, and the values from one token to the next.
+    ple: Vec<f32>
+    ple_stride: u64
+    scratch: gemma4.quant.Scratch
+}
+
+/// Tokens for which work on vectors isn't worth handing out.
+const FEW: u64 = 4
+
+/// How long some of a state's buffers are.
+@derive(Copy)
+struct Lengths {
+    wide: u64
+    mixed: u64
+    /// The widest input of a matrix that isn't packed.
+    cols: u64
+    cells: u64
+}
+
+priv fn lengths(c: Config, batch: u64) -> Lengths {
+    let (rows, cols) = extent(c)
+    let o = Lengths { wide: batch * rows, mixed: batch * cols, cols, cells: batch * rows }
+    // These see one token at a time.
+    for l in c.kv_layers()..c.layers() {
+        let (q, hidden) = (c.heads * c.width(l), c.hidden_of(l))
+        o.wide = std.num.max(o.wide, std.num.max(q, 2 * hidden))
+        o.mixed = std.num.max(o.mixed, std.num.max(q, hidden))
+        o.cols = std.num.max(o.cols, q)
+    }
+    o
+}
+
+/// What [[State.new]] would take.
+pub fn sizes(c: Config, context: u64, batch: u64, format: gemma4.kv.Format) -> Sizes {
+    let n = lengths(c, batch)
+    let floats = c.vocab + n.wide + n.mixed + batch * (3 * c.dim + c.head_dim + 2 * c.full_turning() + c.ple_width())
+    let cache: u64 = 0
+    for l in 0..c.kv_layers() { cache += gemma4.kv.cache_size(format, c.kv_heads, context, c.width(l)) }
+    Sizes { cache, buffers: 4 * floats + gemma4.quant.scratch_size(batch, n.cols, n.cells) }
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+/// Room for `context` tokens, taken in up to `batch` at a time.
+pub fn State.new(m: Model, context: u64, batch: u64, format: gemma4.kv.Format) -> State requires context > 0 && batch > 0 {
+    let c = m.config
+    let n = lengths(c, batch)
+    State {
+        pos: 0
+        context
+        format
+        logits: zeros(c.vocab)
+        batch
+        caches: Vec.from_fn(c.kv_layers()) { l => gemma4.kv.Cache.new(format, c.kv_heads, context, c.width(l)) }
+        turns: zeros(batch * c.head_dim)
+        full_turns: zeros(batch * 2 * c.full_turning())
+        x: zeros(batch * c.dim)
+        h: zeros(batch * c.dim)
+        wide: zeros(n.wide)
+        mixed: zeros(n.mixed)
+        delta: zeros(batch * c.dim)
+        ple: zeros(batch * c.ple_width())
+        ple_stride: c.ple_width()
+        scratch: gemma4.quant.Scratch.new(batch, n.cols, n.cells)
+    }
+}
+
+/// Forgets the conversation, and keeps the buffers.
+pub fn State.clear(mut s: State) { s.pos = 0 }
+
+/// Tokens there is still room for.
+pub fn State.room(s: State) -> u64 { s.context - s.pos }
+
+/// Bytes of key/value cache written so far.
+pub fn State.cache_size(s: State) -> u64 {
+    let n: u64 = 0
+    for c in s.caches { n += c.size() }
+    n
+}
+
+// --- Forward -----------------------------------------------------------------------------------
+
+/// Takes in `tokens` after whatever came before. The tokens that `img` covers get their embeddings from `img_embeds`,
+/// `[count][dim]`, instead of the table. With `need_logits`, leaves the last token's logits in `s.logits`. Otherwise
+/// only the caches are filled, for which the layers without keys of their own aren't needed.
+pub fn forward(
+    mut s: State,
+    m: Model,
+    tokens: [u32],
+    img: Option<ImageSpan>,
+    img_embeds: [f32],
+    need_logits: bool,
+) needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } {
+    let c = m.config
+    let dim = c.dim
+    if tokens.len() > s.room() { fail Error.ContextFull { pos: s.pos, more: tokens.len() } }
+    for t in tokens { if t.to_u64() >= c.vocab { fail Error.BadToken { token: t } } }
+    if tokens.len() == 0 { return }
+    let own = c.kv_layers()
+    let done: u64 = 0
+    let n: u64 = 0
+    while done < tokens.len() {
+        n = std.num.min(tokens.len() - done, s.batch)
+        for t in 0..n {
+            let at = done + t
+            if img is .Some(span) {
+                if covers(img, at) {
+                    let k = at - span.start
+                    let _ = std.slice.copy_from(mut s.x[t * dim..(t + 1) * dim], img_embeds[k * dim..(k + 1) * dim])
+                    continue
+                }
+            }
+            m.embed(mut s.x[t * dim..(t + 1) * dim], tokens[at].to_u64())
+        }
+        // Only the very last token goes through all layers.
+        let told = if need_logits && done + n == tokens.len() { c.layers() } else { own }
+        s.tell(m, tokens, img, done, n, told)?
+        s.set_turns(m, s.pos, n)
+        for l in 0..own { layer(mut s, m, l, s.pos, n)? }
+        done += n
+        s.pos += n
+    }
+    if !need_logits { return }
+    // The caches now hold every token, this one too.
+    let last = s.pos - 1
+    let from = n - 1
+    for i in 0..dim { s.x[i] = s.x[from * dim + i] }
+    for i in 0..s.ple_stride { s.ple[i] = s.ple[from * s.ple_stride + i] }
+    s.set_turns(m, last, 1)
+    for l in own..c.layers() { layer(mut s, m, l, last, 1)? }
+    s.normalize(m.norm, c.eps, 0.0, 1)
+    m.head.apply(mut s.logits, m.cpu_room, s.h[0..dim], 1)
+    std.tasks.par_for_chunks_mut(mut s.logits, 1 << 14) { _, mut part => squash(mut part, c.softcap) }
+}
+
+/// Works out what the first `layers` layers are told about `n` tokens from the `first`th on, whose embeddings are in `x`.
+/// An image's tokens count as token 0.
+priv fn State.tell(mut s: State, m: Model, tokens: [u32], img: Option<ImageSpan>, first: u64, n: u64, layers: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let (dim, each) = (c.dim, c.ple_dim)
+    let width = layers * each
+    s.ple_stride = width
+    LinearBackend.mul(mut s.ple[0..n * width], m.ple_model.of(m.npu_room).top(width), s.x[0..n * dim], n, mut s.scratch)?
+    let shrink = 1.0 / std.f32.sqrt(dim.to_f32())
+    std.tasks.par_for_chunks_mut(mut s.ple[0..n * width], if n < FEW { n * width } else { width }) { chunk, mut part =>
+        let table: [f32; 1024] = [0.0; 1024]
+        for i in 0..part.len() / width {
+            let at = first + chunk + i
+            let id = if covers(img, at) { 0 } else { tokens[at].to_u64() }
+            for l in 0..layers {
+                let from = i * width + l * each
+                scale(mut part[from..from + each], shrink)
+                rms_scale(mut part[from..from + each], m.ple_norm, c.eps)
+                m.embed_for(mut table[0..each], id, l)
+                add(mut part[from..from + each], table[0..each])
+                scale(mut part[from..from + each], 0.707_106_77)
+            }
+        }
+    }
+}
+
+/// Works out how far each pair of a head turns at `n` positions.
+priv fn State.set_turns(mut s: State, m: Model, pos: u64, n: u64) {
+    fill_turns(mut s.turns, m.speeds, pos, n)
+    fill_turns(mut s.full_turns, m.full_speeds, pos, n)
+}
+
+priv fn fill_turns(mut turns: [f32], speeds: [f64], pos: u64, n: u64) {
+    let half = speeds.len()
+    for t in 0..n {
+        for i in 0..half {
+            let (sin, cos) = std.f64.sin_cos((pos + t).to_f64() * speeds[i])
+            turns[2 * t * half + i] = cos.to_f32()
+            turns[(2 * t + 1) * half + i] = sin.to_f32()
+        }
+    }
+}
+
+/// `h = round(norm(x))` for each of the `n` tokens. The stream itself stays as it is.
+priv fn State.normalize(mut s: State, norm: [f32], eps: f32, step: f32, n: u64) needs { std.tasks.Tasks } {
+    let dim = norm.len()
+    let x = s.x.view_of()
+    std.tasks.par_for_chunks_mut(mut s.h[0..n * dim], if n < 16 { n * dim } else { (n + 7) / 8 * dim }) { c, mut part =>
+        let from = c * ((n + 7) / 8) * dim
+        let _ = std.slice.copy_from(mut part, x[from..from + part.len()])
+        for t in 0..part.len() / dim { rms_scale(mut part[t * dim..(t + 1) * dim], norm, eps) }
+        gemma4.quant.srq_inplace(mut part, step)
+    }
+}
+
+/// `x += norm(round(delta))` for each of the `n` tokens.
+priv fn State.settle(mut s: State, norm: [f32], eps: f32, step: f32, n: u64) needs { std.tasks.Tasks } {
+    let dim = norm.len()
+    std.tasks.par_for_chunks_mut(mut s.delta[0..n * dim], if n < 16 { n * dim } else { (n + 7) / 8 * dim }) { _, mut part =>
+        gemma4.quant.srq_inplace(mut part, step)
+        for t in 0..part.len() / dim { rms_scale(mut part[t * dim..(t + 1) * dim], norm, eps) }
+    }
+    add(mut s.x[0..n * dim], s.delta[0..n * dim])
+}
+
+/// Rounds many values, on the task pool.
+priv fn round_all(mut x: [f32], step: f32) needs { std.tasks.Tasks } { std.tasks.par_for_chunks_mut(mut x, 1 << 15) { _, mut part => gemma4.quant.srq_inplace(mut part, step) } }
+
+/// Layer `l` for the `n` tokens in `x`, which stand at positions `pos..pos + n`.
+priv fn layer(mut s: State, m: Model, l: u64, pos: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    attention(mut s, m, l, pos, n)?
+    mlp(mut s, m, l, n)?
+    listen(mut s, m, l, n)?
+    scale(mut s.x[0..n * m.config.dim], m.layers[l].scalar)
+}
+
+priv fn attention(mut s: State, m: Model, l: u64, pos: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let w = m.layers[l]
+    let (dim, d, width) = (c.dim, c.width(l), w.wide.slot.rows)
+    let (q, own, source) = (c.heads * d, l < c.kv_layers(), c.source(l))
+    s.normalize(w.attention_in, c.eps, w.wide.into, n)
+    LinearBackend.mul(mut s.wide[0..n * width], w.wide.slot.of(m.room_of(l)), s.h[0..n * dim], n, mut s.scratch)?
+    let turning = 2 * (if c.full[l] { m.full_speeds.len() } else { m.speeds.len() })
+    let turns = if c.full[l] { s.full_turns.view_of() } else { s.turns.view_of() }
+    std.tasks.par_for_chunks_mut(mut s.wide[0..n * width], if n < FEW { n * width } else { width }) { first, mut part =>
+        for i in 0..part.len() / width {
+            let turn = turns[(first + i) * turning..(first + i + 1) * turning]
+            let at = i * width
+            gemma4.quant.srq_inplace(mut part[at..at + q], w.wide.out)
+            for h in 0..c.heads {
+                let to = at + h * d
+                rms_scale(mut part[to..to + d], w.q_norm, c.eps)
+                rotate(mut part[to..to + d], turn)
+            }
+            if own {
+                gemma4.quant.srq_inplace(mut part[at + q..at + width], w.kv_out)
+                for h in 0..c.kv_heads {
+                    let (k, v) = (at + q + h * d, at + q + (c.kv_heads + h) * d)
+                    rms_scale(mut part[k..k + d], w.k_norm, c.eps)
+                    rotate(mut part[k..k + d], turn)
+                    rms_even(mut part[v..v + d], c.eps)
+                }
+            }
+        }
+    }
+    if own {
+        for t in 0..n {
+            for h in 0..c.kv_heads {
+                let (k, v) = (t * width + q + h * d, t * width + q + (c.kv_heads + h) * d)
+                s.caches[l].put(h, pos + t, s.wide[k..k + d], s.wide[v..v + d])
+            }
+        }
+    }
+    gemma4.kv.attend(mut s.mixed[0..n * q], s.wide[0..n * width], width, c.heads, s.caches[source], pos, if c.full[l] { 0 } else { c.sliding_window })
+    round_all(mut s.mixed[0..n * q], w.back.into)
+    LinearBackend.mul(mut s.delta[0..n * dim], w.back.slot.of(m.room_of(l)), s.mixed[0..n * q], n, mut s.scratch)?
+    s.settle(w.attention_out, c.eps, w.back.out, n)
+}
+
+/// Multiplies a packed matrix by the `n` vectors in `x`.
+priv fn Packed.apply(w: Packed, mut out: [f32], room: [u8], x: [f32], n: u64) needs { std.tasks.Tasks } {
+    gemma4.quant.mul_gemma_i2(mut out, room[w.at..w.at + w.rows * (w.cols / 4)], w.scales, w.rows, w.cols, x, n)
+}
+
+priv fn mlp(mut s: State, m: Model, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let w = m.layers[l]
+    let (dim, hidden) = (c.dim, c.hidden_of(l))
+    match w.mlp {
+        .Narrow(a) => {
+            s.normalize(w.mlp_in, c.eps, a.wide.into, n)
+            LinearBackend.mul(mut s.wide[0..2 * n * hidden], a.wide.slot.of(m.npu_room), s.h[0..n * dim], n, mut s.scratch)?
+            round_all(mut s.wide[0..2 * n * hidden], a.wide.out)
+            s.open(hidden, a.down.into, n)
+            LinearBackend.mul(mut s.delta[0..n * dim], a.down.slot.of(m.npu_room), s.mixed[0..n * hidden], n, mut s.scratch)?
+            s.settle(w.mlp_out, c.eps, a.down.out, n)
+        }
+        .Wide(a) => {
+            s.normalize(w.mlp_in, c.eps, a.gate.into, n)
+            for t in 0..n {
+                let at = 2 * t * hidden
+                a.gate.apply(mut s.wide[at..at + hidden], m.cpu_room, s.h[t * dim..(t + 1) * dim], 1)
+                a.up.apply(mut s.wide[at + hidden..at + 2 * hidden], m.cpu_room, s.h[t * dim..(t + 1) * dim], 1)
+                gemma4.quant.srq_inplace(mut s.wide[at..at + hidden], a.gate.out)
+                gemma4.quant.srq_inplace(mut s.wide[at + hidden..at + 2 * hidden], a.up.out)
+            }
+            s.open(hidden, a.down.into, n)
+            a.down.apply(mut s.delta[0..n * dim], m.cpu_room, s.mixed[0..n * hidden], n)
+            s.settle(w.mlp_out, c.eps, a.down.out, n)
+        }
+    }
+}
+
+/// `mixed = round(gelu(gate) up)`, where `wide` holds each token's gate and then its up.
+priv fn State.open(mut s: State, hidden: u64, step: f32, n: u64) needs { std.tasks.Tasks } {
+    let wide = s.wide.view_of()
+    std.tasks.par_for_chunks_mut(mut s.mixed[0..n * hidden], if n < FEW { n * hidden } else { hidden }) { first, mut part =>
+        for i in 0..part.len() / hidden {
+            let at = 2 * (first + i) * hidden
+            gated(mut part[i * hidden..(i + 1) * hidden], wide[at..at + hidden], wide[at + hidden..at + 2 * hidden])
+        }
+        gemma4.quant.srq_inplace(mut part, step)
+    }
+}
+
+/// Lets the tokens hear what layer `l` is told about them. Unlike the other parts, this one reads the stream as it is.
+priv fn listen(mut s: State, m: Model, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let w = m.layers[l]
+    let (dim, each, stride) = (m.config.dim, m.config.ple_dim, s.ple_stride)
+    let _ = std.slice.copy_from(mut s.h[0..n * dim], s.x[0..n * dim])
+    round_all(mut s.h[0..n * dim], w.ple_gate.into)
+    LinearBackend.mul(mut s.wide[0..n * each], w.ple_gate.slot.of(m.room_of(l)), s.h[0..n * dim], n, mut s.scratch)?
+    gemma4.quant.srq_inplace(mut s.wide[0..n * each], w.ple_gate.out)
+    for t in 0..n {
+        let at = t * stride + l * each
+        gated(mut s.mixed[t * each..(t + 1) * each], s.wide[t * each..(t + 1) * each], s.ple[at..at + each])
+    }
+    gemma4.quant.srq_inplace(mut s.mixed[0..n * each], w.ple_back.into)
+    LinearBackend.mul(mut s.delta[0..n * dim], w.ple_back.slot.of(m.room_of(l)), s.mixed[0..n * each], n, mut s.scratch)?
+    s.settle(w.ple_out, m.config.eps, w.ple_back.out, n)
+}
+
+// --- Vectors -----------------------------------------------------------------------------------
+
+/// `1 / sqrt(mean(x^2) + eps)`
+@overflow(wrap)
+priv fn loudness(x: [f32], eps: f32) -> f32 requires x.len() > 0 && x.len() % 8 == 0 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < x.len() {
+        let v = std.simd.f32x8.load_slice(x, i)
+        sum = std.simd.f32x8.fma(v, v, sum)
+        i += 8
+    }
+    1.0 / std.f32.sqrt(gemma4.quant.sum8(sum) / x.len().to_f32() + eps)
+}
+
+/// `x *= w / sqrt(mean(x^2) + eps)`
+@overflow(wrap)
+priv fn rms_scale(mut x: [f32], w: [f32], eps: f32) requires x.len() == w.len() {
+    let by = loudness(x, eps)
+    for i in 0..x.len() { x[i] = x[i] * by * w[i] }
+}
+
+/// The same with no weights.
+priv fn rms_even(mut x: [f32], eps: f32) {
+    let by = loudness(x, eps)
+    scale(mut x, by)
+}
+
+@overflow(wrap)
+priv fn scale(mut x: [f32], by: f32) { for i in 0..x.len() { x[i] *= by } }
+
+@overflow(wrap)
+priv fn add(mut x: [f32], y: [f32]) requires x.len() == y.len() { for i in 0..x.len() { x[i] += y[i] } }
+
+/// Turns the first pairs of a head by their angles. `turn` holds the cosines, then the sines. Pairs are elements `i`
+/// and `i + n / 2` of all `n`, however few of them turn. The rest stays.
+@overflow(wrap)
+priv fn rotate(mut x: [f32], turn: [f32]) requires turn.len() <= x.len() && turn.len() % 2 == 0 && x.len() % 2 == 0 {
+    let (half, pairs) = (x.len() / 2, turn.len() / 2)
+    for i in 0..pairs {
+        let (u, v, cos, sin) = (x[i], x[half + i], turn[i], turn[pairs + i])
+        x[i] = u * cos - v * sin
+        x[half + i] = v * cos + u * sin
+    }
+}
+
+/// `gelu(gate) up`, with the form of `gelu` that has a `tanh`: `(1 + tanh(z)) / 2` is a sigmoid of `2 z`.
+@overflow(wrap)
+priv fn gated(mut out: [f32], gate: [f32], up: [f32]) requires out.len() == gate.len() && out.len() == up.len() {
+    for i in 0..out.len() {
+        let g = gate[i]
+        // 2 sqrt(2 / pi)
+        let z = 1.595_769_1 * (g + 0.044_715 * g * g * g)
+        out[i] = g * up[i] / (1.0 + gemma4.kv.exp(-z))
+    }
+}
+
+/// `x = cap tanh(x / cap)`
+@overflow(wrap)
+priv fn squash(mut x: [f32], cap: f32) {
+    let by = 2.0 / cap
+    for i in 0..x.len() {
+        let e = gemma4.kv.exp(x[i] * by)
+        x[i] = cap * ((e - 1.0) / (e + 1.0))
+    }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// The `config.json` of a model with `layers` layers, every `cycle`th of them full, of which the last `shared` share.
+priv fn config_json(layers: u64, cycle: u64, shared: u64, sizes: str) -> str {
+    let kinds = ""
+    for l in 0..layers { kinds.push("${if l == 0 { "" } else { "," }}\"${if l % cycle == cycle - 1 { "full_attention" } else { "sliding_attention" }}\"") }
+    let s = "{\"model_type\":\"gemma4\",\"text_config\":{\"num_hidden_layers\":$layers,\"layer_types\":[$kinds],\"num_kv_shared_layers\":$shared,$sizes"
+    s.push(",\"num_key_value_heads\":1,\"num_global_key_value_heads\":null,\"use_double_wide_mlp\":true,\"final_logit_softcapping\":30.0,\"rms_norm_eps\":1e-06,\"hidden_activation\":\"gelu_pytorch_tanh\"")
+    s.push(",\"rope_parameters\":{\"full_attention\":{\"partial_rotary_factor\":0.25,\"rope_theta\":1000000.0,\"rope_type\":\"proportional\"},\"sliding_attention\":{\"rope_theta\":10000.0,\"rope_type\":\"default\"}}}}")
+    s
+}
+
+/// Gemma 4 E2B's.
+priv fn e2b_json() -> str {
+    config_json(35, 5, 20, "\"hidden_size\":1536,\"intermediate_size\":6144,\"vocab_size\":262144,\"num_attention_heads\":8,\"head_dim\":256,\"global_head_dim\":512,\"sliding_window\":512,\"hidden_size_per_layer_input\":256,\"vocab_size_per_layer_input\":262144,\"max_position_embeddings\":131072")
+}
+
+const TINY_LAYERS: u64 = 7
+const TINY_OWN: u64 = 4
+const TINY_DIM: u64 = 64
+const TINY_HIDDEN: u64 = 96
+const TINY_VOCAB: u64 = 40
+
+/// That of a model for tests, with a window short enough to matter.
+priv fn tiny_json() -> str {
+    config_json(TINY_LAYERS, 2, TINY_LAYERS - TINY_OWN, "\"hidden_size\":$TINY_DIM,\"intermediate_size\":$TINY_HIDDEN,\"vocab_size\":$TINY_VOCAB,\"num_attention_heads\":4,\"head_dim\":32,\"global_head_dim\":64,\"sliding_window\":3,\"hidden_size_per_layer_input\":32,\"vocab_size_per_layer_input\":$TINY_VOCAB,\"max_position_embeddings\":64")
+}
+
+/// Writes a safetensors file of random weights.
+struct Filler {
+    header: str
+    data: Vec<u8>
+    seed: u64
+}
+
+priv fn Filler.put(mut b: Filler, name: str, dtype: str, shape: [u64], bytes: [u8]) {
+    let dims = ""
+    for d in shape {
+        if !dims.is_empty() { dims.push(",") }
+        dims.push("$d")
+    }
+    let from = b.data.len()
+    b.data.push_bytes(bytes)
+    if from > 0 { b.header.push(",") }
+    b.header.push("\"$name\":{\"dtype\":\"$dtype\",\"shape\":[$dims],\"data_offsets\":[$from,${b.data.len()}]}")
+}
+
+priv fn Filler.single(mut b: Filler, name: str, shape: [u64], x: [f32]) {
+    let bytes: Vec<u8> = []
+    for v in x { bytes.push_u32_le(v.to_bits()) }
+    b.put(name, "F32", shape, bytes)
+}
+
+/// `BF16` values up to `size`.
+priv fn Filler.brain(mut b: Filler, name: str, shape: [u64], size: f32) {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    let bytes = gemma4.quant.random_brain(mut b.seed, n, size)
+    b.put(name, "BF16", shape, bytes)
+}
+
+priv fn Filler.codes(mut b: Filler, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(n)
+    for _ in 0..n { out.push((gemma4.quant.next_u64(mut b.seed) >> 32).to_u8()) }
+    out
+}
+
+/// A positive scale for each of `n` rows, up to `size`.
+priv fn Filler.scales(mut b: Filler, n: u64, size: f32) -> Vec<f32> { [(x.abs() + 0.1) * size for x in gemma4.quant.random_floats(mut b.seed, n, 0.9)] }
+
+priv fn Filler.matrix(mut b: Filler, name: str, rows: u64, cols: u64, bits: u64) {
+    let codes = b.codes(rows * cols * bits / 8)
+    b.put("$name.weight", if bits == 8 { "I8" } else { "U8" }, [rows, cols * bits / 8], codes)
+    let scales = b.scales(rows, 0.5 / (1u64 << bits).to_f32())
+    b.single("$name.weight_scale", [rows, 1], scales)
+    b.single("$name.$INTO", [], [0.03f32])
+    b.single("$name.$OUT", [], [0.05f32])
+}
+
+/// A whole model for [[tiny_json]].
+priv fn tiny_file(seed: u64) -> Vec<u8> {
+    let b = Filler { header: "{", data: [], seed }
+    let root = "model.language_model"
+    let (dim, vocab, ple) = (TINY_DIM, TINY_VOCAB, TINY_LAYERS * 32)
+    let codes = b.codes(vocab * dim / 4)
+    let scales = b.scales(vocab, 0.1)
+    b.put("$root.embed_tokens.embedding_quantized", "U8", [vocab, dim / 4], codes)
+    b.single("$root.embed_tokens.embedding_scale", [vocab, 1], scales)
+    b.put("lm_head.weight", "U8", [vocab, dim / 4], codes)
+    b.single("lm_head.weight_scale", [vocab, 1], scales)
+    b.single("lm_head.$INTO", [], [0.0f32])
+    b.single("lm_head.$OUT", [], [0.0f32])
+    let told = b.codes(vocab * ple / 2)
+    b.put("$root.embed_tokens_per_layer.embedding_quantized", "U8", [vocab, ple / 2], told)
+    let steps = b.scales(vocab * TINY_LAYERS, 0.02)
+    b.single("$root.embed_tokens_per_layer.embedding_scale", [vocab, TINY_LAYERS], steps)
+    b.brain("$root.per_layer_model_projection.weight", [ple, dim], 0.5)
+    b.brain("$root.per_layer_projection_norm.weight", [32], 1.0)
+    b.brain("$root.norm.weight", [dim], 2.0)
+    for l in 0..TINY_LAYERS {
+        let at = "$root.layers.$l"
+        let (own, d) = (l < TINY_OWN, if l % 2 == 1 { 64u64 } else { 32 })
+        for name in ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm", "post_per_layer_input_norm"] { b.brain("$at.$name.weight", [dim], 1.0) }
+        b.brain("$at.self_attn.q_norm.weight", [d], 0.5)
+        b.matrix("$at.self_attn.q_proj", 4 * d, dim, 4)
+        // The layers that share have no key norm, and nobody may ask for their keys.
+        if own {
+            b.brain("$at.self_attn.k_norm.weight", [d], 0.5)
+            b.matrix("$at.self_attn.k_proj", d, dim, 4)
+            b.matrix("$at.self_attn.v_proj", d, dim, 4)
+        }
+        b.matrix("$at.self_attn.o_proj", dim, 4 * d, 4)
+        let (hidden, bits) = if own { (TINY_HIDDEN, 4u64) } else { (2 * TINY_HIDDEN, 2u64) }
+        b.matrix("$at.mlp.gate_proj", hidden, dim, bits)
+        b.matrix("$at.mlp.up_proj", hidden, dim, bits)
+        b.matrix("$at.mlp.down_proj", dim, hidden, bits)
+        b.matrix("$at.per_layer_input_gate", 32, dim, 8)
+        b.matrix("$at.per_layer_projection", dim, 32, 8)
+        b.put("$at.layer_scalar", "BF16", [1], b"\x40\x3f")
+    }
+    b.header.push("}")
+    let out: Vec<u8> = []
+    out.push_u64_le(b.header.len())
+    out.push_str(b.header)
+    out.append_copy(b.data)
+    out
+}
+
+const TOKENS: [u32; 13] = [1, 5, 9, 37, 2, 2, 30, 11, 17, 8, 0, 39, 27]
+
+/// Values that differ in any bit.
+priv fn unlike(a: [f32], b: [f32]) -> u64 requires a.len() == b.len() {
+    let n: u64 = 0
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { n += 1 } }
+    n
+}
+
+test "the configuration says who shares whose keys" {
+    let c = Config.parse(e2b_json())?
+    assert c.layers() == 35 && c.kv_layers() == 15 && c.full_turning() == 64
+    for l in 0..35u64 {
+        assert c.full[l] == (l % 5 == 4)
+        assert c.source(l) == (if l < 15 { l } else if l % 5 == 4 { 14 } else { 13 })
+        assert c.width(l) == (if l % 5 == 4 { 512 } else { 256 })
+        assert c.hidden_of(l) == (if l < 15 { 6144 } else { 12288 })
+    }
+    let (rows, cols) = extent(c)
+    assert rows == 12288 && cols == 6144
+    let (near, far) = sizes_of(c, .Q8_0)
+    assert near % 128 == 0 && far % 128 == 0
+    // The embeddings alone, and 20 MLPs of 2 bits a weight.
+    assert far > 262144 * (384 + 4480) + 20 * 3 * 12288 * 384
+}
+
+test "configurations this engine can't run are refused" {
+    let good = e2b_json()
+    for (from, to) in [("\"hidden_size\":1536", "\"hidden_size\":1537"), ("\"num_kv_shared_layers\":20", "\"num_kv_shared_layers\":35"), ("\"num_kv_shared_layers\":20", "\"num_kv_shared_layers\":31"), ("proportional", "linear"), ("gelu_pytorch_tanh", "silu"), ("\"sliding_window\":512,", "")] {
+        let refused = false
+        let _ = Config.parse(good.replace(from, to)) catch { _ => {
+            refused = true
+            Config.parse(good)?
+        } }
+        assert refused
+    }
+}
+
+test "full layers turn only a quarter of a head" {
+    let c = Config.parse(e2b_json())?
+    let speeds = speeds_of(c.full_theta, c.global_head_dim, c.full_turning())
+    // Those that transformers works out.
+    for (i, want) in [(0u64, 1.0f64), (1, 0.9474635124206543), (2, 0.8976871371269226), (3, 0.8505258560180664)] { assert (speeds[i] - want).abs() < 1.0e-7 }
+    let near = speeds_of(c.sliding_theta, c.head_dim, c.head_dim / 2)
+    for (i, want) in [(0u64, 1.0f64), (1, 0.9305720329284668), (2, 0.8659643530845642), (3, 0.8058422207832336)] { assert (near[i] - want).abs() < 1.0e-7 }
+    let turn: Vec<f32> = zeros(2 * speeds.len())
+    fill_turns(mut turn, speeds, 3, 1)
+    let x: Vec<f32> = Vec.from_fn(512) { i => (i + 1).to_f32() }
+    let y = x.clone()
+    rotate(mut y, turn)
+    for i in 0..256u64 {
+        if i >= 64 {
+            assert y[i] == x[i] && y[256 + i] == x[256 + i]
+            continue
+        }
+        let angle = 3.0 * speeds[i]
+        let (u, v) = (x[i].to_f64(), x[256 + i].to_f64())
+        assert (y[i].to_f64() - (u * std.f64.cos(angle) - v * std.f64.sin(angle))).abs() < 1.0e-3
+        assert (y[256 + i].to_f64() - (v * std.f64.cos(angle) + u * std.f64.sin(angle))).abs() < 1.0e-3
+    }
+}
+
+test "activations round to 8 bits, halves to even" {
+    let x: Vec<f32> = [0.25, 0.75, -0.25, 1.2, 1000.0, -1000.0]
+    let y = x.clone()
+    gemma4.quant.srq_inplace(mut y, 0.0)
+    assert unlike(x, y) == 0
+    gemma4.quant.srq_inplace(mut y, 0.5)
+    for (i, want) in [(0u64, 0.0f32), (1, 1.0), (2, 0.0), (3, 1.0), (4, 63.5), (5, -64.0)] { assert y[i] == want }
+}
+
+test "gelu, norms and the soft cap match their definitions" {
+    let gate: Vec<f32> = Vec.from_fn(161) { i => (i.to_f32() - 80.0) * 0.1 }
+    let up: Vec<f32> = Vec.filled(161, 2.0)
+    let out = zeros(161)
+    gated(mut out, gate, up)
+    let capped = [x * 20.0 for x in gate]
+    squash(mut capped, 30.0)
+    for i in 0..161u64 {
+        let g = gate[i].to_f64()
+        let want = g * (1.0 + std.f64.tanh(std.f64.sqrt(2.0 / std.f64.PI) * (g + 0.044715 * g * g * g)))
+        assert (out[i].to_f64() - want).abs() < 1.0e-5
+        assert (capped[i].to_f64() - 30.0 * std.f64.tanh(g * 20.0 / 30.0)).abs() < 2.0e-5
+    }
+    let x: Vec<f32> = Vec.from_fn(8) { i => if i % 2 == 0 { 3.0 } else { -4.0 } }
+    let w: Vec<f32> = Vec.filled(8, 0.5)
+    // The mean square is 12.5, and the weights are used as they are, not added to 1.
+    rms_scale(mut x, w, 0.0)
+    assert (x[0] - 0.424_264).abs() < 1.0e-6 && (x[1] + 0.565_685).abs() < 1.0e-6
+    let tiny = zeros(8)
+    rms_even(mut tiny, 1.0e-6)
+    for v in tiny { assert v == 0.0 }
+}
+
+test "a small model gives the same logits however its tokens come" {
+    provide { std.tasks.PoolTasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe } {
+        provide { LinearBackend.CpuPool } {
+            for form in [gemma4.quant.Form.Q8_0, .BF16] {
+                let (near, far) = sizes_of(Config.parse(tiny_json())?, form)
+                let pages = gemma4.memory.alloc_pages(4096 + near + far)?
+                defer gemma4.memory.free_pages(pages)
+                let npu_room = gemma4.memory.bytes_at(pages, pages + 4096, near)
+                let cpu_room = gemma4.memory.bytes_at(pages, pages + 4096 + near, far)
+                let d = tiny_file(7)
+                let m = Model.load(Config.parse(tiny_json())?, gemma4.safetensors.parse(d)?, d, form, npu_room, cpu_room)?
+                assert m.matrices().len() == 1 + 6 * TINY_OWN
+                let s = State.new(m, 32, 16, .F16)
+                forward(mut s, m, TOKENS, .None, [], true)?
+                let all = s.logits.clone()
+                assert s.pos == TOKENS.len() && s.room() == 32 - TOKENS.len()
+                let peak: f32 = 0.0
+                for x in all { peak = std.f32.max(peak, x.abs()) }
+                assert peak > 0.0 && peak <= 30.0
+                // In batches of three, with no logits until the end.
+                let small = State.new(m, 32, 3, .F16)
+                forward(mut small, m, TOKENS[0..8], .None, [], false)?
+                forward(mut small, m, TOKENS[8..13], .None, [], true)?
+                assert unlike(all, small.logits) == 0
+                // One by one, after another conversation.
+                small.clear()
+                for t in TOKENS { forward(mut small, m, [t], .None, [], true)? }
+                assert unlike(all, small.logits) == 0
+                // An image made of what token 0 looks like changes nothing where token 0 stands, whatever stands there.
+                let look = zeros(TINY_DIM)
+                m.embed(mut look, 0)
+                let words = TOKENS[0..13].to_vec()
+                words[10] = 33
+                small.clear()
+                forward(mut small, m, words, .Some(ImageSpan { start: 10, count: 1 }), look, true)?
+                assert unlike(all, small.logits) == 0
+                small.clear()
+                forward(mut small, m, words, .None, [], true)?
+                assert unlike(all, small.logits) > 0
+            }
+        }
+    }
+}
+
+test "a state's caches are predicted exactly" {
+    let c = Config.parse(e2b_json())?
+    // Twelve sliding layers and three full ones, two bytes a value, keys and values.
+    assert sizes(c, 1000, 128, .F16).cache == 1000 * 4 * (12 * 256 + 3 * 512)
+    let z = sizes(c, 1000, 128, .Q8)
+    assert z.total() == z.cache + z.buffers && z.cache < sizes(c, 1000, 128, .F16).cache
+}

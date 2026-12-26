@@ -1,0 +1,1215 @@
+/// Gemma 4's vision tower and `embed_vision`: from a packed RGB24 image to the language model's soft tokens.
+///
+/// An image is resized to the largest multiple of 48 pixels a side that keeps its shape within the patch budget, with
+/// the antialiased bicubic filter of the reference (`uint8` after each pass). Its 16x16 patches go through 16 blocks of
+/// full attention and gated MLPs with a norm on either side of each. Every 3x3 patches are then averaged into one
+/// token, normalized, and projected to the language model's width.
+///
+/// The quantized products round their inputs and outputs to 8 bits with fixed scales, as they did in training. This
+/// makes the tower chaotic: noise in the last bit of its input moves the reference's own output by a third. So
+/// everything around the products keeps closely to the reference, but the outputs can't be compared value by value.
+namespace gemma4.vision
+
+// --- Configuration -----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct VisionConfig {
+    pub depth: u64
+    pub dim: u64
+    pub hidden: u64
+    pub out_dim: u64
+    pub heads: u64
+    pub head_dim: u64
+    pub patch_size: u64
+    pub pooling: u64
+    pub pos_size: u64
+    pub max_patches: u64
+    pub eps: f32
+    pub rope_theta: f64
+}
+
+/// The widest matrix, which [[Placer.put]]'s buffers hold in either form.
+const MOST_COLS: u64 = 4096
+
+/// Reads `vision_config`, and the language model's width, from `config.json`. `.None` if there's no `vision_config`.
+pub fn VisionConfig.parse(json: [u8]) -> Option<VisionConfig> fails { gemma4.model.Error } {
+    parse_config(json) catch {
+        std.json.Bad { at, .. } => fail gemma4.model.Error.BadConfig { key: "valid JSON at byte $at" }
+        e => fail e
+    }
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 fails { gemma4.model.Error, std.json.Bad } {
+    c.opt_u64(key)? ?? fail gemma4.model.Error.BadConfig { key: key.clone() }
+}
+
+priv fn parse_config(json: [u8]) -> Option<VisionConfig> fails { gemma4.model.Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let .Some(vc) = top.get_field("vision_config")? else { return .None }
+    let .Some(tc) = top.get_field("text_config")? else { fail gemma4.model.Error.BadConfig { key: "text_config" } }
+    let depth = number(vc, "num_hidden_layers")?
+    let dim = number(vc, "hidden_size")?
+    let hidden = number(vc, "intermediate_size")?
+    let heads = number(vc, "num_attention_heads")?
+    let out_dim = number(tc, "hidden_size")?
+    if heads == 0 || heads > 1024 { fail gemma4.model.Error.BadConfig { key: "vision_config.num_attention_heads" } }
+    let head_dim = vc.u64_or("head_dim", dim / heads)?
+    let patch_size = vc.u64_or("patch_size", 16)?
+    let pooling = vc.u64_or("pooling_kernel_size", 3)?
+    let pos_size = vc.u64_or("position_embedding_size", 10240)?
+    let tokens = vc.u64_or("default_output_length", 280)?
+    let rope_theta = if vc.get_field("rope_parameters")? is .Some(rope) { rope.f64_or("rope_theta", 100.0)? } else { 100.0 }
+
+    for (key, ok) in [
+        ("vision_config.num_hidden_layers", depth > 0 && depth <= 128),
+        ("vision_config.hidden_size", dim > 0 && dim % 32 == 0 && dim <= MOST_COLS),
+        ("vision_config.intermediate_size", hidden > 0 && hidden % 32 == 0 && hidden <= MOST_COLS),
+        ("text_config.hidden_size", out_dim > 0 && out_dim <= 16384),
+        ("vision_config.head_dim", head_dim > 0 && head_dim % 16 == 0 && head_dim <= MOST_COLS && head_dim * heads == dim),
+        ("vision_config.num_key_value_heads", vc.u64_or("num_key_value_heads", heads)? == heads),
+        ("vision_config.patch_size", patch_size > 0 && patch_size <= 32 && 3 * patch_size * patch_size % 32 == 0),
+        ("vision_config.pooling_kernel_size", pooling > 0 && pooling <= 16),
+        ("vision_config.default_output_length", tokens > 0 && tokens <= 65536),
+        // No side of an image has more patches than this.
+        ("vision_config.position_embedding_size", pooling > 0 && tokens <= 65536 && pos_size / pooling >= tokens),
+        ("vision_config.rope_parameters", rope_theta > 0.0),
+        ("vision_config.hidden_activation", vc.str_or("hidden_activation", "gelu_pytorch_tanh")? == "gelu_pytorch_tanh"),
+        ("vision_config.attention_bias", !vc.bool_or("attention_bias", false)?),
+        ("vision_config.standardize", !vc.bool_or("standardize", false)?),
+        ("vision_config.use_clipped_linears", !vc.bool_or("use_clipped_linears", false)?),
+    ] { if !ok { fail gemma4.model.Error.BadConfig { key: key.clone() } } }
+
+    .Some(VisionConfig {
+        depth
+        dim
+        hidden
+        out_dim
+        heads
+        head_dim
+        patch_size
+        pooling
+        pos_size
+        max_patches: tokens * pooling * pooling
+        eps: vc.f64_or("rms_norm_eps", 0.000001)?.to_f32()
+        rope_theta
+    })
+}
+
+/// Values of a patch.
+priv fn VisionConfig.patch_in(c: VisionConfig) -> u64 { 3 * c.patch_size * c.patch_size }
+/// Pixels along a side of a token.
+priv fn VisionConfig.token_side(c: VisionConfig) -> u64 { c.patch_size * c.pooling }
+/// The most patches along a side of an image: those of one row of tokens. The checkpoint has positions for many more.
+priv fn VisionConfig.most_side(c: VisionConfig) -> u64 { c.max_patches / c.pooling }
+
+// --- Weights -----------------------------------------------------------------------------------
+
+const ALIGN: u64 = 128
+const ROWS_PER_TASK: u64 = 64
+/// Bytes of a `Q8_0` block.
+const CELL: u64 = 34
+
+priv fn aligned(x: u64) -> u64 { (x + ALIGN - 1) / ALIGN * ALIGN }
+priv fn mat_room(form: gemma4.quant.Form, rows: u64, cols: u64) -> u64 { aligned(rows * form.row_bytes(cols)) }
+
+/// Bytes that all matrices take in `form`, each at a multiple of 128.
+pub fn sizes_of(c: VisionConfig, form: gemma4.quant.Form) -> u64 {
+    let block = 4 * mat_room(form, c.dim, c.dim) + 2 * mat_room(form, c.hidden, c.dim) + mat_room(form, c.dim, c.hidden)
+    mat_room(form, c.dim, c.patch_in()) + c.depth * block + mat_room(form, c.out_dim, c.dim)
+}
+
+/// The most rows and the most columns of any matrix.
+pub fn extent(c: VisionConfig) -> (u64, u64) {
+    (std.num.max(std.num.max(c.dim, c.hidden), c.out_dim), std.num.max(std.num.max(c.dim, c.hidden), c.patch_in()))
+}
+
+/// A matrix, and the steps to which its inputs and outputs are rounded. A step of 0 leaves them alone.
+@derive(Copy)
+struct Dense {
+    slot: gemma4.quant.Slot
+    in_scale: f32
+    out_scale: f32
+}
+
+struct Block {
+    attn_norm: Vec<f32>
+    q: Dense
+    k: Dense
+    v: Dense
+    o: Dense
+    q_norm: Vec<f32>
+    k_norm: Vec<f32>
+    attn_post: Vec<f32>
+    mlp_norm: Vec<f32>
+    gate: Dense
+    up: Dense
+    down: Dense
+    mlp_post: Vec<f32>
+}
+
+pub struct VisionModel {
+    pub config: VisionConfig
+    pub form: gemma4.quant.Form
+    patch: Dense
+    /// The position embeddings, `[most_side, dim]` for each axis.
+    pos_x: Vec<f32>
+    pos_y: Vec<f32>
+    blocks: Vec<Block>
+    embed: Dense
+    room: [u8]
+}
+
+/// Where the next matrix goes.
+struct Placer {
+    form: gemma4.quant.Form
+    at: u64
+}
+
+/// `x` rounded to `BF16`, ties to even.
+@inline @overflow(wrap)
+priv fn to_brain(x: f32) -> u16 {
+    let b = x.to_bits()
+    ((b + 0x7fff + ((b >> 16) & 1)) >> 16).to_u16()
+}
+
+/// A row of 8-bit codes with one scale as `Q8_0`. The codes stay as they are and every block gets the row's scale, so
+/// that only the rounding of that to `f16` is lost. Quantizing each block anew would lose some 25 times as much.
+@overflow(wrap)
+priv fn codes_row(mut out: [u8], codes: [u8], scale: f32) requires codes.len() % 32 == 0 && out.len() == codes.len() / 32 * CELL {
+    let bits = scale.to_f16().to_bits()
+    for b in 0..codes.len() / 32 {
+        let to = b * CELL
+        out[to] = bits.to_u8()
+        out[to + 1] = (bits >> 8).to_u8()
+        let _ = std.slice.copy_from(mut out[to + 2..to + CELL], codes[b * 32..(b + 1) * 32])
+    }
+}
+
+/// Writes a row of the checkpoint in `form`. `scale` is that of `I8` codes, and unused for the other types.
+@overflow(wrap)
+priv fn write_row(mut out: [u8], src: [u8], dtype: gemma4.safetensors.Dtype, scale: f32, form: gemma4.quant.Form)
+    requires (dtype is .F32 | .BF16 | .I8) && src.len() / dtype.size() <= MOST_COLS && out.len() == form.row_bytes(src.len() / dtype.size())
+{
+    if dtype == .BF16 {
+        if form == .BF16 { let _ = std.slice.copy_from(mut out, src) } else { gemma4.quant.quantize_row(mut out, src) }
+        return
+    }
+    if dtype == .I8 && form == .Q8_0 { return codes_row(mut out, src, scale) }
+    let cols = src.len() / dtype.size()
+    let x: [f32; 4096] = [0.0; 4096]
+    for i in 0..cols { x[i] = if dtype == .I8 { src[i].to_i8().to_f32() * scale } else { std.f32.from_bits(std.bytes.load_u32_le(src, 4 * i)) } }
+    if form == .Q8_0 { return gemma4.quant.quantize_f32_row(mut out, x[0..cols]) }
+    for i in 0..cols { std.bytes.store_u16_le_slice(mut out, 2 * i, to_brain(x[i])) }
+}
+
+/// Converts tensor `name`, `[rows, cols]`, into `room`. `scales` has one for each row of an `I8` tensor.
+priv fn Placer.put(
+    mut p: Placer,
+    room: [u8],
+    f: gemma4.safetensors.File,
+    data: [u8],
+    name: str,
+    dtype: gemma4.safetensors.Dtype,
+    scales: [f32],
+    rows: u64,
+    cols: u64,
+) -> gemma4.quant.Slot
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe }
+    fails { gemma4.safetensors.Error }
+    requires cols <= MOST_COLS && (dtype != .I8 || scales.len() == rows)
+{
+    let (form, start, each, wide) = (p.form, p.at, p.form.row_bytes(cols), dtype.size() * cols)
+    let src = f.expect(data, name, dtype, [rows, cols])?
+    let to = gemma4.memory.address(room) + start
+    let firsts: Vec<u64> = Vec.from_fn((rows + ROWS_PER_TASK - 1) / ROWS_PER_TASK) { i => i * ROWS_PER_TASK }
+    std.tasks.par_for(firsts) { first =>
+        // `2 * MOST_COLS`: a row of `BF16`, the larger form.
+        let row: [u8; 8192] = [0; 8192]
+        for r in first..std.num.min(first + ROWS_PER_TASK, rows) {
+            let scale = if dtype == .I8 { scales[r] } else { 1.0f32 }
+            write_row(mut row[0..each], src[r * wide..(r + 1) * wide], dtype, scale, form)
+            gemma4.memory.Copies.copy_bytes_out(to + r * each, row[0..each], each)
+        }
+    }
+    gemma4.memory.forget(src)
+    p.at = aligned(start + rows * each)
+    gemma4.quant.Slot { form, rows, cols, at: start }
+}
+
+/// The quantized layer at `at`.
+priv fn Placer.dense(mut p: Placer, room: [u8], f: gemma4.safetensors.File, data: [u8], at: str, rows: u64, cols: u64) -> Dense
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe }
+    fails { gemma4.safetensors.Error }
+    requires cols <= MOST_COLS
+{
+    let scales = f.floats(data, "$at.weight_scale", .F32, [rows, 1])?
+    let in_scale = f.floats(data, "$at.input_activation_scale", .F32, [])?
+    let out_scale = f.floats(data, "$at.output_activation_scale", .F32, [])?
+    let slot = p.put(room, f, data, "$at.weight", .I8, scales, rows, cols)?
+    Dense { slot, in_scale: in_scale[0], out_scale: out_scale[0] }
+}
+
+/// Converts the matrices into `room` from `start_at` on, where [[sizes_of]] bytes must be free, and reads the rest.
+pub fn VisionModel.load(
+    move config: VisionConfig,
+    f: gemma4.safetensors.File,
+    data: [u8],
+    form: gemma4.quant.Form,
+    room: [u8],
+    start_at: u64,
+) -> VisionModel from { room }
+    needs { std.tasks.Tasks, gemma4.memory.Win32, gemma4.memory.Copies, std.Unsafe }
+    fails { gemma4.safetensors.Error }
+    requires start_at % ALIGN == 0
+{
+    let c = config
+    assert start_at + sizes_of(c, form) <= room.len()
+    let p = Placer { form, at: start_at }
+    let root = "model.vision_tower"
+    let (dim, d) = (c.dim, c.head_dim)
+
+    let patch = Dense { slot: p.put(room, f, data, "$root.patch_embedder.input_proj.weight", .BF16, [], dim, c.patch_in())?, in_scale: 0.0, out_scale: 0.0 }
+    let table = f.expect(data, "$root.patch_embedder.position_embedding_table", .BF16, [2, c.pos_size, dim])?
+    let (some, y_at) = (2 * c.most_side() * dim, 2 * c.pos_size * dim)
+    let pos_x = gemma4.safetensors.to_f32(table[0..some], .BF16)
+    let pos_y = gemma4.safetensors.to_f32(table[y_at..y_at + some], .BF16)
+    gemma4.memory.forget(table)
+
+    let blocks: Vec<Block> = Vec.with_capacity(c.depth)
+    for l in 0..c.depth {
+        let at = "$root.encoder.layers.$l"
+        blocks.push(Block {
+            attn_norm: f.floats(data, "$at.input_layernorm.weight", .BF16, [dim])?
+            q: p.dense(room, f, data, "$at.self_attn.q_proj.linear", dim, dim)?
+            k: p.dense(room, f, data, "$at.self_attn.k_proj.linear", dim, dim)?
+            v: p.dense(room, f, data, "$at.self_attn.v_proj.linear", dim, dim)?
+            o: p.dense(room, f, data, "$at.self_attn.o_proj.linear", dim, dim)?
+            q_norm: f.floats(data, "$at.self_attn.q_norm.weight", .BF16, [d])?
+            k_norm: f.floats(data, "$at.self_attn.k_norm.weight", .BF16, [d])?
+            attn_post: f.floats(data, "$at.post_attention_layernorm.weight", .BF16, [dim])?
+            mlp_norm: f.floats(data, "$at.pre_feedforward_layernorm.weight", .BF16, [dim])?
+            gate: p.dense(room, f, data, "$at.mlp.gate_proj.linear", c.hidden, dim)?
+            up: p.dense(room, f, data, "$at.mlp.up_proj.linear", c.hidden, dim)?
+            down: p.dense(room, f, data, "$at.mlp.down_proj.linear", dim, c.hidden)?
+            mlp_post: f.floats(data, "$at.post_feedforward_layernorm.weight", .BF16, [dim])?
+        })
+    }
+    let embed = Dense { slot: p.put(room, f, data, "model.embed_vision.embedding_projection.weight", .F32, [], c.out_dim, dim)?, in_scale: 0.0, out_scale: 0.0 }
+
+    VisionModel { config: c, form, patch, pos_x: move pos_x, pos_y: move pos_y, blocks: move blocks, embed, room }
+}
+
+/// Every matrix, for `Tri.work.warm`.
+pub fn VisionModel.matrices(v: VisionModel) -> Vec<gemma4.quant.Slot> {
+    let out: Vec<gemma4.quant.Slot> = Vec.with_capacity(2 + 7 * v.blocks.len())
+    out.push(v.patch.slot)
+    for b in v.blocks {
+        for x in [b.q, b.k, b.v, b.o, b.gate, b.up, b.down] { out.push(x.slot) }
+    }
+    out.push(v.embed.slot)
+    out
+}
+
+// --- Forward pass ------------------------------------------------------------------------------
+
+/// Working memory for the products: a batch of rounded inputs, and the backend's.
+struct Desk {
+    act: Vec<f32>
+    scratch: gemma4.quant.Scratch
+}
+
+/// Turns an image of any size, packed RGB24, into the language model's soft tokens: how many, and `[tokens, out_dim]`.
+pub fn VisionModel.encode(
+    v: VisionModel,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+) -> (u64, Vec<f32>)
+    needs { gemma4.model.LinearBackend, std.tasks.Tasks }
+    fails { gemma4.model.BackendError }
+    requires width > 0 && height > 0 && rgb.len() == width * height * 3
+{
+    let c = v.config
+    let (dim, hidden, d, eps) = (c.dim, c.hidden, c.head_dim, c.eps)
+    let (to_w, to_h) = target_size(c, width, height)
+    let (grid_w, grid_h) = (to_w / c.patch_size, to_h / c.patch_size)
+    let n = grid_w * grid_h
+    let batch = gemma4.tri.BATCH
+    let (rows, cols) = extent(c)
+    let desk = Desk { act: Vec.filled(batch * cols, 0.0), scratch: gemma4.quant.Scratch.new(batch, cols, batch * rows) }
+
+    let pixels = resize(rgb, width, height, to_w, to_h)
+    let patches = patchify(pixels, to_w, to_h, c.patch_size)
+    let h: Vec<f32> = Vec.filled(n * dim, 0.0)
+    v.patch.run(v.room, mut h, patches, n, mut desk)?
+    add_positions(mut h, v.pos_x, v.pos_y, grid_w, dim)
+    let turns = axis_turns(std.num.max(grid_w, grid_h), d / 2, c.rope_theta)
+
+    // `x` holds a layer's normalized input, `y` its output, and the rest are `[head][patch][value]`.
+    let x: Vec<f32> = Vec.filled(n * dim, 0.0)
+    let y: Vec<f32> = Vec.filled(n * dim, 0.0)
+    let q: Vec<f32> = Vec.filled(n * dim, 0.0)
+    let k: Vec<f32> = Vec.filled(n * dim, 0.0)
+    let u: Vec<f32> = Vec.filled(n * dim, 0.0)
+    let a: Vec<f32> = Vec.filled(n * dim, 0.0)
+    let gate: Vec<f32> = Vec.filled(batch * hidden, 0.0)
+    let up: Vec<f32> = Vec.filled(batch * hidden, 0.0)
+    for b in v.blocks {
+        normalize(mut x, h, b.attn_norm, eps, dim)
+        b.q.run(v.room, mut y, x, n, mut desk)?
+        split_heads(mut q, y, b.q_norm, turns, n, grid_w, d, eps)
+        b.k.run(v.room, mut y, x, n, mut desk)?
+        split_heads(mut k, y, b.k_norm, turns, n, grid_w, d, eps)
+        b.v.run(v.room, mut y, x, n, mut desk)?
+        split_heads(mut u, y, [], [], n, grid_w, d, eps)
+        attend(mut a, q, k, u, n, d)
+        join_heads(mut x, a, n, d)
+        b.o.run(v.room, mut y, x, n, mut desk)?
+        add_normalized(mut h, y, b.attn_post, eps, dim)
+
+        normalize(mut x, h, b.mlp_norm, eps, dim)
+        // Batch by batch, so that the wide values between the products stay in the cache.
+        let done: u64 = 0
+        while done < n {
+            let some = batch_of(n - done)
+            let part = x[done * dim..(done + some) * dim]
+            b.gate.run(v.room, mut gate[0..some * hidden], part, some, mut desk)?
+            b.up.run(v.room, mut up[0..some * hidden], part, some, mut desk)?
+            apply_gate(mut gate[0..some * hidden], up[0..some * hidden])
+            b.down.run(v.room, mut y[done * dim..(done + some) * dim], gate[0..some * hidden], some, mut desk)?
+            done += some
+        }
+        add_normalized(mut h, y, b.mlp_post, eps, dim)
+    }
+
+    let tokens = n / (c.pooling * c.pooling)
+    let pooled = pool(h, grid_w, grid_h, c.pooling, dim)
+    normalize(mut x[0..tokens * dim], pooled, [], eps, dim)
+    let out: Vec<f32> = Vec.filled(tokens * c.out_dim, 0.0)
+    v.embed.run(v.room, mut out, x[0..tokens * dim], tokens, mut desk)?
+    (tokens, out)
+}
+
+// --- Preprocessing -----------------------------------------------------------------------------
+
+/// The width and height an image is resized to. Both are multiples of a token's side, and at most `max_patches`
+/// patches fit in them.
+priv fn target_size(c: VisionConfig, width: u64, height: u64) -> (u64, u64) requires width > 0 && height > 0 {
+    let side = c.token_side()
+    let budget = c.max_patches * c.patch_size * c.patch_size
+    let k = std.f64.sqrt(budget.to_f64() / (height * width).to_f64())
+    let h = (k * height.to_f64() / side.to_f64()).to_u64() * side
+    let w = (k * width.to_f64() / side.to_f64()).to_u64() * side
+    // An image too long and thin for a whole token across gets one. The budget doesn't let both sides be 0.
+    let most = c.max_patches / (c.pooling * c.pooling)
+    if h == 0 { return (std.num.min(width / height, most) * side, side) }
+    if w == 0 { return (side, std.num.min(height / width, most) * side) }
+    (w, h)
+}
+
+/// The Keys cubic with `a = -0.5`.
+priv fn cubic(at: f64) -> f64 {
+    let x = at.abs()
+    if x < 1.0 { return (1.5 * x - 2.5) * x * x + 1.0 }
+    if x < 2.0 { return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0 }
+    0.0
+}
+
+/// What each output of a pass is made of: `count[i]` inputs from `first[i]` on, by the weights from `i * most` on.
+struct Taps {
+    first: Vec<u64>
+    count: Vec<u64>
+    weights: Vec<f64>
+    most: u64
+}
+
+/// The filter from `size` values to `to`. Shrinking stretches it, so that every input counts.
+priv fn Taps.new(size: u64, to: u64) -> Taps requires size > 0 && to > 0 {
+    let scale = size.to_f64() / to.to_f64()
+    let stretch = std.f64.max(scale, 1.0)
+    let reach = 2.0 * stretch
+    let most = (2.0 * reach).to_u64() + 2
+    let t = Taps { first: Vec.with_capacity(to), count: Vec.with_capacity(to), weights: Vec.filled(to * most, 0.0f64), most }
+    for i in 0..to {
+        let center = (i.to_f64() + 0.5) * scale
+        // Converting stops at 0.
+        let lo = (center - reach + 0.5).to_u64()
+        let hi = std.num.min((center + reach + 0.5).to_u64(), size)
+        let sum: f64 = 0.0
+        for x in lo..hi {
+            let w = cubic((x.to_f64() - center + 0.5) / stretch)
+            t.weights[i * most + x - lo] = w
+            sum += w
+        }
+        for j in 0..hi - lo { t.weights[i * most + j] = t.weights[i * most + j] / sum }
+        t.first.push(lo)
+        t.count.push(hi - lo)
+    }
+    t
+}
+
+@inline
+priv fn to_pixel(x: f64) -> u8 { std.f64.min(std.f64.max(std.f64.floor(x + 0.5), 0.0), 255.0).to_u8() }
+
+/// Lines of an image that a task resizes.
+const LINES: u64 = 8
+
+/// Resizes the `width` pixels of every line to `to`.
+@overflow(wrap)
+priv fn resize_lines(src: [u8], width: u64, to: u64) -> Vec<u8> needs { std.tasks.Tasks } requires width > 0 && to > 0 && src.len() % (3 * width) == 0 {
+    let taps = Taps.new(width, to)
+    let out = Vec.zeroed_u8(src.len() / (3 * width) * 3 * to)
+    std.tasks.par_for_chunks_mut(mut out, LINES * 3 * to) { c, mut part =>
+        for i in 0..part.len() / (3 * to) {
+            let line = src[(c * LINES + i) * 3 * width..(c * LINES + i + 1) * 3 * width]
+            for x in 0..to {
+                let (first, count) = (taps.first[x], taps.count[x])
+                let ws = taps.weights[x * taps.most..x * taps.most + count]
+                let (r, g, b) = (0.0f64, 0.0f64, 0.0f64)
+                for j in 0..count {
+                    let at = 3 * (first + j)
+                    r += ws[j] * line[at].to_f64()
+                    g += ws[j] * line[at + 1].to_f64()
+                    b += ws[j] * line[at + 2].to_f64()
+                }
+                let at = 3 * (i * to + x)
+                part[at] = to_pixel(r)
+                part[at + 1] = to_pixel(g)
+                part[at + 2] = to_pixel(b)
+            }
+        }
+    }
+    out
+}
+
+/// Resizes the `height` lines to `to`.
+@overflow(wrap)
+priv fn resize_columns(src: [u8], height: u64, to: u64) -> Vec<u8> needs { std.tasks.Tasks } requires height > 0 && to > 0 && src.len() > 0 && src.len() % height == 0 {
+    let taps = Taps.new(height, to)
+    let line = src.len() / height
+    let out = Vec.zeroed_u8(to * line)
+    std.tasks.par_for_chunks_mut(mut out, line) { y, mut part =>
+        let sums: Vec<f64> = Vec.filled(line, 0.0)
+        for j in 0..taps.count[y] {
+            let w = taps.weights[y * taps.most + j]
+            let from = src[(taps.first[y] + j) * line..(taps.first[y] + j + 1) * line]
+            for i in 0..line { sums[i] += w * from[i].to_f64() }
+        }
+        for i in 0..line { part[i] = to_pixel(sums[i]) }
+    }
+    out
+}
+
+/// Resizes the lines and then the columns, with whole pixels in between. A side that keeps its size keeps its pixels.
+priv fn resize(rgb: [u8], width: u64, height: u64, to_w: u64, to_h: u64) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width > 0 && height > 0 && to_w > 0 && to_h > 0 && rgb.len() == width * height * 3
+{
+    let wide: Vec<u8> = if to_w == width { rgb.to_vec() } else { resize_lines(rgb, width, to_w) }
+    if to_h == height { return wide }
+    resize_columns(wide, height, to_h)
+}
+
+/// The patches, row by row, each `[y][x][channel]`, with values from -1 to 1.
+@overflow(wrap)
+priv fn patchify(rgb: [u8], width: u64, height: u64, side: u64) -> Vec<f32> needs { std.tasks.Tasks }
+    requires side > 0 && width > 0 && width % side == 0 && height % side == 0 && rgb.len() == width * height * 3
+{
+    let each = 3 * side * side
+    let grid_w = width / side
+    let out: Vec<f32> = Vec.filled(width * height * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, grid_w * each) { row, mut part =>
+        for col in 0..grid_w {
+            for y in 0..side {
+                let from = ((row * side + y) * width + col * side) * 3
+                let to = col * each + y * side * 3
+                for i in 0..3 * side { part[to + i] = 2.0 * (rgb[from + i].to_f32() * 0.00392156862745098 - 0.5) }
+            }
+        }
+    }
+    out
+}
+
+/// Adds each patch's two position embeddings, first the column's and then the row's.
+@overflow(wrap)
+priv fn add_positions(mut h: [f32], pos_x: [f32], pos_y: [f32], grid_w: u64, dim: u64) needs { std.tasks.Tasks }
+    requires grid_w > 0 && dim > 0 && h.len() % (grid_w * dim) == 0 && pos_x.len() >= grid_w * dim && pos_y.len() >= h.len() / grid_w
+{
+    std.tasks.par_for_chunks_mut(mut h, grid_w * dim) { y, mut part =>
+        let row = pos_y[y * dim..(y + 1) * dim]
+        for x in 0..grid_w {
+            let col = pos_x[x * dim..(x + 1) * dim]
+            for i in 0..dim { part[x * dim + i] = part[x * dim + i] + col[i] + row[i] }
+        }
+    }
+}
+
+// --- Rotary positions --------------------------------------------------------------------------
+
+/// How far the pairs of an axis's `width` values turn at each of `count` positions: `width / 2` cosines, then as many
+/// sines. The speeds and angles are rounded to `f32` as in the reference.
+priv fn axis_turns(count: u64, width: u64, theta: f64) -> Vec<f32> requires width > 0 && width % 2 == 0 {
+    let half = width / 2
+    let speeds: Vec<f32> = Vec.from_fn(half) { i => 1.0f32 / std.f64.pow(theta, (2 * i).to_f64() / width.to_f64()).to_f32() }
+    let turns: Vec<f32> = Vec.filled(count * width, 0.0)
+    for p in 0..count {
+        for i in 0..half {
+            let angle = p.to_f32() * speeds[i]
+            let (sin, cos) = std.f64.sin_cos(angle.to_f64())
+            turns[p * width + i] = cos.to_f32()
+            turns[p * width + half + i] = sin.to_f32()
+        }
+    }
+    turns
+}
+
+/// Turns the pairs `(i, i + len / 2)`.
+@inline @overflow(wrap)
+priv fn rotate(mut v: [f32], turn: [f32]) requires v.len() == turn.len() && v.len() % 2 == 0 {
+    let half = v.len() / 2
+    for i in 0..half {
+        let (a, b, cos, sin) = (v[i], v[half + i], turn[i], turn[half + i])
+        v[i] = a * cos - b * sin
+        v[half + i] = b * cos + a * sin
+    }
+}
+
+/// Turns the first half of a head's vector by the patch's column and the second by its row.
+@inline @overflow(wrap)
+priv fn rotate_2d(mut v: [f32], turns: [f32], col: u64, row: u64) requires v.len() % 4 == 0 {
+    let w = v.len() / 2
+    rotate(mut v[0..w], turns[col * w..(col + 1) * w])
+    rotate(mut v[w..2 * w], turns[row * w..(row + 1) * w])
+}
+
+// --- Products ----------------------------------------------------------------------------------
+
+/// Values that a task goes through.
+const PIECE: u64 = 1 << 15
+
+/// How many of `left` vectors to multiply next: a full batch, or fewer if that would leave a batch too small for the
+/// NPU.
+priv fn batch_of(left: u64) -> u64 {
+    let batch = gemma4.tri.BATCH
+    if left <= batch { return left }
+    if left < batch + gemma4.tri.FROM { return batch - 32 }
+    batch
+}
+
+/// Multiplies the matrix by `n` vectors in batches, rounding what goes in and what comes out.
+priv fn Dense.run(l: Dense, room: [u8], mut out: [f32], x: [f32], n: u64, mut desk: Desk)
+    needs { gemma4.model.LinearBackend, std.tasks.Tasks }
+    fails { gemma4.model.BackendError }
+    requires out.len() == n * l.slot.rows && x.len() == n * l.slot.cols
+{
+    let w = l.slot.of(room)
+    let (rows, cols) = (w.rows, w.cols)
+    let done: u64 = 0
+    while done < n {
+        let some = batch_of(n - done)
+        let from = x[done * cols..(done + some) * cols]
+        if l.in_scale == 0.0 {
+            gemma4.model.LinearBackend.mul(mut out[done * rows..(done + some) * rows], w, from, some, mut desk.scratch)?
+        } else {
+            let step = l.in_scale
+            std.tasks.par_for_chunks_mut(mut desk.act[0..some * cols], PIECE) { c, mut part =>
+                let _ = std.slice.copy_from(mut part, from[c * PIECE..c * PIECE + part.len()])
+                gemma4.quant.srq_inplace(mut part, step)
+            }
+            gemma4.model.LinearBackend.mul(mut out[done * rows..(done + some) * rows], w, desk.act[0..some * cols], some, mut desk.scratch)?
+        }
+        if l.out_scale != 0.0 {
+            let step = l.out_scale
+            std.tasks.par_for_chunks_mut(mut out[done * rows..(done + some) * rows], PIECE) { _, mut part => gemma4.quant.srq_inplace(mut part, step) }
+        }
+        done += some
+    }
+}
+
+// --- Norms and activation ----------------------------------------------------------------------
+
+/// Vectors for a task when there are `n`.
+priv fn share_of(n: u64) -> u64 { std.num.max((n + 31) / 32, 1) }
+
+/// What brings `x` to a mean square of 1.
+@inline @overflow(wrap)
+priv fn rms_inverse(x: [f32], eps: f32) -> f32 requires x.len() > 0 {
+    let sum: f64 = 0.0
+    for i in 0..x.len() { sum += x[i].to_f64() * x[i].to_f64() }
+    (1.0 / std.f64.sqrt(sum / x.len().to_f64() + eps.to_f64())).to_f32()
+}
+
+/// Scales `x` to a mean square of 1, and then by `w` unless that's empty.
+@inline @overflow(wrap)
+priv fn rms_scale(mut x: [f32], w: [f32], eps: f32) requires x.len() > 0 && (w.len() == 0 || w.len() == x.len()) {
+    let inv = rms_inverse(x, eps)
+    if w.len() == 0 {
+        for i in 0..x.len() { x[i] *= inv }
+    } else {
+        for i in 0..x.len() { x[i] = x[i] * inv * w[i] }
+    }
+}
+
+/// `out = norm(x)` for each vector of `dim` values.
+priv fn normalize(mut out: [f32], x: [f32], w: [f32], eps: f32, dim: u64) needs { std.tasks.Tasks } requires dim > 0 && out.len() == x.len() && x.len() % dim == 0 {
+    let each = share_of(x.len() / dim) * dim
+    std.tasks.par_for_chunks_mut(mut out, each) { c, mut part =>
+        let _ = std.slice.copy_from(mut part, x[c * each..c * each + part.len()])
+        for i in 0..part.len() / dim { rms_scale(mut part[i * dim..(i + 1) * dim], w, eps) }
+    }
+}
+
+/// `h += norm(x)` for each vector of `dim` values.
+@overflow(wrap)
+priv fn add_normalized(mut h: [f32], x: [f32], w: [f32], eps: f32, dim: u64) needs { std.tasks.Tasks } requires dim > 0 && w.len() == dim && h.len() == x.len() && x.len() % dim == 0 {
+    let each = share_of(x.len() / dim) * dim
+    std.tasks.par_for_chunks_mut(mut h, each) { c, mut part =>
+        for i in 0..part.len() / dim {
+            let from = x[c * each + i * dim..c * each + (i + 1) * dim]
+            let inv = rms_inverse(from, eps)
+            for j in 0..dim { part[i * dim + j] += from[j] * inv * w[j] }
+        }
+    }
+}
+
+/// `e^x`, to about 2 units in the last place, with no branches so that loops over it vectorize.
+/// Below -87 it stays at `e^-87` rather than underflowing.
+@inline(always) @overflow(wrap)
+priv fn exp(x: f32) -> f32 {
+    let v = std.f32.min(std.f32.max(x, -87.0), 88.0)
+    // Adding 1.5 * 2^23 rounds to an integer and leaves it in the low bits.
+    let k = v * 1.442_695 + 12_582_912.0
+    let n = k - 12_582_912.0
+    let r = v - n * 0.693_359_375 + n * 2.121_944_4e-4
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_67 + r * (0.008_333_334 + r * 0.001_388_889)))))
+    p * std.f32.from_bits((k.to_bits() << 23) + 0x3f80_0000)
+}
+
+/// GELU with the `tanh` approximation: `x (1 + tanh u) / 2`, which is `x / (1 + e^-2u)`.
+@inline(always) @overflow(wrap)
+priv fn gelu(x: f32) -> f32 {
+    let u = 0.797_884_56 * (x + 0.044715 * x * x * x)
+    x / (1.0 + exp(-2.0 * u))
+}
+
+/// `gate = gelu(gate) * up`.
+@overflow(wrap)
+priv fn apply_gate(mut gate: [f32], up: [f32]) needs { std.tasks.Tasks } requires gate.len() == up.len() {
+    std.tasks.par_for_chunks_mut(mut gate, PIECE) { c, mut part =>
+        let by = up[c * PIECE..c * PIECE + part.len()]
+        for i in 0..part.len() { part[i] = gelu(part[i]) * by[i] }
+    }
+}
+
+// --- Attention ---------------------------------------------------------------------------------
+
+/// Queries that go through the kernels together.
+const SET: u64 = 4
+/// Queries of a task.
+const QUERIES: u64 = 32
+
+/// Reorders `[patch][head][value]` to `[head][patch][value]`, and normalizes each head's vector and turns it by its
+/// patch's place. Without `turns`, it stays as it is.
+priv fn split_heads(mut out: [f32], x: [f32], norm: [f32], turns: [f32], n: u64, grid_w: u64, d: u64, eps: f32) needs { std.tasks.Tasks }
+    requires n > 0 && d > 0 && grid_w > 0 && out.len() == x.len() && x.len() % (n * d) == 0
+{
+    let dim = x.len() / n
+    std.tasks.par_for_chunks_mut(mut out, n * d) { h, mut part =>
+        for p in 0..n {
+            let from = p * dim + h * d
+            let _ = std.slice.copy_from(mut part[p * d..(p + 1) * d], x[from..from + d])
+            rms_scale(mut part[p * d..(p + 1) * d], norm, eps)
+            if turns.len() > 0 { rotate_2d(mut part[p * d..(p + 1) * d], turns, p % grid_w, p / grid_w) }
+        }
+    }
+}
+
+/// Reorders `[head][patch][value]` to `[patch][head][value]`.
+priv fn join_heads(mut out: [f32], x: [f32], n: u64, d: u64) needs { std.tasks.Tasks }
+    requires n > 0 && d > 0 && out.len() == x.len() && x.len() % (n * d) == 0
+{
+    let dim = x.len() / n
+    let share = share_of(n)
+    std.tasks.par_for_chunks_mut(mut out, share * dim) { c, mut part =>
+        for i in 0..part.len() / dim {
+            for h in 0..dim / d {
+                let from = (h * n + c * share + i) * d
+                let _ = std.slice.copy_from(mut part[i * dim + h * d..i * dim + (h + 1) * d], x[from..from + d])
+            }
+        }
+    }
+}
+
+/// Every patch attends to all `n`, in each head: `softmax(q k^T) v`, with no other scale. All are
+/// `[head][patch][value]`. Tasks take a few queries of one head after another, so that the keys and values of the head
+/// at hand stay in the cache.
+@overflow(wrap)
+priv fn attend(mut out: [f32], q: [f32], k: [f32], v: [f32], n: u64, d: u64) needs { std.tasks.Tasks }
+    requires n > 0 && d > 0 && d % 16 == 0 && out.len() % (n * d) == 0 && q.len() == out.len() && k.len() == out.len() && v.len() == out.len()
+{
+    std.tasks.par_for_chunks_mut(mut out, QUERIES * d) { c, mut part =>
+        let scores: Vec<f32> = Vec.filled(SET * n, 0.0)
+        let qs: Vec<f32> = Vec.filled(SET * d, 0.0)
+        let sums: Vec<f32> = Vec.filled(SET * d, 0.0)
+        let count = part.len() / d
+        let i: u64 = 0
+        while i < count {
+            // The queries of all heads lie in a row. A set ends where its head does.
+            let row = c * QUERIES + i
+            let some = std.num.min(std.num.min(SET, count - i), n - row % n)
+            for j in 0..SET {
+                // The last query stands in for those that a short set lacks.
+                let from = (row + std.num.min(j, some - 1)) * d
+                let _ = std.slice.copy_from(mut qs[j * d..(j + 1) * d], q[from..from + d])
+            }
+            let head = row / n * n * d
+            dot_sets(mut scores, qs, k[head..head + n * d])
+            soften(mut scores)
+            std.slice.fill(mut sums, 0.0)
+            let at: u64 = 0
+            while at < d {
+                add_set(mut sums, scores, v[head..head + n * d], d, at)
+                at += 16
+            }
+            let _ = std.slice.copy_from(mut part[i * d..(i + some) * d], sums[0..some * d])
+            i += some
+        }
+    }
+}
+
+/// The scores of a [[SET]] of queries: `out[i * 4 + j] = q[j] . k[i]`.
+@overflow(wrap)
+priv fn dot_sets(mut out: [f32], q: [f32], k: [f32]) requires q.len() % 64 == 0 && out.len() % 4 == 0 && k.len() == out.len() / 4 * (q.len() / 4) {
+    let (n, d) = (out.len() / SET, q.len() / SET)
+    let i: u64 = 0
+    while i + 4 <= n {
+        dot_4x4(mut out[i * SET..(i + 4) * SET], q, k[i * d..(i + 4) * d])
+        i += 4
+    }
+    while i < n {
+        for j in 0..SET { out[i * SET + j] = dot(q[j * d..(j + 1) * d], k[i * d..(i + 1) * d]) }
+        i += 1
+    }
+}
+
+/// `q . k`, added up as [[dot_4x4]] does.
+@inline @overflow(wrap)
+priv fn dot(q: [f32], k: [f32]) -> f32 requires q.len() == k.len() && q.len() % 4 == 0 {
+    let a = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i < q.len() {
+        a = std.simd.f32x4.fma(std.simd.f32x4.load_slice(k, i), std.simd.f32x4.load_slice(q, i), a)
+        i += 4
+    }
+    gemma4.quant.sum4(a)
+}
+
+/// Four queries by four keys. The sixteen sums keep `FMLA` busy while each waits for its last.
+@overflow(wrap)
+priv fn dot_4x4(mut out: [f32], q: [f32], k: [f32]) requires out.len() == 16 && q.len() == k.len() && q.len() % 16 == 0 {
+    let n = q.len() / 4
+    let zero = std.simd.f32x4.splat(0.0)
+    let (a0, a1, a2, a3) = (zero, zero, zero, zero)
+    let (b0, b1, b2, b3) = (zero, zero, zero, zero)
+    let (c0, c1, c2, c3) = (zero, zero, zero, zero)
+    let (d0, d1, d2, d3) = (zero, zero, zero, zero)
+    let i: u64 = 0
+    while i < n {
+        let (q0, q1, q2, q3) = (std.simd.f32x4.load_slice(q, i), std.simd.f32x4.load_slice(q, n + i), std.simd.f32x4.load_slice(q, 2 * n + i), std.simd.f32x4.load_slice(q, 3 * n + i))
+        let x = std.simd.f32x4.load_slice(k, i)
+        a0 = std.simd.f32x4.fma(x, q0, a0)
+        a1 = std.simd.f32x4.fma(x, q1, a1)
+        a2 = std.simd.f32x4.fma(x, q2, a2)
+        a3 = std.simd.f32x4.fma(x, q3, a3)
+        let x = std.simd.f32x4.load_slice(k, n + i)
+        b0 = std.simd.f32x4.fma(x, q0, b0)
+        b1 = std.simd.f32x4.fma(x, q1, b1)
+        b2 = std.simd.f32x4.fma(x, q2, b2)
+        b3 = std.simd.f32x4.fma(x, q3, b3)
+        let x = std.simd.f32x4.load_slice(k, 2 * n + i)
+        c0 = std.simd.f32x4.fma(x, q0, c0)
+        c1 = std.simd.f32x4.fma(x, q1, c1)
+        c2 = std.simd.f32x4.fma(x, q2, c2)
+        c3 = std.simd.f32x4.fma(x, q3, c3)
+        let x = std.simd.f32x4.load_slice(k, 3 * n + i)
+        d0 = std.simd.f32x4.fma(x, q0, d0)
+        d1 = std.simd.f32x4.fma(x, q1, d1)
+        d2 = std.simd.f32x4.fma(x, q2, d2)
+        d3 = std.simd.f32x4.fma(x, q3, d3)
+        i += 4
+    }
+    out[0] = gemma4.quant.sum4(a0)
+    out[1] = gemma4.quant.sum4(a1)
+    out[2] = gemma4.quant.sum4(a2)
+    out[3] = gemma4.quant.sum4(a3)
+    out[4] = gemma4.quant.sum4(b0)
+    out[5] = gemma4.quant.sum4(b1)
+    out[6] = gemma4.quant.sum4(b2)
+    out[7] = gemma4.quant.sum4(b3)
+    out[8] = gemma4.quant.sum4(c0)
+    out[9] = gemma4.quant.sum4(c1)
+    out[10] = gemma4.quant.sum4(c2)
+    out[11] = gemma4.quant.sum4(c3)
+    out[12] = gemma4.quant.sum4(d0)
+    out[13] = gemma4.quant.sum4(d1)
+    out[14] = gemma4.quant.sum4(d2)
+    out[15] = gemma4.quant.sum4(d3)
+}
+
+/// The softmax of each query's scores, `[key][query]`.
+@overflow(wrap)
+priv fn soften(mut s: [f32]) requires s.len() > 0 && s.len() % 4 == 0 {
+    let n = s.len() / SET
+    let top = std.simd.f32x4.load_slice(s, 0)
+    for i in 1..n { top = std.simd.f32x4.max(top, std.simd.f32x4.load_slice(s, i * SET)) }
+    let peaks = top.to_array()
+    let total = std.simd.f32x4.splat(0.0)
+    for i in 0..n {
+        for j in 0..SET { s[i * SET + j] = exp(s[i * SET + j] - peaks[j]) }
+        total = total + std.simd.f32x4.load_slice(s, i * SET)
+    }
+    let inv = total.to_array()
+    for j in 0..SET { inv[j] = 1.0 / inv[j] }
+    let by = std.simd.f32x4.load_slice(inv, 0)
+    for i in 0..n { std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(s, i * SET) * by, mut s, i * SET) }
+}
+
+/// Adds columns `at..at + 16` of the values, each by its weight in `s`, `[key][query]`, to the four sums, which stay in
+/// registers over all values.
+@overflow(wrap)
+priv fn add_set(mut sums: [f32], s: [f32], v: [f32], d: u64, at: u64) requires sums.len() == 4 * d && at + 16 <= d && s.len() % 4 == 0 && v.len() == s.len() / 4 * d {
+    let (x00, x01, x02, x03) = (std.simd.f32x4.load_slice(sums, at), std.simd.f32x4.load_slice(sums, at + 4), std.simd.f32x4.load_slice(sums, at + 8), std.simd.f32x4.load_slice(sums, at + 12))
+    let (x10, x11, x12, x13) = (std.simd.f32x4.load_slice(sums, d + at), std.simd.f32x4.load_slice(sums, d + at + 4), std.simd.f32x4.load_slice(sums, d + at + 8), std.simd.f32x4.load_slice(sums, d + at + 12))
+    let (x20, x21, x22, x23) = (std.simd.f32x4.load_slice(sums, 2 * d + at), std.simd.f32x4.load_slice(sums, 2 * d + at + 4), std.simd.f32x4.load_slice(sums, 2 * d + at + 8), std.simd.f32x4.load_slice(sums, 2 * d + at + 12))
+    let (x30, x31, x32, x33) = (std.simd.f32x4.load_slice(sums, 3 * d + at), std.simd.f32x4.load_slice(sums, 3 * d + at + 4), std.simd.f32x4.load_slice(sums, 3 * d + at + 8), std.simd.f32x4.load_slice(sums, 3 * d + at + 12))
+    for i in 0..s.len() / 4 {
+        let w = std.simd.f32x4.load_slice(s, i * 4)
+        let from = i * d + at
+        let (v0, v1, v2, v3) = (std.simd.f32x4.load_slice(v, from), std.simd.f32x4.load_slice(v, from + 4), std.simd.f32x4.load_slice(v, from + 8), std.simd.f32x4.load_slice(v, from + 12))
+        let f0 = std.simd.f32x4.splat(std.simd.f32x4.lane(w, 0))
+        x00 = std.simd.f32x4.fma(v0, f0, x00)
+        x01 = std.simd.f32x4.fma(v1, f0, x01)
+        x02 = std.simd.f32x4.fma(v2, f0, x02)
+        x03 = std.simd.f32x4.fma(v3, f0, x03)
+        let f1 = std.simd.f32x4.splat(std.simd.f32x4.lane(w, 1))
+        x10 = std.simd.f32x4.fma(v0, f1, x10)
+        x11 = std.simd.f32x4.fma(v1, f1, x11)
+        x12 = std.simd.f32x4.fma(v2, f1, x12)
+        x13 = std.simd.f32x4.fma(v3, f1, x13)
+        let f2 = std.simd.f32x4.splat(std.simd.f32x4.lane(w, 2))
+        x20 = std.simd.f32x4.fma(v0, f2, x20)
+        x21 = std.simd.f32x4.fma(v1, f2, x21)
+        x22 = std.simd.f32x4.fma(v2, f2, x22)
+        x23 = std.simd.f32x4.fma(v3, f2, x23)
+        let f3 = std.simd.f32x4.splat(std.simd.f32x4.lane(w, 3))
+        x30 = std.simd.f32x4.fma(v0, f3, x30)
+        x31 = std.simd.f32x4.fma(v1, f3, x31)
+        x32 = std.simd.f32x4.fma(v2, f3, x32)
+        x33 = std.simd.f32x4.fma(v3, f3, x33)
+    }
+    std.simd.f32x4.store_slice(x00, mut sums, at)
+    std.simd.f32x4.store_slice(x01, mut sums, at + 4)
+    std.simd.f32x4.store_slice(x02, mut sums, at + 8)
+    std.simd.f32x4.store_slice(x03, mut sums, at + 12)
+    std.simd.f32x4.store_slice(x10, mut sums, d + at)
+    std.simd.f32x4.store_slice(x11, mut sums, d + at + 4)
+    std.simd.f32x4.store_slice(x12, mut sums, d + at + 8)
+    std.simd.f32x4.store_slice(x13, mut sums, d + at + 12)
+    std.simd.f32x4.store_slice(x20, mut sums, 2 * d + at)
+    std.simd.f32x4.store_slice(x21, mut sums, 2 * d + at + 4)
+    std.simd.f32x4.store_slice(x22, mut sums, 2 * d + at + 8)
+    std.simd.f32x4.store_slice(x23, mut sums, 2 * d + at + 12)
+    std.simd.f32x4.store_slice(x30, mut sums, 3 * d + at)
+    std.simd.f32x4.store_slice(x31, mut sums, 3 * d + at + 4)
+    std.simd.f32x4.store_slice(x32, mut sums, 3 * d + at + 8)
+    std.simd.f32x4.store_slice(x33, mut sums, 3 * d + at + 12)
+}
+
+// --- Pooling -----------------------------------------------------------------------------------
+
+/// The mean of every `side x side` patches, times `sqrt(dim)`, row by row.
+@overflow(wrap)
+priv fn pool(x: [f32], grid_w: u64, grid_h: u64, side: u64, dim: u64) -> Vec<f32> needs { std.tasks.Tasks }
+    requires side > 0 && dim > 0 && grid_w > 0 && grid_h > 0 && grid_w % side == 0 && grid_h % side == 0 && x.len() == grid_w * grid_h * dim
+{
+    let wide = grid_w / side
+    let size = std.f64.sqrt(dim.to_f64()).to_f32()
+    let count = (side * side).to_f32()
+    let out: Vec<f32> = Vec.filled(wide * (grid_h / side) * dim, 0.0)
+    std.tasks.par_for_chunks_mut(mut out, wide * dim) { ty, mut part =>
+        for tx in 0..wide {
+            for y in 0..side {
+                for x_in in 0..side {
+                    let from = ((ty * side + y) * grid_w + tx * side + x_in) * dim
+                    let patch = x[from..from + dim]
+                    for i in 0..dim { part[tx * dim + i] += patch[i] }
+                }
+            }
+            for i in 0..dim { part[tx * dim + i] = part[tx * dim + i] / count * size }
+        }
+    }
+    out
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool { (a.to_f64() - b).abs() <= tol }
+
+/// The checkpoint's.
+priv fn sample_config() -> VisionConfig {
+    VisionConfig { depth: 16, dim: 768, hidden: 3072, out_dim: 1536, heads: 12, head_dim: 64, patch_size: 16, pooling: 3, pos_size: 10240, max_patches: 2520, eps: 0.000001, rope_theta: 100.0 }
+}
+
+const SAMPLE: str = r#"{"text_config": {"hidden_size": 1536}, "vision_config": {"attention_bias": false, "default_output_length": 280, "head_dim": 64, "hidden_activation": "gelu_pytorch_tanh", "hidden_size": 768, "intermediate_size": 3072, "num_attention_heads": 12, "num_hidden_layers": 16, "num_key_value_heads": 12, "patch_size": 16, "pooling_kernel_size": 3, "position_embedding_size": 10240, "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}, "standardize": false, "use_clipped_linears": false}}"#
+
+test "the configuration parses" {
+    let absent = VisionConfig.parse(std.bytes.of_str(r#"{"text_config": {"hidden_size": 1536}}"#))?
+    assert absent.is_none()
+    let parsed = VisionConfig.parse(std.bytes.of_str(SAMPLE))?
+    assert parsed == Option.Some(sample_config())
+    let c = sample_config()
+    let (rows, cols) = extent(c)
+    assert rows == 3072 && cols == 3072
+    // Each matrix's rows and columns, over 32, times 34, all of them already multiples of 128.
+    let square: u64 = 768 * 768 / 32 * 34
+    assert sizes_of(c, .Q8_0) == square + 16 * (4 * square + 3 * 4 * square) + 2 * square
+    assert sizes_of(c, .BF16) == 2 * 768 * 768 * (1 + 16 * 16 + 2)
+}
+
+test "a configuration that this tower can't run is refused" {
+    let odd = SAMPLE.replace("\"standardize\": false", "\"standardize\": true")
+    assert (try VisionConfig.parse(std.bytes.of_str(odd))).is_err()
+    let short = SAMPLE.replace("10240", "839")
+    assert (try VisionConfig.parse(std.bytes.of_str(short))).is_err()
+    assert (try VisionConfig.parse(std.bytes.of_str("{"))).is_err()
+}
+
+test "images are resized to the reference's sizes" {
+    let c = sample_config()
+    // Width and height, before and after. The last ones are too thin for a whole token.
+    let cases: [(u64, u64, u64, u64); 10] = [
+        (288, 192, 960, 624),
+        (384, 288, 912, 672),
+        (1600, 1200, 912, 672),
+        (4032, 3024, 912, 672),
+        (960, 624, 960, 624),
+        (1, 1, 768, 768),
+        (48, 48, 768, 768),
+        (3000, 10, 13440, 48),
+        (10000, 10, 13440, 48),
+        (10, 10000, 48, 13440),
+    ]
+    for (w, h, want_w, want_h) in cases {
+        let (to_w, to_h) = target_size(c, w, h)
+        assert to_w == want_w && to_h == want_h
+        assert to_w / 16 <= c.most_side() && to_h / 16 <= c.most_side() && to_w * to_h <= 2520 * 256
+    }
+}
+
+/// An image whose bytes are `37 x + 91 y + 53 channel + 7 x y`, wrapped.
+priv fn sample_image(width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3u64 { out.push(((x * 37 + y * 91 + c * 53 + x * y * 7) % 256).to_u8()) }
+        }
+    }
+    out
+}
+
+test "resizing gives the reference's pixels" {
+    provide { std.tasks.PoolTasks } {
+        // Both from `resize_axis` in the reference, horizontally and then vertically.
+        let small: [u8; 60] = [
+            108, 129, 140, 124, 137, 147, 126, 125, 132, 116, 126, 139, 121, 146, 120,
+            122, 144, 123, 143, 136, 124, 142, 135, 123, 126, 133, 119, 139, 133, 139,
+            118, 128, 138, 125, 123, 126, 137, 127, 127, 127, 124, 118, 135, 96, 145,
+            154, 111, 133, 146, 125, 124, 110, 131, 137, 133, 140, 128, 124, 120, 151,
+        ]
+        assert resize(sample_image(13, 11), 13, 11, 5, 4).view_of().eq(small)
+        let large: [u8; 48] = [
+            0, 46, 99, 16, 69, 121, 48, 101, 159, 71, 124, 191,
+            49, 101, 173, 72, 137, 210, 117, 182, 167, 153, 205, 71,
+            129, 187, 139, 164, 150, 180, 164, 151, 143, 127, 185, 51,
+            184, 251, 20, 234, 100, 51, 160, 26, 103, 8, 76, 143,
+        ]
+        assert resize(sample_image(3, 3), 3, 3, 4, 4).view_of().eq(large)
+        let same = sample_image(7, 6)
+        assert resize(same, 7, 6, 7, 6).view_of().eq(same)
+        // The filter leaves a side of the same length alone, so skipping it changes nothing.
+        assert resize_lines(same, 7, 7).view_of().eq(same) && resize_columns(same, 6, 6).view_of().eq(same)
+    }
+}
+
+test "resizing keeps a flat image flat" {
+    provide { std.tasks.PoolTasks } {
+        let flat = Vec.zeroed_u8(100 * 70 * 3)
+        for i in 0..flat.len() { flat[i] = 201 }
+        let out = resize(flat, 100, 70, 48, 96)
+        assert out.len() == 48 * 96 * 3
+        for x in out { assert x == 201 }
+    }
+}
+
+test "patches lie row by row, their pixels too" {
+    provide { std.tasks.PoolTasks } {
+        let (width, height) = (48u64, 32u64)
+        let rgb = sample_image(width, height)
+        let out = patchify(rgb, width, height, 16)
+        assert out.len() == 6 * 768
+        for (row, col, y, x, ch) in [(0u64, 0u64, 0u64, 0u64, 0u64), (0, 2, 3, 5, 1), (1, 0, 15, 15, 2), (1, 2, 7, 0, 0)] {
+            let byte = rgb[((row * 16 + y) * width + col * 16 + x) * 3 + ch]
+            assert near(out[(row * 3 + col) * 768 + (y * 16 + x) * 3 + ch], 2.0 * (byte.to_f64() / 255.0 - 0.5), 1.0e-6)
+        }
+    }
+}
+
+test "a patch gets its column's and its row's embedding" {
+    provide { std.tasks.PoolTasks } {
+        let pos_x: Vec<f32> = Vec.from_fn(4 * 2) { i => i.to_f32() }
+        let pos_y: Vec<f32> = Vec.from_fn(4 * 2) { i => 100.0f32 * i.to_f32() }
+        let h: Vec<f32> = Vec.filled(2 * 3 * 2, 0.5)
+        add_positions(mut h, pos_x, pos_y, 3, 2)
+        // Row 1, column 2.
+        assert h[10] == 204.5 && h[11] == 305.5
+        assert h[0] == 0.5 && h[1] == 101.5
+    }
+}
+
+test "heads turn by column and then by row" {
+    let turns = axis_turns(8, 32, 100.0)
+    // The reference's speeds, from its first position's angles.
+    for (i, speed) in [(0u64, 1.0f64), (1, 0.7498942017555237), (4, 0.3162277638912201), (8, 0.10000000149011612), (15, 0.01333521492779255)] {
+        let (sin, cos) = std.f64.sin_cos(speed)
+        assert near(turns[32 + i], cos, 1.0e-7) && near(turns[32 + 16 + i], sin, 1.0e-7)
+    }
+    let v: Vec<f32> = Vec.from_fn(64) { i => (i.to_f32() - 20.0) * 0.1 }
+    let old = v.clone()
+    rotate_2d(mut v, turns, 5, 2)
+    for (half, pos) in [(0u64, 5.0f64), (32, 2.0)] {
+        for i in 0..16u64 {
+            let (sin, cos) = std.f64.sin_cos(pos * std.f64.pow(100.0, -(2 * i).to_f64() / 32.0))
+            let (a, b) = (old[half + i].to_f64(), old[half + 16 + i].to_f64())
+            assert near(v[half + i], a * cos - b * sin, 1.0e-5)
+            assert near(v[half + 16 + i], b * cos + a * sin, 1.0e-5)
+        }
+    }
+    rotate_2d(mut old, turns, 0, 0)
+    for i in 0..64u64 { assert old[i] == (i.to_f32() - 20.0) * 0.1 }
+}
+
+test "batches cover all vectors, and none is too small for the NPU" {
+    for n in gemma4.tri.FROM..700u64 {
+        let left = n
+        while left > 0 {
+            let some = batch_of(left)
+            assert some >= gemma4.tri.FROM && some <= gemma4.tri.BATCH && some <= left
+            left -= some
+        }
+    }
+}
+
+test "norms bring the mean square to 1" {
+    provide { std.tasks.PoolTasks } {
+        let x: [f32; 4] = [1.0, -2.0, 3.0, 4.0]
+        let inv = 1.0 / std.f64.sqrt(7.5 + 1.0e-6)
+        let out: [f32; 4] = [0.0; 4]
+        normalize(mut out, x, [], 0.000001, 4)
+        for i in 0..4u64 { assert near(out[i], x[i].to_f64() * inv, 1.0e-6) }
+        let w: [f32; 4] = [2.0, 1.0, 0.5, -1.0]
+        let h: [f32; 4] = [10.0; 4]
+        add_normalized(mut h, x, w, 0.000001, 4)
+        for i in 0..4u64 { assert near(h[i], 10.0 + x[i].to_f64() * inv * w[i].to_f64(), 1.0e-5) }
+    }
+}
+
+test "gelu is PyTorch's tanh approximation" {
+    for (x, want) in [(-3.0f32, -0.0036373920817729943f64), (-1.0, -0.15880800939172324), (-0.1, -0.04601724895456484), (0.0, 0.0), (0.5, 0.34571400982514394), (2.0, 1.954597694087775), (9.0, 9.0), (-8.0, 0.0), (-1000.0, 0.0), (1000.0, 1000.0)] {
+        assert near(gelu(x), want, 1.0e-6 * std.f64.max(want.abs(), 1.0))
+    }
+}
+
+test "attention matches its definition, whatever the number of patches" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 5
+        let (heads, d) = (3u64, 16u64)
+        // Neither a multiple of a set nor of a task's queries.
+        for n in [1u64, 9, 45] {
+            let q = gemma4.quant.random_floats(mut seed, heads * n * d, 1.0)
+            let k = gemma4.quant.random_floats(mut seed, heads * n * d, 1.0)
+            let v = gemma4.quant.random_floats(mut seed, heads * n * d, 1.0)
+            let out: Vec<f32> = Vec.filled(heads * n * d, 0.0)
+            attend(mut out, q, k, v, n, d)
+            for h in 0..heads {
+                for p in 0..n {
+                    let want: Vec<f64> = Vec.filled(d, 0.0)
+                    let total: f64 = 0.0
+                    for j in 0..n {
+                        let s: f64 = 0.0
+                        for i in 0..d { s += q[(h * n + p) * d + i].to_f64() * k[(h * n + j) * d + i].to_f64() }
+                        let w = std.f64.exp(s)
+                        total += w
+                        for i in 0..d { want[i] += w * v[(h * n + j) * d + i].to_f64() }
+                    }
+                    for i in 0..d { assert near(out[(h * n + p) * d + i], want[i] / total, 5.0e-6) }
+                }
+            }
+        }
+    }
+}
+
+test "splitting the heads and joining them gives the vectors back" {
+    provide { std.tasks.PoolTasks } {
+        let (n, heads, d) = (6u64, 2u64, 16u64)
+        // Of mean square 1, which the norm leaves alone.
+        let x: Vec<f32> = Vec.from_fn(n * heads * d) { i => if (i * 7 / 3) % 2 == 0 { 1.0f32 } else { -1.0f32 } }
+        let split: Vec<f32> = Vec.filled(x.len(), 0.0)
+        split_heads(mut split, x, [], [], n, 3, d, 0.0)
+        assert split[(1 * n + 4) * d + 5] == x[(4 * heads + 1) * d + 5]
+        let back: Vec<f32> = Vec.filled(x.len(), 0.0)
+        join_heads(mut back, split, n, d)
+        for i in 0..x.len() { assert back[i] == x[i] }
+    }
+}
+
+test "3x3 patches are averaged into a token" {
+    provide { std.tasks.PoolTasks } {
+        // 6 patches across and 3 down, of 4 values: the column, the row, 1 and 0.
+        let x: Vec<f32> = Vec.filled(6 * 3 * 4, 0.0)
+        for p in 0..18u64 {
+            x[p * 4] = (p % 6).to_f32()
+            x[p * 4 + 1] = (p / 6).to_f32()
+            x[p * 4 + 2] = 1.0
+        }
+        let out = pool(x, 6, 3, 3, 4)
+        assert out.len() == 2 * 4
+        // Times the root of 4.
+        for (i, want) in [(0u64, 2.0f64), (1, 2.0), (2, 2.0), (3, 0.0), (4, 8.0), (5, 2.0), (6, 2.0), (7, 0.0)] { assert near(out[i], want, 1.0e-6) }
+    }
+}
+
+test "rows keep their codes, and other forms their values" {
+    let codes: Vec<u8> = Vec.from_fn(64) { i => (i * 4 + 1).to_u8() }
+    // A scale that `f16` holds exactly.
+    let scale: f32 = 0.001953125
+    let q8 = Vec.zeroed_u8(2 * 34)
+    write_row(mut q8, codes, .I8, scale, .Q8_0)
+    let brain = Vec.zeroed_u8(2 * 64)
+    write_row(mut brain, codes, .I8, scale, .BF16)
+    let q8_row = gemma4.quant.Weight { form: .Q8_0, rows: 1, cols: 64, data: q8.view_of() }
+    let a = q8_row.row_f64(0)
+    let brain_row = gemma4.quant.Weight { form: .BF16, rows: 1, cols: 64, data: brain.view_of() }
+    let b = brain_row.row_f64(0)
+    for i in 0..64u64 {
+        let want = codes[i].to_i8().to_f64() * scale.to_f64()
+        assert a[i] == want && b[i] == want
+    }
+    let floats: Vec<u8> = Vec.with_capacity_u8(4 * 32)
+    for i in 0..32u64 { floats.push_u32_le((i.to_f32() * 0.37 - 5.0).to_bits()) }
+    let small = Vec.zeroed_u8(34)
+    write_row(mut small, floats, .F32, 1.0, .Q8_0)
+    let small_row = gemma4.quant.Weight { form: .Q8_0, rows: 1, cols: 32, data: small.view_of() }
+    let c = small_row.row_f64(0)
+    for i in 0..32u64 { assert (c[i] - (i.to_f64() * 0.37 - 5.0)).abs() < 0.03 }
+    // Halfway between two `BF16`s, it goes to the even one.
+    assert to_brain(std.f32.from_bits(0x3f80_8000)) == 0x3f80 && to_brain(std.f32.from_bits(0x3f81_8000)) == 0x3f82 && to_brain(std.f32.from_bits(0x3f80_8001)) == 0x3f81
+}
