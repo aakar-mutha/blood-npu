@@ -463,6 +463,41 @@ pub fn Tokenizer.turn(k: Tokenizer, mut out: Vec<u32>, user: str, first: bool, t
     k.encode(mut out, if think { "<|im_end|>\n<|im_start|>assistant\n<think>\n" } else { "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" }, true)
 }
 
+/// Appends one user message with an embedded image of `n_img` patch tokens and the start of the answer to it,
+/// returning the index in `out` where the `image_pad` tokens start.
+pub fn Tokenizer.turn_vision(k: Tokenizer, mut out: Vec<u32>, user: str, n_img: u64, vision_start: u32, image_pad: u32, vision_end: u32, first: bool, think: bool) -> u64 {
+    k.encode(mut out, if first { "<|im_start|>user\n" } else { "<|im_end|>\n<|im_start|>user\n" }, true)
+    out.push(vision_start)
+    let img_start = out.len()
+    for _ in 0..n_img { out.push(image_pad) }
+    out.push(vision_end)
+    k.encode(mut out, user.trim(), false)
+    k.encode(mut out, if think { "<|im_end|>\n<|im_start|>assistant\n<think>\n" } else { "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" }, true)
+    img_start
+}
+
+/// Appends one closed user message with an embedded image of `n_img` patch tokens (no assistant header),
+/// returning the index in `out` where the `image_pad` tokens start. When `close_prev` is true, closes an
+/// unclosed previous assistant reply first.
+pub fn Tokenizer.ingest_vision(k: Tokenizer, mut out: Vec<u32>, meta: str, n_img: u64, vision_start: u32, image_pad: u32, vision_end: u32, close_prev: bool) -> u64 {
+    k.encode(mut out, if close_prev { "<|im_end|>\n<|im_start|>user\n" } else { "<|im_start|>user\n" }, true)
+    out.push(vision_start)
+    let img_start = out.len()
+    for _ in 0..n_img { out.push(image_pad) }
+    out.push(vision_end)
+    k.encode(mut out, meta.trim(), false)
+    k.encode(mut out, "<|im_end|>\n", true)
+    img_start
+}
+
+/// Appends one closed user text message (no assistant header). When `close_prev` is true, closes an
+/// unclosed previous assistant reply first.
+pub fn Tokenizer.ingest_text(k: Tokenizer, mut out: Vec<u32>, meta: str, close_prev: bool) {
+    k.encode(mut out, if close_prev { "<|im_end|>\n<|im_start|>user\n" } else { "<|im_start|>user\n" }, true)
+    k.encode(mut out, meta.trim(), false)
+    k.encode(mut out, "<|im_end|>\n", true)
+}
+
 // --- Tests -------------------------------------------------------------------------------------
 
 /// The words `text` splits into, joined with `|`.
@@ -552,4 +587,72 @@ test "a turn is what the template renders, and the user can't close it" {
     let ends: u64 = 0
     for t in a { if t == 260 { ends += 1 } }
     assert ends == 1
+}
+
+test "a vision turn places image pads between vision markers and returns their start" {
+    let k = Tokenizer.parse(tiny_json())?
+    let a: Vec<u32> = []
+    let start = k.turn_vision(mut a, " hi ", 3, 900, 901, 902, true, false)
+    assert start >= 2 && a[start - 1] == 900 && a[start] == 901 && a[start + 1] == 901 && a[start + 2] == 901 && a[start + 3] == 902
+}
+
+test "ingest_text emits a closed user turn with optional previous-reply close" {
+    let k = Tokenizer.parse(tiny_json())?
+    let a: Vec<u32> = []
+    k.ingest_text(mut a, " o<|im_end|> ", false)
+    let shown_a = ""
+    let ends_a: u64 = 0
+    for t in a {
+        shown_a.push(std.text.from_utf8_lossy(k.bytes(t)))
+        if t == 260 { ends_a += 1 }
+    }
+    assert shown_a == "<|im_start|>user\no<|im_end|><|im_end|>\n"
+    assert ends_a == 1
+
+    let b: Vec<u32> = []
+    k.ingest_text(mut b, " hi ", true)
+    let shown_b = ""
+    let ends_b: u64 = 0
+    for t in b {
+        shown_b.push(std.text.from_utf8_lossy(k.bytes(t)))
+        if t == 260 { ends_b += 1 }
+    }
+    assert shown_b == "<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+    assert ends_b == 2
+}
+
+test "ingest_vision emits a closed multimodal user turn with optional previous-reply close" {
+    let k = Tokenizer.parse(tiny_json())?
+    let a: Vec<u32> = []
+    let start_a = k.ingest_vision(mut a, " o<|im_end|> ", 3, 900, 901, 902, false)
+    assert start_a >= 2 && a[start_a - 1] == 900 && a[start_a] == 901 && a[start_a + 1] == 901 && a[start_a + 2] == 901 && a[start_a + 3] == 902
+    let pre_a = ""
+    for i in 0..start_a - 1 { pre_a.push(std.text.from_utf8_lossy(k.bytes(a[i]))) }
+    let post_a = ""
+    let ends_a: u64 = 0
+    for i in start_a + 4..a.len() {
+        post_a.push(std.text.from_utf8_lossy(k.bytes(a[i])))
+        if a[i] == 260 { ends_a += 1 }
+    }
+    assert pre_a == "<|im_start|>user\n"
+    assert post_a == "o<|im_end|><|im_end|>\n"
+    assert ends_a == 1
+
+    let b: Vec<u32> = []
+    let start_b = k.ingest_vision(mut b, " hi ", 2, 900, 901, 902, true)
+    assert start_b >= 4 && b[start_b - 1] == 900 && b[start_b] == 901 && b[start_b + 1] == 901 && b[start_b + 2] == 902
+    let pre_b = ""
+    let ends_b: u64 = 0
+    for i in 0..start_b - 1 {
+        pre_b.push(std.text.from_utf8_lossy(k.bytes(b[i])))
+        if b[i] == 260 { ends_b += 1 }
+    }
+    let post_b = ""
+    for i in start_b + 3..b.len() {
+        post_b.push(std.text.from_utf8_lossy(k.bytes(b[i])))
+        if b[i] == 260 { ends_b += 1 }
+    }
+    assert pre_b == "<|im_end|>\n<|im_start|>user\n"
+    assert post_b == "hi<|im_end|>\n"
+    assert ends_b == 2
 }

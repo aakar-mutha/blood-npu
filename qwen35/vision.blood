@@ -1,0 +1,955 @@
+/// Qwen3.5's vision encoder (ViT + 2D axial RoPE + 2x2 spatial patch merger).
+///
+/// [[VisionModel.load]] converts all linear weights from `BF16` into `form` (`Q8_0` or `BF16`) inside memory that the
+/// caller provides starting at `start_at`, so they can share the same NPU/CPU buffer as the language model.
+/// [[VisionModel.encode]] runs a single RGB24 image through patchify, patch projection, bilinear position embeddings,
+/// `depth` bidirectional attention + MLP blocks, and the spatial patch merger, returning `[n_merged * out_dim]` floats.
+namespace qwen35.vision
+
+// --- Configuration -----------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct VisionConfig {
+    pub depth: u64
+    pub dim: u64
+    pub hidden: u64
+    pub out_dim: u64
+    pub heads: u64
+    pub head_dim: u64
+    pub patch_size: u64
+    pub temporal_patch_size: u64
+    pub spatial_merge_size: u64
+    pub in_channels: u64
+    pub num_pos_embeds: u64
+    pub grid_side: u64
+    pub vision_start_id: u32
+    pub vision_end_id: u32
+    pub image_token_id: u32
+}
+
+/// Parses `vision_config` and top-level vision token IDs from `config.json`.
+/// Returns `.None` if `vision_config` is absent.
+pub fn VisionConfig.parse(json: [u8]) -> Option<VisionConfig> fails { qwen35.model.Error } {
+    parse_vision_config(json) catch {
+        std.json.Bad { at, .. } => fail qwen35.model.Error.BadConfig { key: "valid JSON at byte $at" }
+        e => fail e
+    }
+}
+
+priv fn number(c: std.json.Cursor, key: str) -> u64 fails { qwen35.model.Error, std.json.Bad } {
+    c.opt_u64(key)? ?? fail qwen35.model.Error.BadConfig { key: key.clone() }
+}
+
+priv fn parse_vision_config(json: [u8]) -> Option<VisionConfig> fails { qwen35.model.Error, std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let .Some(vc) = top.get_field("vision_config")? else { return .None }
+    let depth = number(vc, "depth")?
+    let dim = number(vc, "hidden_size")?
+    let hidden = number(vc, "intermediate_size")?
+    let out_dim = number(vc, "out_hidden_size")?
+    let heads = number(vc, "num_heads")?
+    let patch_size = vc.u64_or("patch_size", 16)?
+    let temporal_patch_size = vc.u64_or("temporal_patch_size", 2)?
+    let spatial_merge_size = vc.u64_or("spatial_merge_size", 2)?
+    let in_channels = vc.u64_or("in_channels", 3)?
+    let num_pos_embeds = vc.u64_or("num_position_embeddings", 2304)?
+    let vision_start_raw = top.u64_or("vision_start_token_id", 248053)?
+    let vision_end_raw = top.u64_or("vision_end_token_id", 248054)?
+    let image_token_raw = top.u64_or("image_token_id", 248056)?
+
+    if heads == 0 || dim % heads != 0 { fail qwen35.model.Error.BadConfig { key: "vision_config.num_heads" } }
+    let head_dim = dim / heads
+
+    let grid_side = std.f64.sqrt(num_pos_embeds.to_f64()).to_u64()
+    while (grid_side + 1) * (grid_side + 1) <= num_pos_embeds { grid_side += 1 }
+    while grid_side * grid_side > num_pos_embeds { grid_side -= 1 }
+
+    let patch_in = in_channels * temporal_patch_size * patch_size * patch_size
+    let merge_dim = dim * spatial_merge_size * spatial_merge_size
+
+    for (key, ok) in [
+        ("vision_config.depth", depth > 0 && depth <= 128),
+        ("vision_config.hidden_size", dim > 0 && dim % 32 == 0 && dim <= qwen35.quant.MOST_COLS),
+        ("vision_config.intermediate_size", hidden > 0 && hidden % 32 == 0 && hidden <= qwen35.quant.MOST_COLS),
+        ("vision_config.out_hidden_size", out_dim > 0 && out_dim % 32 == 0 && out_dim <= 16384),
+        ("vision_config.head_dim", head_dim > 0 && head_dim % 8 == 0),
+        ("vision_config.patch_size", patch_size > 0 && patch_in > 0 && patch_in % 32 == 0 && patch_in <= qwen35.quant.MOST_COLS),
+        ("vision_config.temporal_patch_size", temporal_patch_size > 0),
+        ("vision_config.spatial_merge_size", spatial_merge_size > 0 && merge_dim > 0 && merge_dim % 32 == 0 && merge_dim <= qwen35.quant.MOST_COLS),
+        ("vision_config.in_channels", in_channels > 0),
+        ("vision_config.num_position_embeddings", grid_side > 0 && grid_side * grid_side == num_pos_embeds),
+        ("vision_config.hidden_act", vc.str_or("hidden_act", "gelu_pytorch_tanh")? == "gelu_pytorch_tanh"),
+        ("vision_start_token_id", vision_start_raw < (1u64 << 32)),
+        ("vision_end_token_id", vision_end_raw < (1u64 << 32)),
+        ("image_token_id", image_token_raw < (1u64 << 32)),
+    ] { if !ok { fail qwen35.model.Error.BadConfig { key: key.clone() } } }
+
+    .Some(VisionConfig {
+        depth
+        dim
+        hidden
+        out_dim
+        heads
+        head_dim
+        patch_size
+        temporal_patch_size
+        spatial_merge_size
+        in_channels
+        num_pos_embeds
+        grid_side
+        vision_start_id: vision_start_raw.to_u32()
+        vision_end_id: vision_end_raw.to_u32()
+        image_token_id: image_token_raw.to_u32()
+    })
+}
+
+priv fn VisionConfig.patch_in(c: VisionConfig) -> u64 {
+    c.in_channels * c.temporal_patch_size * c.patch_size * c.patch_size
+}
+
+priv fn VisionConfig.merge_dim(c: VisionConfig) -> u64 {
+    c.dim * c.spatial_merge_size * c.spatial_merge_size
+}
+
+// --- Weights & Sizing --------------------------------------------------------------------------
+
+const ALIGN: u64 = 128
+const ROWS_PER_TASK: u64 = 64
+const NORM_EPS: f64 = 1.0e-6
+
+priv fn aligned(x: u64) -> u64 { (x + ALIGN - 1) / ALIGN * ALIGN }
+priv fn mat_room(form: qwen35.quant.Form, rows: u64, cols: u64) -> u64 { aligned(rows * form.row_bytes(cols)) }
+
+/// Bytes needed inside `room` (128-byte aligned) for all ViT matrices in `form`.
+pub fn sizes_of(c: VisionConfig, form: qwen35.quant.Form) -> u64 {
+    let patch = mat_room(form, c.dim, c.patch_in())
+    let block = mat_room(form, 3 * c.dim, c.dim)
+        + mat_room(form, c.dim, c.dim)
+        + mat_room(form, c.hidden, c.dim)
+        + mat_room(form, c.dim, c.hidden)
+    let md = c.merge_dim()
+    let merger = mat_room(form, md, md) + mat_room(form, c.out_dim, md)
+    patch + c.depth * block + merger
+}
+
+/// `(max_rows, max_cols)` across all ViT linear matrices (used to size `Tri` NPU scratch buffers).
+pub fn extent(c: VisionConfig) -> (u64, u64) {
+    let md = c.merge_dim()
+    let rows = std.num.max(std.num.max(3 * c.dim, c.hidden), std.num.max(md, c.out_dim))
+    let cols = std.num.max(std.num.max(c.patch_in(), c.dim), std.num.max(c.hidden, md))
+    (rows, cols)
+}
+
+struct VisionBlock {
+    norm1_w: Vec<f32>
+    norm1_b: Vec<f32>
+    qkv: qwen35.quant.Slot
+    qkv_b: Vec<f32>
+    proj: qwen35.quant.Slot
+    proj_b: Vec<f32>
+    norm2_w: Vec<f32>
+    norm2_b: Vec<f32>
+    fc1: qwen35.quant.Slot
+    fc1_b: Vec<f32>
+    fc2: qwen35.quant.Slot
+    fc2_b: Vec<f32>
+}
+
+pub struct VisionModel {
+    pub config: VisionConfig
+    pub form: qwen35.quant.Form
+    patch_proj: qwen35.quant.Slot
+    patch_bias: Vec<f32>
+    pos_embed: Vec<f32>
+    blocks: Vec<VisionBlock>
+    merger_norm_w: Vec<f32>
+    merger_norm_b: Vec<f32>
+    merger_fc1: qwen35.quant.Slot
+    merger_fc1_b: Vec<f32>
+    merger_fc2: qwen35.quant.Slot
+    merger_fc2_b: Vec<f32>
+    room: [u8]
+}
+
+struct Placer {
+    form: qwen35.quant.Form
+    at: u64
+}
+
+/// Converts a single BF16 tensor of `shape` (whose flat layout is `[rows, cols]`) into `room` at `p.at`.
+priv fn Placer.put_shape(
+    mut p: Placer,
+    room: [u8],
+    f: qwen35.safetensors.File,
+    data: [u8],
+    name: str,
+    shape: [u64],
+    rows: u64,
+    cols: u64,
+) -> qwen35.quant.Slot
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe }
+    fails { qwen35.safetensors.Error }
+{
+    let (form, start, each) = (p.form, p.at, p.form.row_bytes(cols))
+    let src = f.expect(data, name, .BF16, shape)?
+    let to = qwen35.memory.address(room) + start
+    let firsts: Vec<u64> = Vec.from_fn((rows + ROWS_PER_TASK - 1) / ROWS_PER_TASK) { i => i * ROWS_PER_TASK }
+    std.tasks.par_for(firsts) { first =>
+        let end = std.num.min(first + ROWS_PER_TASK, rows)
+        if form == .BF16 {
+            let some = src[first * each..end * each]
+            qwen35.memory.Copies.copy_bytes_out(to + first * each, some, some.len())
+        } else {
+            let row: [u8; 8704] = [0; 8704]
+            for r in first..end {
+                qwen35.quant.quantize_row(mut row[0..each], src[r * 2 * cols..(r + 1) * 2 * cols])
+                qwen35.memory.Copies.copy_bytes_out(to + r * each, row[0..each], each)
+            }
+        }
+    }
+    qwen35.memory.forget(src)
+    p.at = aligned(start + rows * each)
+    qwen35.quant.Slot { form, rows, cols, at: start }
+}
+
+priv fn Placer.put(
+    mut p: Placer,
+    room: [u8],
+    f: qwen35.safetensors.File,
+    data: [u8],
+    name: str,
+    rows: u64,
+    cols: u64,
+) -> qwen35.quant.Slot
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe }
+    fails { qwen35.safetensors.Error }
+{
+    p.put_shape(room, f, data, name, [rows, cols], rows, cols)?
+}
+
+/// Loads all 153 `model.visual.*` tensors from `f`/`data`, writing quantized/BF16 linear matrices
+/// into `room` starting at byte offset `start_at` (must be 128-byte aligned).
+/// Stores `Slot.at` as offsets from the start of `room` (i.e. `>= start_at`).
+pub fn VisionModel.load(
+    move config: VisionConfig,
+    f: qwen35.safetensors.File,
+    data: [u8],
+    form: qwen35.quant.Form,
+    room: [u8],
+    start_at: u64,
+) -> VisionModel from { room }
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe }
+    fails { qwen35.safetensors.Error }
+    requires start_at % ALIGN == 0
+{
+    let c = config.clone()
+    assert start_at + sizes_of(c, form) <= room.len()
+    let p = Placer { form, at: start_at }
+    let root = "model.visual"
+
+    let patch_proj = p.put_shape(
+        room,
+        f,
+        data,
+        "$root.patch_embed.proj.weight",
+        [c.dim, c.in_channels, c.temporal_patch_size, c.patch_size, c.patch_size],
+        c.dim,
+        c.patch_in(),
+    )?
+    let patch_bias = f.floats(data, "$root.patch_embed.proj.bias", .BF16, [c.dim])?
+    let pos_embed = f.floats(data, "$root.pos_embed.weight", .BF16, [c.num_pos_embeds, c.dim])?
+
+    let blocks: Vec<VisionBlock> = Vec.with_capacity(c.depth)
+    for l in 0..c.depth {
+        let at = "$root.blocks.$l"
+        blocks.push(VisionBlock {
+            norm1_w: f.floats(data, "$at.norm1.weight", .BF16, [c.dim])?
+            norm1_b: f.floats(data, "$at.norm1.bias", .BF16, [c.dim])?
+            qkv: p.put(room, f, data, "$at.attn.qkv.weight", 3 * c.dim, c.dim)?
+            qkv_b: f.floats(data, "$at.attn.qkv.bias", .BF16, [3 * c.dim])?
+            proj: p.put(room, f, data, "$at.attn.proj.weight", c.dim, c.dim)?
+            proj_b: f.floats(data, "$at.attn.proj.bias", .BF16, [c.dim])?
+            norm2_w: f.floats(data, "$at.norm2.weight", .BF16, [c.dim])?
+            norm2_b: f.floats(data, "$at.norm2.bias", .BF16, [c.dim])?
+            fc1: p.put(room, f, data, "$at.mlp.linear_fc1.weight", c.hidden, c.dim)?
+            fc1_b: f.floats(data, "$at.mlp.linear_fc1.bias", .BF16, [c.hidden])?
+            fc2: p.put(room, f, data, "$at.mlp.linear_fc2.weight", c.dim, c.hidden)?
+            fc2_b: f.floats(data, "$at.mlp.linear_fc2.bias", .BF16, [c.dim])?
+        })
+    }
+
+    let md = c.merge_dim()
+    let merger_norm_w = f.floats(data, "$root.merger.norm.weight", .BF16, [c.dim])?
+    let merger_norm_b = f.floats(data, "$root.merger.norm.bias", .BF16, [c.dim])?
+    let merger_fc1 = p.put(room, f, data, "$root.merger.linear_fc1.weight", md, md)?
+    let merger_fc1_b = f.floats(data, "$root.merger.linear_fc1.bias", .BF16, [md])?
+    let merger_fc2 = p.put(room, f, data, "$root.merger.linear_fc2.weight", c.out_dim, md)?
+    let merger_fc2_b = f.floats(data, "$root.merger.linear_fc2.bias", .BF16, [c.out_dim])?
+
+    VisionModel {
+        config: move config
+        form
+        patch_proj
+        patch_bias: move patch_bias
+        pos_embed: move pos_embed
+        blocks: move blocks
+        merger_norm_w: move merger_norm_w
+        merger_norm_b: move merger_norm_b
+        merger_fc1
+        merger_fc1_b: move merger_fc1_b
+        merger_fc2
+        merger_fc2_b: move merger_fc2_b
+        room
+    }
+}
+
+/// Every ViT linear weight matrix slot (offset from start of `room`), for `Tri.work.warm(...)`.
+pub fn VisionModel.matrices(v: VisionModel) -> Vec<qwen35.quant.Slot> {
+    let out: Vec<qwen35.quant.Slot> = Vec.with_capacity(3 + 4 * v.blocks.len())
+    out.push(v.patch_proj)
+    for b in v.blocks {
+        for x in [b.qkv, b.proj, b.fc1, b.fc2] { out.push(x) }
+    }
+    out.push(v.merger_fc1)
+    out.push(v.merger_fc2)
+    out
+}
+
+// --- Forward Pass ------------------------------------------------------------------------------
+
+/// Encodes a single packed RGB24 image (`rgb.len() == width * height * 3`, `width >= 32`, `height >= 32`,
+/// `width % 32 == 0`, `height % 32 == 0`) into `[(height / 32) * (width / 32) * out_dim]` floats.
+pub fn VisionModel.encode(
+    v: VisionModel,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+) -> Vec<f32>
+    needs { qwen35.model.LinearBackend, std.tasks.Tasks }
+    fails { qwen35.model.BackendError }
+    requires width >= v.config.patch_size * v.config.spatial_merge_size
+        && height >= v.config.patch_size * v.config.spatial_merge_size
+        && width % (v.config.patch_size * v.config.spatial_merge_size) == 0
+        && height % (v.config.patch_size * v.config.spatial_merge_size) == 0
+        && rgb.len() == width * height * v.config.in_channels
+{
+    let c = v.config
+    let (ps, ms, dim, hidden, heads, head_dim) = (c.patch_size, c.spatial_merge_size, c.dim, c.hidden, c.heads, c.head_dim)
+    let (grid_h, grid_w) = (height / ps, width / ps)
+    let n_patches = grid_h * grid_w
+    let n_merged = (grid_h / ms) * (grid_w / ms)
+    let merge_dim = c.merge_dim()
+    let (max_rows, max_cols) = extent(c)
+    let scratch = qwen35.quant.Scratch.new(qwen35.tri.BATCH, max_cols, qwen35.tri.BATCH * max_rows)
+
+    let patches = patchify(rgb, width, height, c)
+    let x = Vec.filled(n_patches * dim, 0.0f32)
+    mul_chunked(mut x, v.patch_proj.of(v.room), v.patch_bias, patches, n_patches, mut scratch)?
+    add_pos_embed(mut x, v.pos_embed, grid_h, grid_w, c.grid_side, ms, dim)
+    let turns = build_rope(grid_h, grid_w, ms, head_dim)
+
+    let normed = Vec.filled(n_patches * dim, 0.0f32)
+    let qkv = Vec.filled(n_patches * 3 * dim, 0.0f32)
+    let q_h = Vec.filled(heads * n_patches * head_dim, 0.0f32)
+    let k_h = Vec.filled(heads * n_patches * head_dim, 0.0f32)
+    let v_h = Vec.filled(heads * n_patches * head_dim, 0.0f32)
+    let attn_out = Vec.filled(n_patches * dim, 0.0f32)
+    let delta = Vec.filled(n_patches * dim, 0.0f32)
+    let mlp_h = Vec.filled(n_patches * hidden, 0.0f32)
+
+    for l in 0..v.blocks.len() {
+        let blk = v.blocks[l]
+
+        layer_norm_batch(mut normed, x, blk.norm1_w, blk.norm1_b, n_patches)
+        mul_chunked(mut qkv, blk.qkv.of(v.room), blk.qkv_b, normed, n_patches, mut scratch)?
+        split_qkv_rope(mut q_h, mut k_h, mut v_h, qkv, turns, n_patches, heads, head_dim)
+        full_attention(mut attn_out, q_h, k_h, v_h, n_patches, heads, head_dim)
+        mul_chunked(mut delta, blk.proj.of(v.room), blk.proj_b, attn_out, n_patches, mut scratch)?
+        add_inplace(mut x, delta)
+
+        layer_norm_batch(mut normed, x, blk.norm2_w, blk.norm2_b, n_patches)
+        mul_chunked(mut mlp_h, blk.fc1.of(v.room), blk.fc1_b, normed, n_patches, mut scratch)?
+        apply_gelu_tanh(mut mlp_h)
+        mul_chunked(mut delta, blk.fc2.of(v.room), blk.fc2_b, mlp_h, n_patches, mut scratch)?
+        add_inplace(mut x, delta)
+    }
+
+    layer_norm_batch(mut normed, x, v.merger_norm_w, v.merger_norm_b, n_patches)
+    let merged_h = Vec.filled(n_merged * merge_dim, 0.0f32)
+    mul_chunked(mut merged_h, v.merger_fc1.of(v.room), v.merger_fc1_b, normed, n_merged, mut scratch)?
+    apply_gelu_erf(mut merged_h)
+    let out = Vec.filled(n_merged * c.out_dim, 0.0f32)
+    mul_chunked(mut out, v.merger_fc2.of(v.room), v.merger_fc2_b, merged_h, n_merged, mut scratch)?
+    out
+}
+
+// --- Patchify, Position Embeddings, and 2D RoPE ------------------------------------------------
+
+/// Extracts normalized patches in `(by, bx, my, mx)` outer order and `(c, t, py, px)` inner order.
+@overflow(wrap)
+priv fn patchify(rgb: [u8], width: u64, height: u64, c: VisionConfig) -> Vec<f32>
+    requires width % (c.patch_size * c.spatial_merge_size) == 0
+        && height % (c.patch_size * c.spatial_merge_size) == 0
+        && rgb.len() == width * height * c.in_channels
+{
+    let (ps, tp, ms, ch) = (c.patch_size, c.temporal_patch_size, c.spatial_merge_size, c.in_channels)
+    let (grid_h, grid_w) = (height / ps, width / ps)
+    let (bh, bw) = (grid_h / ms, grid_w / ms)
+    let patch_in = c.patch_in()
+    let out = Vec.filled(grid_h * grid_w * patch_in, 0.0f32)
+    let p: u64 = 0
+    for by in 0..bh {
+        for bx in 0..bw {
+            for my in 0..ms {
+                for mx in 0..ms {
+                    let y0 = (by * ms + my) * ps
+                    let x0 = (bx * ms + mx) * ps
+                    let base = p * patch_in
+                    for ci in 0..ch {
+                        for py in 0..ps {
+                            let row_off = (y0 + py) * width
+                            for px in 0..ps {
+                                let v = (rgb[(row_off + x0 + px) * ch + ci].to_f32() / 255.0 - 0.5) / 0.5
+                                for t in 0..tp {
+                                    let idx = ((ci * tp + t) * ps + py) * ps + px
+                                    out[base + idx] = v
+                                }
+                            }
+                        }
+                    }
+                    p += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Adds bilinearly interpolated `[grid_side, grid_side, dim]` position embeddings (`align_corners = true`)
+/// to `hidden` (`[n_patches, dim]`, in `(by, bx, my, mx)` patch order).
+@overflow(wrap)
+priv fn add_pos_embed(
+    mut hidden: [f32],
+    pos: [f32],
+    grid_h: u64,
+    grid_w: u64,
+    grid_side: u64,
+    merge: u64,
+    dim: u64,
+) requires grid_h % merge == 0 && grid_w % merge == 0
+    && hidden.len() == grid_h * grid_w * dim
+    && pos.len() == grid_side * grid_side * dim
+    && grid_side > 0
+{
+    let (bh, bw) = (grid_h / merge, grid_w / merge)
+    let gh_denom = std.num.max(grid_h - 1, 1).to_f32()
+    let gw_denom = std.num.max(grid_w - 1, 1).to_f32()
+    let s_max = (grid_side - 1).to_f32()
+    let p: u64 = 0
+    for by in 0..bh {
+        for bx in 0..bw {
+            for my in 0..merge {
+                for mx in 0..merge {
+                    let row = by * merge + my
+                    let col = bx * merge + mx
+
+                    let src_h = row.to_f32() * s_max / gh_denom
+                    let h0 = std.num.min(src_h.to_u64(), grid_side - 1)
+                    let h1 = std.num.min(h0 + 1, grid_side - 1)
+                    let dh = std.f32.max(0.0, std.f32.min(1.0, src_h - h0.to_f32()))
+
+                    let src_w = col.to_f32() * s_max / gw_denom
+                    let w0 = std.num.min(src_w.to_u64(), grid_side - 1)
+                    let w1 = std.num.min(w0 + 1, grid_side - 1)
+                    let dw = std.f32.max(0.0, std.f32.min(1.0, src_w - w0.to_f32()))
+
+                    let (wh0, wh1) = (1.0 - dh, dh)
+                    let (ww0, ww1) = (1.0 - dw, dw)
+                    let (k00, k01, k10, k11) = (wh0 * ww0, wh0 * ww1, wh1 * ww0, wh1 * ww1)
+
+                    let i00 = (h0 * grid_side + w0) * dim
+                    let i01 = (h0 * grid_side + w1) * dim
+                    let i10 = (h1 * grid_side + w0) * dim
+                    let i11 = (h1 * grid_side + w1) * dim
+                    let dst = p * dim
+
+                    for d in 0..dim {
+                        hidden[dst + d] += k00 * pos[i00 + d]
+                            + k01 * pos[i01 + d]
+                            + k10 * pos[i10 + d]
+                            + k11 * pos[i11 + d]
+                    }
+                    p += 1
+                }
+            }
+        }
+    }
+}
+
+/// Precomputes 2D axial RoPE cosines then sines (`[n_patches, head_dim]`) for patches in `(by, bx, my, mx)` order.
+priv fn build_rope(grid_h: u64, grid_w: u64, merge: u64, head_dim: u64) -> Vec<f32>
+    requires grid_h % merge == 0 && grid_w % merge == 0 && head_dim % 4 == 0
+{
+    let half = head_dim / 2
+    let quarter = head_dim / 4
+    let inv_freq: Vec<f64> = Vec.from_fn(quarter) { k =>
+        std.f64.exp(-std.f64.ln(10000.0) * (2 * k).to_f64() / half.to_f64())
+    }
+    let turns = Vec.filled(grid_h * grid_w * head_dim, 0.0f32)
+    let (bh, bw) = (grid_h / merge, grid_w / merge)
+    let p: u64 = 0
+    for by in 0..bh {
+        for bx in 0..bw {
+            for my in 0..merge {
+                for mx in 0..merge {
+                    let row = by * merge + my
+                    let col = bx * merge + mx
+                    let base = p * head_dim
+                    for k in 0..quarter {
+                        let (sh, ch) = std.f64.sin_cos(row.to_f64() * inv_freq[k])
+                        turns[base + k] = ch.to_f32()
+                        turns[base + half + k] = sh.to_f32()
+                        let (sw, cw) = std.f64.sin_cos(col.to_f64() * inv_freq[k])
+                        turns[base + quarter + k] = cw.to_f32()
+                        turns[base + half + quarter + k] = sw.to_f32()
+                    }
+                    p += 1
+                }
+            }
+        }
+    }
+    turns
+}
+
+@overflow(wrap)
+priv fn rotate(mut v: [f32], turn: [f32]) requires v.len() == turn.len() && v.len() % 2 == 0 {
+    let half = v.len() / 2
+    for i in 0..half {
+        let (a, b, co, si) = (v[i], v[half + i], turn[i], turn[half + i])
+        v[i] = a * co - b * si
+        v[half + i] = b * co + a * si
+    }
+}
+
+// --- Linear, Attention, Norms, and Activations -------------------------------------------------
+
+/// Multiplies `w` by `n` vectors in chunks of at most `qwen35.tri.BATCH`, then adds `bias`.
+priv fn mul_chunked(
+    mut out: [f32],
+    w: qwen35.quant.Weight,
+    bias: [f32],
+    x: [f32],
+    n: u64,
+    mut scratch: qwen35.quant.Scratch,
+) needs { qwen35.model.LinearBackend, std.tasks.Tasks }
+  fails { qwen35.model.BackendError }
+  requires out.len() == n * w.rows && x.len() == n * w.cols && bias.len() == w.rows
+{
+    if n == 0 { return }
+    let (rows, cols) = (w.rows, w.cols)
+    let done: u64 = 0
+    while done < n {
+        let chunk = std.num.min(n - done, qwen35.tri.BATCH)
+        qwen35.model.LinearBackend.mul(
+            mut out[done * rows..(done + chunk) * rows],
+            w,
+            x[done * cols..(done + chunk) * cols],
+            chunk,
+            mut scratch,
+        )?
+        done += chunk
+    }
+    add_bias(mut out, bias, n)
+}
+
+@overflow(wrap)
+priv fn add_bias(mut out: [f32], bias: [f32], n: u64)
+    needs { std.tasks.Tasks }
+    requires out.len() == n * bias.len()
+{
+    if n == 0 { return }
+    let rows = bias.len()
+    let per = if n < 16 { n } else { (n + 7) / 8 }
+    std.tasks.par_for_chunks_mut(mut out, per * rows) { _, mut part =>
+        let count = part.len() / rows
+        for t in 0..count {
+            let base = t * rows
+            for r in 0..rows { part[base + r] += bias[r] }
+        }
+    }
+}
+
+/// Splits `[n_patches, 3 * dim]` QKV into head-major `[heads, n_patches, head_dim]` Q, K, V
+/// and applies 2D axial RoPE to Q and K.
+@overflow(wrap)
+priv fn split_qkv_rope(
+    mut q_h: [f32],
+    mut k_h: [f32],
+    mut v_h: [f32],
+    qkv: [f32],
+    turns: [f32],
+    n_patches: u64,
+    heads: u64,
+    head_dim: u64,
+) needs { std.tasks.Tasks }
+  requires q_h.len() == heads * n_patches * head_dim
+      && k_h.len() == heads * n_patches * head_dim
+      && v_h.len() == heads * n_patches * head_dim
+      && qkv.len() == n_patches * 3 * heads * head_dim
+      && turns.len() == n_patches * head_dim
+{
+    let dim = heads * head_dim
+    let stride = 3 * dim
+    let head_stride = n_patches * head_dim
+    std.tasks.par_for_chunks_mut(mut q_h, head_stride) { h, mut part =>
+        for p in 0..n_patches {
+            let src_at = p * stride + h * head_dim
+            let _ = std.slice.copy_from(mut part[p * head_dim..(p + 1) * head_dim], qkv[src_at..src_at + head_dim])
+            rotate(mut part[p * head_dim..(p + 1) * head_dim], turns[p * head_dim..(p + 1) * head_dim])
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut k_h, head_stride) { h, mut part =>
+        for p in 0..n_patches {
+            let src_at = p * stride + dim + h * head_dim
+            let _ = std.slice.copy_from(mut part[p * head_dim..(p + 1) * head_dim], qkv[src_at..src_at + head_dim])
+            rotate(mut part[p * head_dim..(p + 1) * head_dim], turns[p * head_dim..(p + 1) * head_dim])
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut v_h, head_stride) { h, mut part =>
+        for p in 0..n_patches {
+            let src_at = p * stride + 2 * dim + h * head_dim
+            let _ = std.slice.copy_from(mut part[p * head_dim..(p + 1) * head_dim], qkv[src_at..src_at + head_dim])
+        }
+    }
+}
+
+/// Bidirectional multi-head attention across all `n_patches`, writing `[n_patches, heads * head_dim]`.
+@overflow(wrap)
+priv fn full_attention(
+    mut out: [f32],
+    q_h: [f32],
+    k_h: [f32],
+    v_h: [f32],
+    n_patches: u64,
+    heads: u64,
+    head_dim: u64,
+) needs { std.tasks.Tasks }
+  requires n_patches > 0 && head_dim % 8 == 0
+      && out.len() == n_patches * heads * head_dim
+      && q_h.len() == heads * n_patches * head_dim
+      && k_h.len() == heads * n_patches * head_dim
+      && v_h.len() == heads * n_patches * head_dim
+{
+    let dim = heads * head_dim
+    let head_stride = n_patches * head_dim
+    let scale = (1.0 / std.f64.sqrt(head_dim.to_f64())).to_f32()
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let per = std.num.max((n_patches + workers * 4 - 1) / (workers * 4), 1)
+    std.tasks.par_for_chunks_mut(mut out, per * dim) { c, mut part =>
+        let count = part.len() / dim
+        let p_base = c * per
+        let scores = Vec.filled(n_patches, 0.0f32)
+        for i in 0..count {
+            let p = p_base + i
+            for h in 0..heads {
+                let h_off = h * head_stride
+                let q_vec = q_h[h_off + p * head_dim..h_off + (p + 1) * head_dim]
+                for j in 0..n_patches {
+                    scores[j] = qwen35.delta.product(q_vec, k_h[h_off + j * head_dim..h_off + (j + 1) * head_dim]) * scale
+                }
+                let max_s = scores[0]
+                for j in 1..n_patches {
+                    if scores[j] > max_s { max_s = scores[j] }
+                }
+                let sum: f64 = 0.0
+                for j in 0..n_patches {
+                    let e = std.f64.exp((scores[j] - max_s).to_f64())
+                    scores[j] = e.to_f32()
+                    sum += e
+                }
+                let inv = (1.0 / sum).to_f32()
+                let out_at = i * dim + h * head_dim
+                std.slice.fill(mut part[out_at..out_at + head_dim], 0.0)
+                for j in 0..n_patches {
+                    axpy(mut part[out_at..out_at + head_dim], v_h[h_off + j * head_dim..h_off + (j + 1) * head_dim], scores[j] * inv)
+                }
+            }
+        }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn axpy(mut acc: [f32], v: [f32], w: f32) requires acc.len() == v.len() && acc.len() % 8 == 0 {
+    let wv = std.simd.f32x8.splat(w)
+    let i: u64 = 0
+    while i < acc.len() {
+        let cur = std.simd.f32x8.load_slice(acc, i)
+        let val = std.simd.f32x8.load_slice(v, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(val, wv, cur), mut acc, i)
+        i += 8
+    }
+}
+
+@overflow(wrap)
+priv fn layer_norm(mut out: [f32], x: [f32], w: [f32], b: [f32])
+    requires out.len() == x.len() && x.len() == w.len() && x.len() == b.len() && x.len() > 0
+{
+    let n = x.len()
+    let mean: f64 = 0.0
+    for i in 0..n { mean += x[i].to_f64() }
+    mean = mean / n.to_f64()
+    let var: f64 = 0.0
+    for i in 0..n {
+        let d = x[i].to_f64() - mean
+        var += d * d
+    }
+    let inv = 1.0 / std.f64.sqrt(var / n.to_f64() + NORM_EPS)
+    for i in 0..n {
+        out[i] = ((x[i].to_f64() - mean) * inv * w[i].to_f64() + b[i].to_f64()).to_f32()
+    }
+}
+
+priv fn layer_norm_batch(mut out: [f32], x: [f32], w: [f32], b: [f32], n: u64)
+    needs { std.tasks.Tasks }
+    requires out.len() == n * w.len() && x.len() == n * w.len() && b.len() == w.len()
+{
+    if n == 0 { return }
+    let dim = w.len()
+    let per = if n < 16 { n } else { (n + 7) / 8 }
+    std.tasks.par_for_chunks_mut(mut out, per * dim) { c, mut part =>
+        let count = part.len() / dim
+        let base = c * per
+        for i in 0..count {
+            let p = base + i
+            layer_norm(mut part[i * dim..(i + 1) * dim], x[p * dim..(p + 1) * dim], w, b)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn add_inplace(mut x: [f32], y: [f32]) requires x.len() == y.len() {
+    for i in 0..x.len() { x[i] += y[i] }
+}
+
+priv fn safe_tanh(z: f64) -> f64 {
+    if z >= 0.0 {
+        let e = std.f64.exp(-2.0 * z)
+        (1.0 - e) / (1.0 + e)
+    } else {
+        let e = std.f64.exp(2.0 * z)
+        (e - 1.0) / (e + 1.0)
+    }
+}
+
+priv fn gelu_tanh(x: f32) -> f32 {
+    let xd = x.to_f64()
+    let inner = 0.7978845608028654 * (xd + 0.044715 * xd * xd * xd)
+    (0.5 * xd * (1.0 + safe_tanh(inner))).to_f32()
+}
+
+/// Abramowitz & Stegun 7.1.26 approximation to `erf(z)` (max error < 1.5e-7).
+priv fn erf_f64(z: f64) -> f64 {
+    let ax = z.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    let res = 1.0 - poly * std.f64.exp(-(ax * ax))
+    if z < 0.0 { -res } else { res }
+}
+
+priv fn gelu_erf(x: f32) -> f32 {
+    let xd = x.to_f64()
+    (0.5 * xd * (1.0 + erf_f64(xd * 0.7071067811865475))).to_f32()
+}
+
+priv fn apply_gelu_tanh(mut x: [f32]) needs { std.tasks.Tasks } {
+    let n = x.len()
+    if n == 0 { return }
+    let chunk = if n < 4096 { n } else { (n + 15) / 16 }
+    std.tasks.par_for_chunks_mut(mut x, chunk) { _, mut part =>
+        for i in 0..part.len() { part[i] = gelu_tanh(part[i]) }
+    }
+}
+
+priv fn apply_gelu_erf(mut x: [f32]) needs { std.tasks.Tasks } {
+    let n = x.len()
+    if n == 0 { return }
+    let chunk = if n < 4096 { n } else { (n + 15) / 16 }
+    std.tasks.par_for_chunks_mut(mut x, chunk) { _, mut part =>
+        for i in 0..part.len() { part[i] = gelu_erf(part[i]) }
+    }
+}
+
+// --- Tests -------------------------------------------------------------------------------------
+
+priv fn near(a: f32, b: f64, tol: f64) -> bool { (a.to_f64() - b).abs() <= tol }
+
+test "gelu_tanh matches pytorch tanh approximation" {
+    assert gelu_tanh(0.0) == 0.0
+    assert near(gelu_tanh(1.0), 0.8411919906, 1.0e-5)
+    assert near(gelu_tanh(-1.0), -0.1588080094, 1.0e-5)
+    assert near(gelu_tanh(2.0), 1.9545976941, 1.0e-5)
+    assert near(gelu_tanh(-2.0), -0.0454023059, 1.0e-5)
+    assert near(gelu_tanh(50.0), 50.0, 1.0e-4)
+    assert near(gelu_tanh(-50.0), 0.0, 1.0e-6)
+}
+
+test "gelu_erf matches exact erf gelu" {
+    assert gelu_erf(0.0) == 0.0
+    assert near(gelu_erf(1.0), 0.8413447461, 1.0e-5)
+    assert near(gelu_erf(-1.0), -0.1586552539, 1.0e-5)
+    assert near(gelu_erf(2.0), 1.9544997361, 1.0e-5)
+    assert near(gelu_erf(-2.0), -0.0455002639, 1.0e-5)
+    assert near(gelu_erf(50.0), 50.0, 1.0e-4)
+    assert near(gelu_erf(-50.0), 0.0, 1.0e-6)
+}
+
+test "layer_norm normalizes mean and variance with scale and bias" {
+    let x: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let w: [f32; 4] = [2.0, 1.0, 0.5, 1.0]
+    let b: [f32; 4] = [0.1, -0.2, 0.3, 0.0]
+    let out: [f32; 4] = [0.0; 4]
+    layer_norm(mut out, x, w, b)
+    let inv = 1.0 / std.f64.sqrt(1.25 + NORM_EPS)
+    assert near(out[0], -1.5 * inv * 2.0 + 0.1, 1.0e-5)
+    assert near(out[1], -0.5 * inv * 1.0 - 0.2, 1.0e-5)
+    assert near(out[2], 0.5 * inv * 0.5 + 0.3, 1.0e-5)
+    assert near(out[3], 1.5 * inv * 1.0, 1.0e-5)
+}
+
+test "patchify orders patches by (by, bx, my, mx) and pixels by (c, t, py, px)" {
+    let cfg = VisionConfig {
+        depth: 1
+        dim: 32
+        hidden: 64
+        out_dim: 32
+        heads: 4
+        head_dim: 8
+        patch_size: 16
+        temporal_patch_size: 2
+        spatial_merge_size: 2
+        in_channels: 3
+        num_pos_embeds: 16
+        grid_side: 4
+        vision_start_id: 248053
+        vision_end_id: 248054
+        image_token_id: 248056
+    }
+    let (width, height): (u64, u64) = (64, 32)
+    let rgb = Vec.zeroed_u8(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            let base = (y * width + x) * 3
+            rgb[base] = (x % 256).to_u8()
+            rgb[base + 1] = (y % 256).to_u8()
+            rgb[base + 2] = ((x + y) % 256).to_u8()
+        }
+    }
+    let patches = patchify(rgb, width, height, cfg)
+    let patch_in = cfg.patch_in()
+    assert patches.len() == 8 * patch_in
+    // Expected (row, col) for each patch index in (by=0..1, bx=0..2, my=0..2, mx=0..2)
+    let coords: [(u64, u64); 8] = [(0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3), (1, 2), (1, 3)]
+    for p in 0..8u64 {
+        let (row, col) = coords[p]
+        let (y0, x0) = (row * 16, col * 16)
+        let (py, px) = (3u64, 5u64)
+        let (y, x) = (y0 + py, x0 + px)
+        let want_r = (x.to_f32() / 255.0 - 0.5) / 0.5
+        let want_g = (y.to_f32() / 255.0 - 0.5) / 0.5
+        let want_b = ((x + y).to_f32() / 255.0 - 0.5) / 0.5
+        let base = p * patch_in
+        for t in 0..2u64 {
+            assert near(patches[base + ((0 * 2 + t) * 16 + py) * 16 + px], want_r.to_f64(), 1.0e-6)
+            assert near(patches[base + ((1 * 2 + t) * 16 + py) * 16 + px], want_g.to_f64(), 1.0e-6)
+            assert near(patches[base + ((2 * 2 + t) * 16 + py) * 16 + px], want_b.to_f64(), 1.0e-6)
+        }
+    }
+}
+
+test "bilinear pos_embed interpolation aligns corners and interpolates interior" {
+    let (grid_side, dim): (u64, u64) = (4, 2)
+    let pos = Vec.filled(grid_side * grid_side * dim, 0.0f32)
+    for h in 0..grid_side {
+        for w in 0..grid_side {
+            pos[(h * grid_side + w) * dim] = h.to_f32()
+            pos[(h * grid_side + w) * dim + 1] = w.to_f32()
+        }
+    }
+    // 6x4 patch grid -> 3x2 merged blocks -> 24 patches in (by, bx, my, mx) order
+    let (grid_h, grid_w, merge): (u64, u64, u64) = (6, 4, 2)
+    let hidden = Vec.filled(grid_h * grid_w * dim, 0.0f32)
+    add_pos_embed(mut hidden, pos, grid_h, grid_w, grid_side, merge, dim)
+    let p: u64 = 0
+    for by in 0..grid_h / merge {
+        for bx in 0..grid_w / merge {
+            for my in 0..merge {
+                for mx in 0..merge {
+                    let row = by * merge + my
+                    let col = bx * merge + mx
+                    let want_h = row.to_f64() * 3.0 / 5.0
+                    let want_w = col.to_f64() * 3.0 / 3.0
+                    assert near(hidden[p * dim], want_h, 1.0e-5)
+                    assert near(hidden[p * dim + 1], want_w, 1.0e-5)
+                    p += 1
+                }
+            }
+        }
+    }
+}
+
+test "2D axial RoPE preserves norm and rotates row and col quarters" {
+    let turns = build_rope(2, 2, 2, 64)
+    assert turns.len() == 4 * 64
+    // Patch 0 is (row=0, col=0): cos == 1, sin == 0 everywhere
+    for i in 0..32u64 {
+        assert near(turns[i], 1.0, 1.0e-6)
+        assert near(turns[32 + i], 0.0, 1.0e-6)
+    }
+    // Patch 3 is (row=1, col=1): quarter 0 uses row=1, quarter 1 uses col=1, k=0 has inv_freq=1.0
+    let base: u64 = 3 * 64
+    let (s1, c1) = std.f64.sin_cos(1.0)
+    assert near(turns[base], c1, 1.0e-6)
+    assert near(turns[base + 16], c1, 1.0e-6)
+    assert near(turns[base + 32], s1, 1.0e-6)
+    assert near(turns[base + 48], s1, 1.0e-6)
+
+    let v: Vec<f32> = Vec.from_fn(64) { i => (i.to_f32() - 31.5) * 0.1 }
+    let before: f64 = 0.0
+    for x in v { before += x.to_f64() * x.to_f64() }
+    rotate(mut v, turns[base..base + 64])
+    let after: f64 = 0.0
+    for x in v { after += x.to_f64() * x.to_f64() }
+    assert (before - after).abs() < 1.0e-4
+}
+
+test "VisionConfig.parse handles vision_config present and absent" {
+    let absent = VisionConfig.parse(std.bytes.of_str(r#"{"text_config": {"hidden_size": 1024}}"#))?
+    assert absent.is_none()
+
+    let sample = std.bytes.of_str(r#"{"image_token_id": 248056, "vision_start_token_id": 248053, "vision_end_token_id": 248054, "vision_config": {"depth": 12, "hidden_act": "gelu_pytorch_tanh", "hidden_size": 768, "in_channels": 3, "intermediate_size": 3072, "num_heads": 12, "num_position_embeddings": 2304, "out_hidden_size": 1024, "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 2}}"#)
+    let parsed = VisionConfig.parse(sample)?
+    assert parsed.is_some()
+    if parsed is .Some(vc) {
+        assert vc.depth == 12
+        assert vc.dim == 768
+        assert vc.hidden == 3072
+        assert vc.out_dim == 1024
+        assert vc.heads == 12
+        assert vc.head_dim == 64
+        assert vc.patch_size == 16
+        assert vc.temporal_patch_size == 2
+        assert vc.spatial_merge_size == 2
+        assert vc.in_channels == 3
+        assert vc.num_pos_embeds == 2304
+        assert vc.grid_side == 48
+        assert vc.vision_start_id == 248053
+        assert vc.vision_end_id == 248054
+        assert vc.image_token_id == 248056
+        let (er, ec) = extent(vc)
+        assert er == 3072 && ec == 3072
+        let sz_q8 = sizes_of(vc, .Q8_0)
+        let sz_bf16 = sizes_of(vc, .BF16)
+        assert sz_q8 > 0 && sz_q8 % 128 == 0
+        assert sz_bf16 > sz_q8 && sz_bf16 % 128 == 0
+    }
+}

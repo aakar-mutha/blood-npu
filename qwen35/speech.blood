@@ -39,6 +39,16 @@ pub fn Generator.start(mut g: Generator, mut s: qwen35.model.State, m: qwen35.mo
     g.guess = .None
 }
 
+/// Takes in a multimodal prompt with optional image embeddings after whatever the state holds.
+pub fn Generator.start_vision(mut g: Generator, mut s: qwen35.model.State, m: qwen35.model.Model, tokens: [u32], img: Option<qwen35.model.ImageSpan>, img_embeds: [f32])
+    needs { qwen35.model.LinearBackend, std.tasks.Tasks } fails { qwen35.model.Error, qwen35.model.BackendError }
+    requires tokens.len() > 0
+{
+    qwen35.model.forward_multimodal(mut s, m, tokens, img, img_embeds, false)?
+    g.owed = .None
+    g.guess = .None
+}
+
 /// The next token, or none if the context is full. The state doesn't take it in before the next call, so whoever stops
 /// after this one leaves it out; [[Generator.stop]] then says how the state stands.
 pub fn Generator.next(mut g: Generator, mut s: qwen35.model.State, m: qwen35.model.Model) -> Option<u32> needs { qwen35.model.LinearBackend, std.tasks.Tasks } fails { qwen35.model.Error, qwen35.model.BackendError } {
