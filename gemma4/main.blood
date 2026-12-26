@@ -24,7 +24,9 @@ enables --vision.
 default, 280, is also the most.
 --chat answers one line of stdin at a time (or /file PATH for a message from a file, or /image W H RGB|PROMPT with
 --vision) and keeps the conversation in memory. /ingest W H RGB|META and /ingest_text META take in a screen or a note
-without answering. /status tells how full the memory is, /reset forgets it, /quit leaves.
+without answering. /system PATH starts the conversation over with a system message, which may declare tools. The model
+calls one with <|tool_call>call:NAME{...}<tool_call|>, and /tool_response W H RGB|RESPONSE, with an image, or
+/tool_response_text RESPONSE hands it the file with what the tool gave, response:NAME{...}, and has it go on. /status tells how full the memory is, /reset forgets it, /quit leaves.
 --score prints the five likeliest tokens after TEXT, taken as it is (or formatted with the image when --image is given),
 with their logits and probabilities.
 --backend tri reads prompts on the Hexagon NPU's matrix unit. All layers lie in memory that the NPU and the CPU share.
@@ -469,6 +471,8 @@ struct Reply {
     count: u64 = 0
     /// Whether the model stopped by itself.
     ended: bool = false
+    /// The token it stopped at, which the state hasn't taken in.
+    stop_id: Option<u32> = .None
     /// The last token, if it is text that the state hasn't taken in.
     owed: Option<u32> = .None
     prefill_ns: u64 = 0
@@ -478,6 +482,13 @@ struct Reply {
 
 /// Tokens per second after the first, which comes from the prompt's pass.
 priv fn Reply.speed(r: Reply) -> f64 { if r.count < 2 { 0.0 } else { (r.count - 1).to_f64() / seconds(r.decode_ns) } }
+
+/// Why the reply is over, to go with its speed, if not because the model had said it all.
+priv fn Reply.ending(r: Reply, k: gemma4.tokenizer.Tokenizer) -> str {
+    if !r.ended { return ", cut short" }
+    if r.stop_id is .Some(id) { if k.is_tool_stop(id) { return ", waiting for a tool" } }
+    ""
+}
 
 /// Takes in `tokens` and streams what the model says to them.
 priv fn answer(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, k: gemma4.tokenizer.Tokenizer, tokens: [u32], most: u64) -> Reply
@@ -511,9 +522,10 @@ priv fn answer_vision(
         if r.count == 1 { r.first_ns = std.perf.now_ns() - began }
         if k.is_stop(id) {
             r.ended = true
+            r.stop_id = .Some(id)
             break
         }
-        if !k.is_control(id) { out.write(k.bytes(id))? }
+        if !k.is_control(id) || k.is_visible_control(id) { out.write(k.bytes(id))? }
         // The last token drawn is not taken in: the next turn does that.
         if r.count == most {
             r.owed = .Some(id)
@@ -647,7 +659,7 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
     let owed: Option<u32> = .None
     let needs_close: bool = false
     let lines = std.io.StdinLineReader.new(std.io.Options {})
-    note("one message per line, /file PATH, /image W H RGB|PROMPT, /ingest W H RGB|META, /ingest_text META, /status, /reset, or /quit")
+    note("one message per line, /file PATH, /image W H RGB|PROMPT, /ingest W H RGB|META, /ingest_text META, /system PATH, /tool_response W H RGB|RESPONSE, /tool_response_text RESPONSE, /status, /reset, or /quit")
     loop {
         std.sys.Stdio.write_err_bytes("> ")?
         let next = lines.next_line() catch {
@@ -763,6 +775,117 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
             note("[ingest_text ${tokens.len()} tok in ${millis(pns)} ms; ${s.pos}/${s.context}]")
             continue
         }
+        if text.starts_with("/system ") {
+            // The conversation is forgotten only once there is something to put in its place.
+            let raw = std.sys.Fs.read_regular_bounded(text[8..].trim(), 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read the system message: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            s.clear()
+            owed = .None
+            needs_close = false
+            let tokens: Vec<u32> = []
+            k.system_turn(mut tokens, std.text.from_utf8_lossy(raw), o.think)
+            if tokens.len() + 64 >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /system: ${tokens.len()} + 64 >= ${s.room()} left")
+                continue
+            }
+            let pbegan = std.perf.now_ns()
+            gemma4.model.forward(mut s, m, tokens, .None, [], false)?
+            let pns = std.perf.now_ns() - pbegan
+            say("OK pos=${s.pos} ctx=${s.context}")?
+            note("[system ${tokens.len()} tok in ${millis(pns)} ms; ${s.pos}/${s.context}]")
+            continue
+        }
+        if text.starts_with("/tool_response ") {
+            let .Some(v) = vm else {
+                say("ERR no_vision")?
+                note("vision not loaded; restart with --vision")
+                continue
+            }
+            if !needs_close {
+                say("ERR no_call")?
+                note("there is no reply for a tool's response to go on with")
+                continue
+            }
+            let (w, h, rgb_path, resp_path) = parse_image_cmd(text[15..]) catch {
+                BadImage { why } => {
+                    say("ERR bad_image")?
+                    note(why)
+                    continue
+                }
+            }
+            let rgb = load_rgb(rgb_path, w, h) catch {
+                BadImage { why } => {
+                    say("ERR bad_image")?
+                    note(why)
+                    continue
+                }
+                std.sys.IoError { path, kind } => {
+                    say("ERR bad_image")?
+                    note("couldn't read the image: $path: $kind")
+                    continue
+                }
+            }
+            let raw_resp = std.sys.Fs.read_regular_bounded(resp_path, 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read the tool's response: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let vbegan = std.perf.now_ns()
+            let (n_img, img_embeds) = v.encode_budget(rgb, w, h, o.vision_tokens)?
+            let vns = std.perf.now_ns() - vbegan
+            let tokens: Vec<u32> = []
+            // A reply that was cut short still lacks its last token.
+            if owed is .Some(id) { tokens.push(id) }
+            let img_start = k.tool_response_vision(mut tokens, std.text.from_utf8_lossy(raw_resp), n_img, o.think)
+            if tokens.len() >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /tool_response: ${tokens.len()} >= ${s.room()} left")
+                continue
+            }
+            let cached = s.pos
+            let span = gemma4.model.ImageSpan { start: img_start, count: n_img }
+            let r = answer_vision(mut s, mut g, m, k, tokens, .Some(span), img_embeds, std.num.max(o.max_tokens, 1))?
+            owed = r.owed
+            needs_close = true
+            note("[vision ${w}x${h} -> $n_img tokens in ${millis(vns)} ms; ${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${r.ending(k)}; ${s.pos} of ${s.context}]")
+            continue
+        }
+        if text.starts_with("/tool_response_text ") {
+            if !needs_close {
+                say("ERR no_call")?
+                note("there is no reply for a tool's response to go on with")
+                continue
+            }
+            let raw_resp = std.sys.Fs.read_regular_bounded(text[20..].trim(), 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read the tool's response: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let tokens: Vec<u32> = []
+            if owed is .Some(id) { tokens.push(id) }
+            k.tool_response_text(mut tokens, std.text.from_utf8_lossy(raw_resp), o.think)
+            if tokens.len() >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /tool_response_text: ${tokens.len()} >= ${s.room()} left")
+                continue
+            }
+            let cached = s.pos
+            let r = answer(mut s, mut g, m, k, tokens, std.num.max(o.max_tokens, 1))?
+            owed = r.owed
+            needs_close = true
+            note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${r.ending(k)}; ${s.pos} of ${s.context}]")
+            continue
+        }
         if text.starts_with("/image ") {
             let .Some(v) = vm else {
                 note("vision not loaded; restart with --vision")
@@ -806,7 +929,7 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
             let r = answer_vision(mut s, mut g, m, k, tokens, .Some(span), img_embeds, std.num.max(o.max_tokens, 1))?
             owed = r.owed
             needs_close = true
-            note("[vision ${w}x${h} -> $n_img tokens in ${millis(vns)} ms; ${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${s.pos} of ${s.context}]")
+            note("[vision ${w}x${h} -> $n_img tokens in ${millis(vns)} ms; ${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${r.ending(k)}; ${s.pos} of ${s.context}]")
             continue
         }
         if text.starts_with("/file ") {
@@ -819,7 +942,7 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
             text = std.text.from_utf8_lossy(raw).trim().clone()
             if text.is_empty() { continue }
         } else if text.starts_with("/") {
-            note("unknown command; there are /status, /reset, /file PATH, /image W H RGB|PROMPT, /ingest W H RGB|META, /ingest_text META and /quit")
+            note("unknown command; there are /status, /reset, /file PATH, /image W H RGB|PROMPT, /ingest W H RGB|META, /ingest_text META, /system PATH, /tool_response W H RGB|RESPONSE, /tool_response_text RESPONSE and /quit")
             continue
         }
         let tokens: Vec<u32> = []
@@ -833,6 +956,6 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
         let r = answer(mut s, mut g, m, k, tokens, std.num.max(o.max_tokens, 1))?
         owed = r.owed
         needs_close = true
-        note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${if r.ended { "" } else { ", cut short" }}; ${s.pos} of ${s.context}]")
+        note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${r.ending(k)}; ${s.pos} of ${s.context}]")
     }
 }

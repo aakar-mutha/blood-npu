@@ -24,12 +24,20 @@ const STOPS: [str; 3] = ["<eos>", "<turn|>", "<|tool_response>"]
 
 // The ids the chat format is made of.
 const BOS: u32 = 2
+const CALL_OPEN: u32 = 48
+const CALL_CLOSE: u32 = 49
+const RESPONSE_OPEN: u32 = 50
+const RESPONSE_CLOSE: u32 = 51
+const QUOTE: u32 = 52
+const THINK: u32 = 98
 const CHANNEL_OPEN: u32 = 100
+const CHANNEL_CLOSE: u32 = 101
 const TURN_OPEN: u32 = 105
 const TURN_CLOSE: u32 = 106
 const NEWLINE: u32 = 107
 const USER: u32 = 2364
 const MODEL: u32 = 4368
+const SYSTEM: u32 = 9731
 const THOUGHT: u32 = 45518
 const IMAGE_OPEN: u32 = 255999
 const IMAGE: u32 = 258880
@@ -444,6 +452,15 @@ pub fn Tokenizer.is_control(k: Tokenizer, id: u32) -> bool {
     false
 }
 
+/// Whether a control token is part of the reply that a program reads: the marks of a tool call and its strings, and those
+/// of a thought.
+pub fn Tokenizer.is_visible_control(k: Tokenizer, id: u32) -> bool {
+    id == CALL_OPEN || id == CALL_CLOSE || id == QUOTE || id == CHANNEL_OPEN || id == CHANNEL_CLOSE
+}
+
+/// Whether the model stops here to be told what its tool calls gave. The token also starts the answer to them.
+pub fn Tokenizer.is_tool_stop(k: Tokenizer, id: u32) -> bool { id == RESPONSE_OPEN }
+
 /// Whether the model means to stop here.
 pub fn Tokenizer.is_stop(k: Tokenizer, id: u32) -> bool {
     for s in k.stops { if s == id { return true } }
@@ -614,11 +631,13 @@ priv fn open_model(mut out: Vec<u32>, think: bool) {
     out.push(TURN_OPEN)
     out.push(MODEL)
     out.push(NEWLINE)
-    if think {
-        out.push(CHANNEL_OPEN)
-        out.push(THOUGHT)
-        out.push(NEWLINE)
-    }
+    if think { open_thought(mut out) }
+}
+
+priv fn open_thought(mut out: Vec<u32>) {
+    out.push(CHANNEL_OPEN)
+    out.push(THOUGHT)
+    out.push(NEWLINE)
 }
 
 /// An image's place, returning the index in `out` of the first of its `n_img` soft tokens.
@@ -663,6 +682,45 @@ pub fn Tokenizer.ingest_text(k: Tokenizer, mut out: Vec<u32>, meta: str, first: 
     open_user(mut out, first, close_prev)
     k.encode(mut out, meta.trim(), false)
     close_user(mut out)
+}
+
+/// The system turn that starts a conversation. `body` may declare tools: control tokens written in it count.
+pub fn Tokenizer.system_turn(k: Tokenizer, mut out: Vec<u32>, body: str, think: bool) {
+    out.push(BOS)
+    out.push(TURN_OPEN)
+    out.push(SYSTEM)
+    out.push(NEWLINE)
+    if think {
+        out.push(THINK)
+        out.push(NEWLINE)
+    }
+    k.encode(mut out, body.trim(), true)
+    out.push(TURN_CLOSE)
+    out.push(NEWLINE)
+}
+
+/// What a tool gave, `response:name{...}`, after which the model goes on with the same turn. It starts with the token the
+/// model stopped at, which the state never took in. Control tokens written in `resp_body` count, so whoever writes it has
+/// to take them out of any text that isn't theirs.
+pub fn Tokenizer.tool_response_text(k: Tokenizer, mut out: Vec<u32>, resp_body: str, think: bool) {
+    push_response(k, mut out, resp_body)
+    if think { open_thought(mut out) }
+}
+
+/// Same as [[Tokenizer.tool_response_text]], with an image of `n_img` soft tokens before the response block (which keeps
+/// Gemma 4 continuing into the next `<|tool_call>` instead of prematurely stopping on `<turn|>`). Returns where the
+/// image tokens start in `out`.
+pub fn Tokenizer.tool_response_vision(k: Tokenizer, mut out: Vec<u32>, resp_body: str, n_img: u64, think: bool) -> u64 {
+    let start = push_image(mut out, n_img)
+    push_response(k, mut out, resp_body)
+    if think { open_thought(mut out) }
+    start
+}
+
+priv fn push_response(k: Tokenizer, mut out: Vec<u32>, resp_body: str) {
+    out.push(RESPONSE_OPEN)
+    k.encode(mut out, resp_body.trim(), true)
+    out.push(RESPONSE_CLOSE)
 }
 
 // --- Tests -------------------------------------------------------------------------------------
@@ -793,6 +851,46 @@ test "ingested events are closed user turns with no reply opened" {
     assert b == [106, 107, 105, 2364, 107, 255999, 258880, 258880, 258882, 259, 106, 107]
 }
 
+test "a system turn starts the conversation, and its control tokens count" {
+    let k = Tokenizer.parse(tiny_json())?
+    let a: Vec<u32> = []
+    k.system_turn(mut a, " hello<|\"|>o<|\"|>\n", false)
+    assert a == [2, 105, 9731, 107, 263, 259, 304, 259, 304, 106, 107]
+    let b: Vec<u32> = []
+    k.system_turn(mut b, "o", true)
+    assert b == [2, 105, 9731, 107, 98, 107, 259, 106, 107]
+}
+
+test "a tool's response goes on with the model's turn" {
+    let k = Tokenizer.parse(tiny_json())?
+    let a: Vec<u32> = []
+    k.tool_response_text(mut a, " o<|\"|>h<|\"|>\n", false)
+    assert a == [50, 259, 304, 256, 304, 51]
+    let b: Vec<u32> = []
+    k.tool_response_text(mut b, "o", true)
+    assert b == [50, 259, 51, 100, 45518, 107]
+}
+
+test "a tool's response may carry an image, and says where it starts" {
+    let k = Tokenizer.parse(tiny_json())?
+    // Tokens that are there already, such as one still owed, count towards the start.
+    let a: Vec<u32> = [259]
+    let start = k.tool_response_vision(mut a, " o ", 3, false)
+    assert start == 2
+    assert a == [259, 255999, 258880, 258880, 258880, 258882, 50, 259, 51]
+    let b: Vec<u32> = []
+    assert k.tool_response_vision(mut b, "o", 2, true) == 1
+    assert b == [255999, 258880, 258880, 258882, 50, 259, 51, 100, 45518, 107]
+}
+
+test "only the marks of calls, strings and thoughts are shown" {
+    let k = Tokenizer.parse(tiny_json())?
+    let shown: Vec<u32> = []
+    for id in 0..305u32 { if k.is_visible_control(id) { shown.push(id) } }
+    assert shown == [48, 49, 52, 100, 101]
+    assert !k.is_visible_control(258880) && k.is_tool_stop(50) && !k.is_tool_stop(106) && !k.is_tool_stop(1)
+}
+
 /// Where the real file may lie, seen from the directories the tests are run in. It isn't part of the repository.
 const REAL: [str; 3] = [
     "../../models/gemma-4-E2B-it-qat-mobile-transformers/tokenizer.json",
@@ -816,6 +914,21 @@ test "the real tokenizer gives the reference ids, where its file is at hand" {
             assert k.bytes(5279).eq(" capital")
             assert k.is_stop(1) && k.is_stop(106) && k.is_stop(50) && !k.is_stop(105)
             assert k.is_control(2) && k.is_control(258880) && !k.is_control(818)
+            // Tools.
+            assert k.all("<|tool><|\"|><tool|>", true) == [46, 52, 47]
+            assert k.all("<|tool_call><tool_call|><|tool_response><tool_response|><|think|><channel|>", true) == [48, 49, 50, 51, 98, 101]
+            assert k.all("system\n", false) == [9731, 107]
+            for id in [48u32, 49, 52, 100, 101] { assert k.is_control(id) && k.is_visible_control(id) && !k.is_stop(id) }
+            let whole = "<bos><|turn>system\n<|think|>\nUse tools.<|tool>declaration:click{description:<|\"|>Click it<|\"|>}<tool|><turn|>\n"
+            let system: Vec<u32> = []
+            k.system_turn(mut system, "Use tools.<|tool>declaration:click{description:<|\"|>Click it<|\"|>}<tool|>", true)
+            assert system == k.all(whole, true)
+            let response: Vec<u32> = []
+            k.tool_response_text(mut response, "response:click{result:<|\"|>Done<|\"|>}", true)
+            assert response == k.all("<|tool_response>response:click{result:<|\"|>Done<|\"|>}<tool_response|><|channel>thought\n", true)
+            let seen: Vec<u32> = []
+            assert k.tool_response_vision(mut seen, "response:click{result:<|\"|>Done<|\"|>}", 2, false) == 1
+            assert seen == k.all("<|image><|image|><|image|><image|><|tool_response>response:click{result:<|\"|>Done<|\"|>}<tool_response|>", true)
             break
         }
     }
