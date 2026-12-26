@@ -164,63 +164,6 @@ pub fn quantize_gemma_row(mut out: [u8], raw: [u8], cols: u64, bits: u64, scale:
     }
 }
 
-/// Parallel matrix-vector / small-batch product directly over native Gemma 2-bit packed weights (`[rows, cols / 4]`)
-/// and per-row `f32` scales (`[rows]`), avoiding 4x Q8_0 expansion on `lm_head` and layers 15..34 double-wide MLPs.
-@overflow(wrap)
-pub fn mul_gemma_i2(mut out: [f32], packed: [u8], scales: [f32], rows: u64, cols: u64, x: [f32], n: u64)
-    needs { std.tasks.Tasks }
-    requires cols % 4 == 0 && packed.len() == rows * (cols / 4) && scales.len() == rows && x.len() == n * cols && out.len() == n * rows
-{
-    let rb = cols / 4
-    // Pre-build a 256-entry LUT of 4 signed f32 weights per byte? Even faster: decode 4 values inline with f32x4 or loop.
-    // For n == 1 (the hot decode & lm_head path), parallelize directly across output rows!
-    if n == 1 {
-        let chunk_rows = std.num.max(rows / 64, 64)
-        std.tasks.par_for_chunks_mut(mut out, chunk_rows) { c, mut part =>
-            let r0 = c * chunk_rows
-            for ri in 0..part.len() {
-                let r = r0 + ri
-                let row = packed[r * rb..(r + 1) * rb]
-                let acc0: f32 = 0.0
-                let acc1: f32 = 0.0
-                let acc2: f32 = 0.0
-                let acc3: f32 = 0.0
-                for j in 0..rb {
-                    let b = row[j].to_i32()
-                    let k = 4 * j
-                    acc0 += ((b & 3) - 2).to_f32() * x[k]
-                    acc1 += (((b >> 2) & 3) - 2).to_f32() * x[k + 1]
-                    acc2 += (((b >> 4) & 3) - 2).to_f32() * x[k + 2]
-                    acc3 += (((b >> 6) & 3) - 2).to_f32() * x[k + 3]
-                }
-                part[ri] = (acc0 + acc1 + acc2 + acc3) * scales[r]
-            }
-        }
-        return
-    }
-    for t in 0..n {
-        let xt = x[t * cols..(t + 1) * cols]
-        let chunk_rows = std.num.max(rows / 64, 64)
-        std.tasks.par_for_chunks_mut(mut out[t * rows..(t + 1) * rows], chunk_rows) { c, mut part =>
-            let r0 = c * chunk_rows
-            for ri in 0..part.len() {
-                let r = r0 + ri
-                let row = packed[r * rb..(r + 1) * rb]
-                let acc: f32 = 0.0
-                for j in 0..rb {
-                    let b = row[j].to_i32()
-                    let k = 4 * j
-                    acc += ((b & 3) - 2).to_f32() * xt[k]
-                        + (((b >> 2) & 3) - 2).to_f32() * xt[k + 1]
-                        + (((b >> 4) & 3) - 2).to_f32() * xt[k + 2]
-                        + (((b >> 6) & 3) - 2).to_f32() * xt[k + 3]
-                }
-                part[ri] = acc * scales[r]
-            }
-        }
-    }
-}
-
 /// Rewrites a row of `BF16` as `Q8_0`. The scale takes the block's largest value to 127, and is rounded to `f16`
 /// before the values are divided by it, so that its rounding costs nothing.
 @overflow(wrap)
@@ -475,6 +418,125 @@ pub fn mul(mut out: [f32], w: Weight, x: [f32], n: u64, mut s: Scratch) needs { 
     }
 }
 
+// --- Packed weights ----------------------------------------------------------------------------
+//
+// Gemma 4's matrices of 2 bits per weight are multiplied as they lie in the file: four codes a byte, the lowest bits
+// first, each 2 more than the weight. 16 bytes of a row hold 64 codes, which shifts of 0, 2, 4 and 6 split into four planes:
+// plane `k` has codes `k`, `k + 4`, `k + 8` and so on. The activations are laid out the same way beforehand, so that a
+// plane costs a shift, a mask and an `SDOT`.
+
+/// Values that 16 bytes of 2-bit codes stand for.
+const SPREAD: u64 = 64
+
+/// A vector as 8-bit codes, for [[mul_gemma_i2]]. Of every 64 values, `q` has the four planes one after another. Lane
+/// `l` of a product adds up values `16 l..16 l + 16`, whose codes' sum, times -2, is `bias[4 i + l]`: that undoes the 2
+/// in the weights' codes. Their scale is `scale[4 i + l]`.
+struct Planes {
+    q: Vec<u8>
+    bias: Vec<i32>
+    scale: Vec<f32>
+}
+
+/// With a `step`, `x` must be rounded to it already, as [[srq_inplace]] does, and the codes are exact. With 0, every 32
+/// values get a scale of their own.
+@overflow(wrap)
+priv fn Planes.of(x: [f32], step: f32) -> Planes requires x.len() % BLOCK == 0 {
+    let sets = (x.len() + SPREAD - 1) / SPREAD
+    let p = Planes { q: Vec.zeroed_u8(sets * SPREAD), bias: Vec.filled(sets * 4, 0), scale: Vec.filled(sets * 4, 0.0) }
+    let (codes, turned): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    for b in 0..x.len() / BLOCK {
+        let src = x[b * BLOCK..(b + 1) * BLOCK]
+        let (scale, inv) = if step > 0.0 { (step, 1.0 / step) } else {
+            let peak = peak_abs(src)
+            if peak > 1.0e-30 { (peak / 127.0, 127.0 / peak) } else { (0.0f32, 0.0f32) }
+        }
+        round_all(mut codes, src, inv)
+        let (at, lane) = (b / 2 * SPREAD + b % 2 * 8, 2 * b)
+        for i in 0..8u64 {
+            turned[i] = codes[4 * i]
+            turned[8 + i] = codes[4 * i + 1]
+            turned[16 + i] = codes[4 * i + 2]
+            turned[24 + i] = codes[4 * i + 3]
+        }
+        for k in 0..4u64 { std.bytes.store_u64_le_slice(mut p.q, at + 16 * k, std.bytes.load_u64_le(turned, 8 * k)) }
+        for l in 0..2u64 {
+            p.bias[lane + l] = std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(std.simd.i32x4.splat(0), std.simd.i8x16.load(codes, 16 * l), std.simd.i8x16.splat(-2)))
+            p.scale[lane + l] = scale
+        }
+    }
+    p
+}
+
+/// Adds 64 weights' products. `x0..x3` are the activations' planes.
+@inline(always) @overflow(wrap)
+priv fn meet_i2(acc: simd<f32, 4>, w: simd<i8, 16>, x0: simd<i8, 16>, x1: simd<i8, 16>, x2: simd<i8, 16>, x3: simd<i8, 16>, bias: simd<i32, 4>, by: simd<f32, 4>) -> simd<f32, 4> {
+    let low = std.simd.i8x16.splat(3)
+    let s = std.simd.i8x16.sdot(bias, w & low, x0)
+    s = std.simd.i8x16.sdot(s, (w >> 2) & low, x1)
+    s = std.simd.i8x16.sdot(s, (w >> 4) & low, x2)
+    s = std.simd.i8x16.sdot(s, (w >> 6) & low, x3)
+    std.simd.f32x4.fma(s.to_f32(), by, acc)
+}
+
+/// The 8 bytes at the end of a row whose length isn't a multiple of 16, and zeros.
+priv fn last_half(row: [u8]) -> simd<i8, 16> requires row.len() >= 8 {
+    let all: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_from(mut all[0..8], row[row.len() - 8..])
+    std.simd.i8x16.load(all, 0)
+}
+
+/// Four rows of 2-bit codes, all of one length, against a vector. The weights' scales are still to come.
+@overflow(wrap)
+priv fn four_rows_i2(r0: [u8], r1: [u8], r2: [u8], r3: [u8], p: Planes) -> [f32; 4]
+    requires r0.len() % 8 == 0 && r1.len() == r0.len() && r2.len() == r0.len() && r3.len() == r0.len() && p.q.len() >= 4 * r0.len() && p.bias.len() * 16 == p.q.len() && p.scale.len() == p.bias.len()
+{
+    let (q, bias, scale) = (p.q.view_of(), p.bias.view_of(), p.scale.view_of())
+    let zero = std.simd.f32x4.splat(0.0)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let whole = r0.len() / 16
+    for i in 0..(r0.len() + 15) / 16 {
+        let at = i * SPREAD
+        let (x0, x1, x2, x3) = (std.simd.i8x16.load(q, at), std.simd.i8x16.load(q, at + 16), std.simd.i8x16.load(q, at + 32), std.simd.i8x16.load(q, at + 48))
+        let (off, by) = (std.simd.i32x4.load_slice(bias, 4 * i), std.simd.f32x4.load_slice(scale, 4 * i))
+        let (w0, w1, w2, w3) = if i < whole {
+            (std.simd.i8x16.load(r0, 16 * i), std.simd.i8x16.load(r1, 16 * i), std.simd.i8x16.load(r2, 16 * i), std.simd.i8x16.load(r3, 16 * i))
+        } else { (last_half(r0), last_half(r1), last_half(r2), last_half(r3)) }
+        s0 = meet_i2(s0, w0, x0, x1, x2, x3, off, by)
+        s1 = meet_i2(s1, w1, x0, x1, x2, x3, off, by)
+        s2 = meet_i2(s2, w2, x0, x1, x2, x3, off, by)
+        s3 = meet_i2(s3, w3, x0, x1, x2, x3, off, by)
+    }
+    [sum4(s0), sum4(s1), sum4(s2), sum4(s3)]
+}
+
+/// Multiplies a matrix of 2-bit codes, `[rows, cols / 4]`, with a scale for each row, by the `n` vectors in `x`, on the
+/// task pool. The outputs are `[n, rows]`. `step` is what `x` was rounded to by [[srq_inplace]], and then the integer
+/// products are exact. With 0, `x` is rounded here, to 8 bits with a scale for every 32 values. The outputs are rounded to
+/// `out_step`, unless that is 0.
+@overflow(wrap)
+pub fn mul_gemma_i2(mut out: [f32], packed: [u8], scales: [f32], rows: u64, cols: u64, x: [f32], n: u64, step: f32, out_step: f32)
+    needs { std.tasks.Tasks }
+    requires cols % BLOCK == 0 && packed.len() == rows * (cols / 4) && scales.len() == rows && x.len() == n * cols && out.len() == n * rows
+{
+    let each = cols / 4
+    let chunk = if packed.len() < PAR_MIN { rows } else { std.num.max(rows / (std.tasks.Tasks.width() * PAR_SPLIT) / 4, 1) * 4 }
+    for t in 0..n {
+        let p = Planes.of(x[t * cols..(t + 1) * cols], step)
+        std.tasks.par_for_chunks_mut(mut out[t * rows..(t + 1) * rows], chunk) { c, mut part =>
+            let (first, end) = (c * chunk, c * chunk + part.len())
+            let r = first
+            while r < end {
+                // The last row stands in for those that a short set lacks.
+                let (b, c, d) = (std.num.min(r + 1, end - 1), std.num.min(r + 2, end - 1), std.num.min(r + 3, end - 1))
+                let some = four_rows_i2(packed[r * each..(r + 1) * each], packed[b * each..(b + 1) * each], packed[c * each..(c + 1) * each], packed[d * each..(d + 1) * each], p)
+                for i in 0..std.num.min(end - r, 4) { part[r - first + i] = some[i] * scales[r + i] }
+                r += 4
+            }
+            srq_inplace(mut part, out_step)
+        }
+    }
+}
+
 // --- Checks ------------------------------------------------------------------------------------
 
 /// Row `r` in `f64`, element by element from the format's definition.
@@ -605,4 +667,45 @@ test "blocks of zeros and tiny values quantize to zero" {
     std.bytes.store_u16_le_slice(mut brain, 64, 1)
     let q = quantize_all(brain, 1)
     for b in q { assert b == 0 }
+}
+
+/// The root-mean-square error of [[mul_gemma_i2]] on random codes, relative to the products in `f64`.
+priv fn error_i2(mut seed: u64, rows: u64, cols: u64, n: u64, step: f32) -> f64 needs { std.tasks.Tasks } {
+    let codes: Vec<u8> = Vec.with_capacity_u8(rows * cols / 4)
+    for _ in 0..rows * cols / 4 { codes.push((next_u64(mut seed) >> 32).to_u8()) }
+    let scales = [(v.abs() + 0.1) * 0.05 for v in random_floats(mut seed, rows, 1.0)]
+    let x = random_floats(mut seed, n * cols, 3.0)
+    // The ends of the range.
+    x[0] = -1000.0
+    x[1] = 1000.0
+    if step > 0.0 { srq_inplace(mut x, step) } else { srq_inplace(mut x[0..2], 0.02) }
+    let out: Vec<f32> = Vec.filled(n * rows, 0.0)
+    mul_gemma_i2(mut out, codes, scales, rows, cols, x, n, step, 0.0)
+    let (off, size) = (0.0f64, 0.0f64)
+    for t in 0..n {
+        for r in 0..rows {
+            let want: f64 = 0.0
+            for i in 0..cols {
+                let code = (codes[r * (cols / 4) + i / 4] >> (2 * (i % 4)).to_u8()) & 3
+                want += (code.to_f64() - 2.0) * x[t * cols + i].to_f64()
+            }
+            want *= scales[r].to_f64()
+            let got = out[t * rows + r].to_f64()
+            off += (got - want) * (got - want)
+            size += want * want
+        }
+    }
+    std.f64.sqrt(off / size)
+}
+
+test "products with 2-bit weights match their definition" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 29
+        // Fewer rows than a set, rows that end in half a load, and the model's own widths.
+        for (rows, cols, n) in [(1u64, 32u64, 1u64), (3, 96, 2), (7, 64, 1), (1027, 1536, 2), (103, 12288, 1)] {
+            // Rounded activations lose nothing but the last bits of a float. The others have 8 bits.
+            assert error_i2(mut seed, rows, cols, n, 0.0234) < 1.0e-6
+            assert error_i2(mut seed, rows, cols, n, 0.0) < 0.01
+        }
+    }
 }

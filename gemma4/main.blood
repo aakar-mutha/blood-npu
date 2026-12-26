@@ -6,11 +6,11 @@
 namespace gemma4
 
 const USAGE: str = "usage: gemma4.exe --model DIR --prompt TEXT [--prompt-file FILE] [--max-tokens N] [--raw] [--no-think]
-                  [--vision] [--image PATH --image-size WxH]
+                  [--vision] [--image PATH --image-size WxH] [--vision-tokens N]
                   [--backend cpu|tri] [--ctx N] [--kv-quant f16|q8] [--q8 | --bf16]
                   [--temp T] [--top-p P] [--top-k K] [--seed N] [--dsp-dir DIR]
        gemma4.exe --model DIR --chat [the options above, but no --prompt or --raw]
-       gemma4.exe --model DIR --score TEXT [--no-think] [--image PATH --image-size WxH] [--backend cpu|tri] [--q8 | --bf16]
+       gemma4.exe --model DIR --score TEXT [--no-think] [--image PATH --image-size WxH] [--vision-tokens N] [--backend cpu|tri] [--q8 | --bf16]
        gemma4.exe --help
 
 DIR holds Gemma 4 E2B's config.json, tokenizer.json and model.safetensors. With --vision or --image, the vision
@@ -20,6 +20,8 @@ encoder is loaded too.
 chat format. The model may think before it answers unless --no-think is given.
 --image PATH --image-size WxH passes a raw RGB24 image (W and H from 16 to 4096) along with --prompt or --score, and
 enables --vision.
+--vision-tokens N gives an image at most N tokens, for example 70 or 140: fewer are faster, and show less detail. The
+default, 280, is also the most.
 --chat answers one line of stdin at a time (or /file PATH for a message from a file, or /image W H RGB|PROMPT with
 --vision) and keeps the conversation in memory. /ingest W H RGB|META and /ingest_text META take in a screen or a note
 without answering. /status tells how full the memory is, /reset forgets it, /quit leaves.
@@ -82,6 +84,8 @@ struct Options {
     image: str = ""
     image_w: u64 = 0
     image_h: u64 = 0
+    /// The most tokens for an image. 0 for the default.
+    vision_tokens: u64 = 0
     form: gemma4.quant.Form = .Q8_0
     backend: Backend = .Cpu
     dsp_dir: str = ""
@@ -127,6 +131,10 @@ priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
                 let (w, h) = parse_image_size(value)?
                 o.image_w = w
                 o.image_h = h
+            }
+            "--vision-tokens" => {
+                o.vision_tokens = parse_count(value)?
+                if o.vision_tokens == 0 { fail BadUsage { why: "--vision-tokens starts at 1" } }
             }
             "--backend" => {
                 o.backend = match value {
@@ -194,10 +202,12 @@ test "options are read, and wrong ones refused" {
     let v2 = parse_args(["--model", "a", "--chat", "--vision", "--bf16"])?
     assert v2.chat && v2.vision && v2.image.is_empty() && v2.form == .BF16
     let v3 = parse_args(["--model", "a", "--score", "hi", "--image", "pic.rgb", "--image-size", "64X16"])?
-    assert v3.vision && v3.image_w == 64 && v3.image_h == 16
+    assert v3.vision && v3.image_w == 64 && v3.image_h == 16 && v3.vision_tokens == 0
+    let v4 = parse_args(["--model", "a", "--chat", "--vision", "--vision-tokens", "140"])?
+    assert v4.vision_tokens == 140
     assert parse_args([])?.help && parse_args(["--help"])?.help && !o.help
     let model = "--model a"
-    for line in [model, "--model", "$model --prompt x --chat", "$model --prompt x --ctx 0", "$model --prompt x --top-p 2", "$model --prompt x --kv-quant q4", "--what x", "--chat --raw $model", "$model --prompt x --backend npu", "$model --prompt x --backend tri --bf16", "$model --prompt x --image pic.rgb", "$model --prompt x --image pic.rgb --image-size 15x32", "$model --prompt x --image pic.rgb --image-size 32x4097", "$model --prompt x --image pic.rgb --image-size 64"] {
+    for line in [model, "--model", "$model --prompt x --chat", "$model --prompt x --ctx 0", "$model --prompt x --top-p 2", "$model --prompt x --kv-quant q4", "--what x", "--chat --raw $model", "$model --prompt x --backend npu", "$model --prompt x --backend tri --bf16", "$model --prompt x --image pic.rgb", "$model --prompt x --image pic.rgb --image-size 15x32", "$model --prompt x --image pic.rgb --image-size 32x4097", "$model --prompt x --image pic.rgb --image-size 64", "$model --chat --vision-tokens 0", "$model --chat --vision-tokens few"] {
         let refused = false
         let _ = parse_args(line.split(" ")) catch { BadUsage { .. } => {
             refused = true
@@ -416,7 +426,7 @@ priv fn work(m: gemma4.model.Model, vm: Option<gemma4.vision.VisionModel>, k: ge
             let .Some(v) = vm else { fail BadImage { why: "vision model not loaded" } }
             let rgb = load_rgb(o.image, o.image_w, o.image_h)?
             let vbegan = std.perf.now_ns()
-            let (n_img, embeds) = v.encode(rgb, o.image_w, o.image_h)?
+            let (n_img, embeds) = v.encode_budget(rgb, o.image_w, o.image_h, o.vision_tokens)?
             let vns = std.perf.now_ns() - vbegan
             img_embeds = embeds
             let img_start = k.turn_vision(mut tokens, text, n_img, true, false, o.think)
@@ -568,7 +578,7 @@ priv fn score(mut s: gemma4.model.State, m: gemma4.model.Model, vm: Option<gemma
         let .Some(v) = vm else { fail BadImage { why: "vision model not loaded" } }
         let rgb = load_rgb(o.image, o.image_w, o.image_h)?
         let vbegan = std.perf.now_ns()
-        let (n_img, embeds) = v.encode(rgb, o.image_w, o.image_h)?
+        let (n_img, embeds) = v.encode_budget(rgb, o.image_w, o.image_h, o.vision_tokens)?
         let vns = std.perf.now_ns() - vbegan
         img_embeds = embeds
         let img_start = k.turn_vision(mut tokens, text, n_img, true, false, o.think)
@@ -701,7 +711,7 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
             let meta_trimmed = std.text.from_utf8_lossy(raw_meta).trim().clone()
             let meta_text = if meta_trimmed.is_empty() { "[Screen]" } else { meta_trimmed }
             let vbegan = std.perf.now_ns()
-            let (n_img, img_embeds) = v.encode(rgb, w, h)?
+            let (n_img, img_embeds) = v.encode_budget(rgb, w, h, o.vision_tokens)?
             let vns = std.perf.now_ns() - vbegan
             let tokens: Vec<u32> = []
             // A reply that was cut short still lacks its last token.
@@ -782,7 +792,7 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
             }
             let prompt_text = std.text.from_utf8_lossy(raw_prompt).trim().clone()
             let vbegan = std.perf.now_ns()
-            let (n_img, img_embeds) = v.encode(rgb, w, h)?
+            let (n_img, img_embeds) = v.encode_budget(rgb, w, h, o.vision_tokens)?
             let vns = std.perf.now_ns() - vbegan
             let tokens: Vec<u32> = []
             if needs_close { if owed is .Some(id) { tokens.push(id) } }

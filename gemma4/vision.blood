@@ -318,7 +318,7 @@ struct Desk {
     scratch: gemma4.quant.Scratch
 }
 
-/// Turns an image of any size, packed RGB24, into the language model's soft tokens: how many, and `[tokens, out_dim]`.
+/// [[VisionModel.encode_budget]] with as many tokens as the configuration allows.
 pub fn VisionModel.encode(
     v: VisionModel,
     rgb: [u8],
@@ -328,10 +328,24 @@ pub fn VisionModel.encode(
     needs { gemma4.model.LinearBackend, std.tasks.Tasks }
     fails { gemma4.model.BackendError }
     requires width > 0 && height > 0 && rgb.len() == width * height * 3
+{ v.encode_budget(rgb, width, height, 0)? }
+
+/// Turns an image of any size, packed RGB24, into at most `max_tokens` of the language model's soft tokens: how many,
+/// and `[tokens, out_dim]`. 0, or more than the configuration allows, stands for what it allows.
+pub fn VisionModel.encode_budget(
+    v: VisionModel,
+    rgb: [u8],
+    width: u64,
+    height: u64,
+    max_tokens: u64,
+) -> (u64, Vec<f32>)
+    needs { gemma4.model.LinearBackend, std.tasks.Tasks }
+    fails { gemma4.model.BackendError }
+    requires width > 0 && height > 0 && rgb.len() == width * height * 3
 {
     let c = v.config
     let (dim, hidden, d, eps) = (c.dim, c.hidden, c.head_dim, c.eps)
-    let (to_w, to_h) = target_size(c, width, height)
+    let (to_w, to_h) = target_size(c, width, height, c.budget(max_tokens))
     let (grid_w, grid_h) = (to_w / c.patch_size, to_h / c.patch_size)
     let n = grid_w * grid_h
     let batch = gemma4.tri.BATCH
@@ -392,16 +406,22 @@ pub fn VisionModel.encode(
 
 // --- Preprocessing -----------------------------------------------------------------------------
 
-/// The width and height an image is resized to. Both are multiples of a token's side, and at most `max_patches`
-/// patches fit in them.
-priv fn target_size(c: VisionConfig, width: u64, height: u64) -> (u64, u64) requires width > 0 && height > 0 {
+/// The most patches for at most `max_tokens` tokens. 0 stands for the configuration's own limit, which holds in any case.
+priv fn VisionConfig.budget(c: VisionConfig, max_tokens: u64) -> u64 {
+    let each = c.pooling * c.pooling
+    if max_tokens == 0 || max_tokens >= c.max_patches / each { c.max_patches } else { max_tokens * each }
+}
+
+/// The width and height an image is resized to. Both are multiples of a token's side, and at most `patches` patches fit
+/// in them.
+priv fn target_size(c: VisionConfig, width: u64, height: u64, patches: u64) -> (u64, u64) requires width > 0 && height > 0 && patches >= c.pooling * c.pooling {
     let side = c.token_side()
-    let budget = c.max_patches * c.patch_size * c.patch_size
+    let budget = patches * c.patch_size * c.patch_size
     let k = std.f64.sqrt(budget.to_f64() / (height * width).to_f64())
     let h = (k * height.to_f64() / side.to_f64()).to_u64() * side
     let w = (k * width.to_f64() / side.to_f64()).to_u64() * side
     // An image too long and thin for a whole token across gets one. The budget doesn't let both sides be 0.
-    let most = c.max_patches / (c.pooling * c.pooling)
+    let most = patches / (c.pooling * c.pooling)
     if h == 0 { return (std.num.min(width / height, most) * side, side) }
     if w == 0 { return (side, std.num.min(height / width, most) * side) }
     (w, h)
@@ -999,9 +1019,24 @@ test "images are resized to the reference's sizes" {
         (10, 10000, 48, 13440),
     ]
     for (w, h, want_w, want_h) in cases {
-        let (to_w, to_h) = target_size(c, w, h)
+        let (to_w, to_h) = target_size(c, w, h, c.max_patches)
         assert to_w == want_w && to_h == want_h
         assert to_w / 16 <= c.most_side() && to_h / 16 <= c.most_side() && to_w * to_h <= 2520 * 256
+    }
+}
+
+test "a smaller budget gives a smaller image" {
+    let c = sample_config()
+    // 0 and too many both stand for the configuration's 280 tokens.
+    for (tokens, patches) in [(0u64, 2520u64), (1, 9), (70, 630), (140, 1260), (280, 2520), (1120, 2520), (std.u64.MAX, 2520)] { assert c.budget(tokens) == patches }
+    assert target_size(c, 288, 192, c.budget(70)) == (480, 288)
+    assert target_size(c, 288, 192, c.budget(140)) == (672, 432)
+    assert target_size(c, 288, 192, c.budget(280)) == (960, 624)
+    for tokens in 1..281u64 {
+        for (w, h) in [(288u64, 192u64), (16, 16), (1919, 1080), (16, 4096), (4096, 16), (4095, 4096)] {
+            let (to_w, to_h) = target_size(c, w, h, c.budget(tokens))
+            assert to_w > 0 && to_h > 0 && to_w % 48 == 0 && to_h % 48 == 0 && to_w / 48 * (to_h / 48) <= tokens
+        }
     }
 }
 

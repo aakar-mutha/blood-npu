@@ -824,9 +824,9 @@ priv fn attention(mut s: State, m: Model, l: u64, pos: u64, n: u64) needs { Line
     s.settle(w.attention_out, c.eps, w.back.out, n)
 }
 
-/// Multiplies a packed matrix by the `n` vectors in `x`.
+/// Multiplies a packed matrix by the `n` vectors in `x`, which are rounded to `w.into` already, and rounds what that gives.
 priv fn Packed.apply(w: Packed, mut out: [f32], room: [u8], x: [f32], n: u64) needs { std.tasks.Tasks } {
-    gemma4.quant.mul_gemma_i2(mut out, room[w.at..w.at + w.rows * (w.cols / 4)], w.scales, w.rows, w.cols, x, n)
+    gemma4.quant.mul_gemma_i2(mut out, room[w.at..w.at + w.rows * (w.cols / 4)], w.scales, w.rows, w.cols, x, n, w.into, w.out)
 }
 
 priv fn mlp(mut s: State, m: Model, l: u64, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
@@ -848,24 +848,23 @@ priv fn mlp(mut s: State, m: Model, l: u64, n: u64) needs { LinearBackend, std.t
                 let at = 2 * t * hidden
                 a.gate.apply(mut s.wide[at..at + hidden], m.cpu_room, s.h[t * dim..(t + 1) * dim], 1)
                 a.up.apply(mut s.wide[at + hidden..at + 2 * hidden], m.cpu_room, s.h[t * dim..(t + 1) * dim], 1)
-                gemma4.quant.srq_inplace(mut s.wide[at..at + hidden], a.gate.out)
-                gemma4.quant.srq_inplace(mut s.wide[at + hidden..at + 2 * hidden], a.up.out)
             }
             s.open(hidden, a.down.into, n)
             a.down.apply(mut s.delta[0..n * dim], m.cpu_room, s.mixed[0..n * hidden], n)
-            s.settle(w.mlp_out, c.eps, a.down.out, n)
+            s.settle(w.mlp_out, c.eps, 0.0, n)
         }
     }
 }
 
-/// `mixed = round(gelu(gate) up)`, where `wide` holds each token's gate and then its up.
+/// `mixed = round(gelu(gate) up)`, where `wide` holds each token's gate and then its up. The MLPs are so wide that even
+/// a single token is worth a few tasks.
 priv fn State.open(mut s: State, hidden: u64, step: f32, n: u64) needs { std.tasks.Tasks } {
     let wide = s.wide.view_of()
-    std.tasks.par_for_chunks_mut(mut s.mixed[0..n * hidden], if n < FEW { n * hidden } else { hidden }) { first, mut part =>
-        for i in 0..part.len() / hidden {
-            let at = 2 * (first + i) * hidden
-            gated(mut part[i * hidden..(i + 1) * hidden], wide[at..at + hidden], wide[at + hidden..at + 2 * hidden])
-        }
+    // `hidden` is a multiple of 32, so no piece has values of two tokens.
+    let piece = if n < FEW { hidden / 8 } else { hidden }
+    std.tasks.par_for_chunks_mut(mut s.mixed[0..n * hidden], piece) { i, mut part =>
+        let at = 2 * (i * piece / hidden) * hidden + i * piece % hidden
+        gated(mut part, wide[at..at + piece], wide[at + hidden..at + hidden + piece])
         gemma4.quant.srq_inplace(mut part, step)
     }
 }
