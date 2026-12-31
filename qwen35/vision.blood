@@ -200,10 +200,10 @@ priv fn Placer.put_shape(
             let some = src[first * each..end * each]
             qwen35.memory.Copies.copy_bytes_out(to + first * each, some, some.len())
         } else {
-            let row: [u8; 8704] = [0; 8704]
+            let row = Vec.zeroed_u8(each)
             for r in first..end {
-                qwen35.quant.quantize_row(mut row[0..each], src[r * 2 * cols..(r + 1) * 2 * cols])
-                qwen35.memory.Copies.copy_bytes_out(to + r * each, row[0..each], each)
+                qwen35.quant.quantize_row(mut row, src[r * 2 * cols..(r + 1) * 2 * cols])
+                qwen35.memory.Copies.copy_bytes_out(to + r * each, row, each)
             }
         }
     }

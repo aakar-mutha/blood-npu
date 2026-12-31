@@ -2,7 +2,8 @@
 /// checkpoint's own head for multi-token prediction (MTP), a further layer that guesses the token after the next.
 ///
 /// [[Model.load]] rewrites the checkpoint's `BF16` matrices as `Q8_0` into memory that the caller gives it, so that the
-/// file can be closed. Matrices that multiply the same vectors lie one after another and count as one.
+/// file can be closed. [[Model.load_gguf]] copies a GGUF file's matrices as they are. Matrices that multiply the same
+/// vectors lie one after another and count as one, if they have one format.
 /// [[State]] holds one conversation: every memory, cache and buffer that a forward pass writes, so that a token
 /// allocates nothing.
 namespace qwen35.model
@@ -42,7 +43,7 @@ pub layer LinearBackend.Reference: LinearBackend {
 
 @derive(Show)
 pub enum Error {
-    /// `config.json` lacks `key`, or this engine can't run a model that has this value for it.
+    /// `config.json`, or the GGUF file, lacks `key`, or this engine can't run a model that has this value for it.
     BadConfig { key: str }
     BadToken { token: u32 }
     /// The tokens would run past the context the state was made for. The state is unchanged.
@@ -91,7 +92,7 @@ priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
     }
     let rope = c.field("rope_parameters")?
     let head_dim = number(c, "head_dim")?
-    let shape = qwen35.delta.Shape { heads: number(c, "linear_num_key_heads")?, key: number(c, "linear_key_head_dim")?, value: number(c, "linear_value_head_dim")? }
+    let shape = qwen35.delta.Shape { heads: number(c, "linear_num_value_heads")?, key: number(c, "linear_key_head_dim")?, value: number(c, "linear_value_head_dim")?, key_heads: number(c, "linear_num_key_heads")? }
     let o = Config {
         dim: number(c, "hidden_size")?
         hidden: number(c, "intermediate_size")?
@@ -116,7 +117,8 @@ priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
         ("head_dim", head_dim > 0 && head_dim % 32 == 0 && head_dim <= qwen35.kv.MAX_HEAD),
         ("num_attention_heads", o.heads > 0 && o.heads <= 64 && o.kv_heads > 0 && o.heads % o.kv_heads == 0 && o.heads / o.kv_heads <= qwen35.kv.MAX_SHARE),
         ("rope_parameters", o.theta > 1.0 && o.turning > 0 && o.turning % 2 == 0 && o.turning <= head_dim && rope.str_or("rope_type", "default")? == "default"),
-        ("linear_num_value_heads", number(c, "linear_num_value_heads")? == shape.heads && shape.heads > 0 && shape.heads <= 64),
+        ("linear_num_value_heads", shape.heads > 0 && shape.heads <= 64),
+        ("linear_num_key_heads", shape.key_heads > 0 && shape.heads % shape.key_heads == 0),
         ("linear_key_head_dim", shape.key > 0 && shape.key % 16 == 0 && shape.key <= 1024),
         ("linear_value_head_dim", shape.value > 0 && shape.value % 32 == 0 && shape.value <= 1024),
         ("linear_conv_kernel_dim", number(c, "linear_conv_kernel_dim")? == qwen35.delta.TAPS),
@@ -126,6 +128,71 @@ priv fn parse_config(json: [u8]) -> Config fails { Error, std.json.Bad } {
         ("attn_output_gate", c.bool_or("attn_output_gate", true)?),
         ("tie_word_embeddings", c.bool_or("tie_word_embeddings", false)?),
         ("mtp_num_hidden_layers", c.u64_or("mtp_num_hidden_layers", 0)? <= 1),
+    ] { if !ok { fail Error.BadConfig { key: key.clone() } } }
+    o
+}
+
+/// Layers beyond which a GGUF file's count is taken for damage.
+const MOST_LAYERS: u64 = 1024
+
+/// Reads a GGUF file's metadata, and the size of the vocabulary from its embedding.
+pub fn Config.from_gguf(g: qwen35.gguf.Gguf, data: [u8]) -> Config fails { Error, qwen35.gguf.Error } {
+    if g.text(data, "general.architecture")? != "qwen35" { fail Error.BadConfig { key: "general.architecture of qwen35" } }
+    let .Some(embedding) = g.tensor(data, "token_embd.weight") else { fail qwen35.gguf.Error.MissingTensor { name: "token_embd.weight" } }
+    // The MTP layer counts as a block, the last one.
+    let blocks = g.count_key(data, "qwen35.block_count")?
+    let further = g.count_or(data, "qwen35.nextn_predict_layers", 0)?
+    if further > 1 || further >= blocks { fail Error.BadConfig { key: "qwen35.nextn_predict_layers" } }
+    let layers = blocks - further
+    if layers > MOST_LAYERS { fail Error.BadConfig { key: "qwen35.block_count" } }
+    let full: Vec<bool> = []
+    let kinds = "qwen35.attention.recurrent_layers"
+    if g.value(data, kinds).is_some() {
+        let a = g.array(data, kinds)?
+        for i in 0..layers {
+            let .Some(.Bool(recurrent)) = a.at(data, i) else { fail Error.BadConfig { key: kinds } }
+            full.push(!recurrent)
+        }
+    } else {
+        let every = g.count_or(data, "qwen35.full_attention_interval", 4)?
+        if every == 0 { fail Error.BadConfig { key: "qwen35.full_attention_interval" } }
+        for i in 0..layers { full.push((i + 1) % every == 0) }
+    }
+    let (heads, inner) = (g.count_key(data, "qwen35.ssm.time_step_rank")?, g.count_key(data, "qwen35.ssm.inner_size")?)
+    // ggml repeats the keys' heads over the values' as a whole, not each by itself.
+    let shape = qwen35.delta.Shape { heads, key: g.count_key(data, "qwen35.ssm.state_size")?, value: inner / heads, key_heads: g.count_key(data, "qwen35.ssm.group_count")?, repeat_mod: true }
+    let head_dim = g.count_key(data, "qwen35.attention.key_length")?
+    let o = Config {
+        dim: g.count_key(data, "qwen35.embedding_length")?
+        hidden: g.count_key(data, "qwen35.feed_forward_length")?
+        vocab: embedding.dims[1]
+        full: move full
+        heads: g.count_key(data, "qwen35.attention.head_count")?
+        kv_heads: g.count_key(data, "qwen35.attention.head_count_kv")?
+        head_dim
+        turning: g.count_key(data, "qwen35.rope.dimension_count")?
+        theta: g.float_or(data, "qwen35.rope.freq_base", 0.0)?
+        delta: shape
+        eps: g.float_or(data, "qwen35.attention.layer_norm_rms_epsilon", 0.000001)?.to_f32()
+        context: g.count_key(data, "qwen35.context_length")?
+        mtp: further == 1
+    }
+    let scaling = if g.value(data, "qwen35.rope.scaling.type").is_some() { g.text(data, "qwen35.rope.scaling.type")? } else { "none" }
+    for (key, ok) in [
+        ("qwen35.embedding_length", o.dim % 32 == 0 && o.dim <= 8192),
+        ("qwen35.feed_forward_length", o.hidden % 32 == 0 && o.hidden <= qwen35.quant.MOST_COLS),
+        ("vocabulary", o.vocab > 0 && o.vocab < 1 << 24),
+        ("qwen35.attention.key_length", head_dim % 32 == 0 && head_dim <= qwen35.kv.MAX_HEAD),
+        ("qwen35.attention.value_length", g.count_or(data, "qwen35.attention.value_length", head_dim)? == head_dim),
+        ("qwen35.attention.head_count", o.heads <= 64 && o.heads % o.kv_heads == 0 && o.heads / o.kv_heads <= qwen35.kv.MAX_SHARE),
+        ("qwen35.rope.freq_base", o.theta > 1.0),
+        ("qwen35.rope.dimension_count", o.turning % 2 == 0 && o.turning <= head_dim),
+        ("qwen35.rope.scaling.type", scaling == "none"),
+        ("qwen35.ssm.time_step_rank", heads <= 64),
+        ("qwen35.ssm.group_count", heads % shape.key_heads == 0),
+        ("qwen35.ssm.state_size", shape.key % 16 == 0 && shape.key <= 1024),
+        ("qwen35.ssm.inner_size", inner % heads == 0 && shape.value > 0 && shape.value % 32 == 0 && shape.value <= 1024),
+        ("qwen35.ssm.conv_kernel", g.count_key(data, "qwen35.ssm.conv_kernel")? == qwen35.delta.TAPS),
     ] { if !ok { fail Error.BadConfig { key: key.clone() } } }
     o
 }
@@ -144,17 +211,31 @@ priv fn Config.linear_width(c: Config) -> u64 { c.delta.width() + c.delta.heads 
 
 // --- Weights -----------------------------------------------------------------------------------
 
+/// Matrices that multiply the same vectors, whose outputs lie one after another. Neighbors of one format in one memory
+/// are a single part.
+struct Wide {
+    parts: Vec<qwen35.quant.Slot>
+    /// Of all parts.
+    rows: u64
+}
+
+priv fn Wide.new(move parts: Vec<qwen35.quant.Slot>) -> Wide {
+    let rows: u64 = 0
+    for p in parts { rows += p.rows }
+    Wide { parts: move parts, rows }
+}
+
 struct Mlp {
     norm: Vec<f32>
     /// `gate_proj`, then `up_proj`.
-    wide: qwen35.quant.Slot
+    wide: Wide
     down: qwen35.quant.Slot
 }
 
 struct Attention {
     norm: Vec<f32>
     /// `q_proj`, which gives each head's query and then its gate, `k_proj` and `v_proj`.
-    wide: qwen35.quant.Slot
+    wide: Wide
     out: qwen35.quant.Slot
     q_norm: Vec<f32>
     k_norm: Vec<f32>
@@ -163,7 +244,7 @@ struct Attention {
 struct Linear {
     norm: Vec<f32>
     /// `in_proj_qkv`, then `in_proj_z`.
-    wide: qwen35.quant.Slot
+    wide: Wide
     out: qwen35.quant.Slot
     cell: qwen35.delta.Cell
 }
@@ -187,13 +268,17 @@ struct Mtp {
 
 pub struct Model {
     pub config: Config
+    /// The matrices' format; in a GGUF file, the embedding's.
     pub form: qwen35.quant.Form
     layers: Vec<Layer>
     norm: Vec<f32>
-    /// The embedding, which is the output matrix too.
+    /// The embedding, and the output matrix, which may be the same one.
     embedding: qwen35.quant.Slot
-    /// What the matrices lie in, and what the embedding lies in.
+    output: qwen35.quant.Slot
+    /// What the matrices lie in, which the NPU may share; what those lie in that it must leave alone; and what the
+    /// embedding and the output matrix lie in.
     room: [u8]
+    cpu_room: [u8]
     head_room: [u8]
     mtp: Option<Mtp>
     /// How fast each pair of a head turns, in radians per position.
@@ -241,11 +326,10 @@ priv fn Placer.put(mut p: Placer, room: [u8], f: qwen35.safetensors.File, data: 
                 let some = src[first * each..end * each]
                 qwen35.memory.Copies.copy_bytes_out(to + first * each, some, some.len())
             } else {
-                // The widest row that the configuration allows.
-                let row: [u8; 8704] = [0; 8704]
+                let row = Vec.zeroed_u8(each)
                 for r in first..end {
-                    qwen35.quant.quantize_row(mut row[0..each], src[r * 2 * cols..(r + 1) * 2 * cols])
-                    qwen35.memory.Copies.copy_bytes_out(to + r * each, row[0..each], each)
+                    qwen35.quant.quantize_row(mut row, src[r * 2 * cols..(r + 1) * 2 * cols])
+                    qwen35.memory.Copies.copy_bytes_out(to + r * each, row, each)
                 }
             }
         }
@@ -266,7 +350,7 @@ priv fn Placer.mlp(mut p: Placer, room: [u8], f: qwen35.safetensors.File, data: 
 {
     Mlp {
         norm: norm_of(f, data, "$at.post_attention_layernorm.weight", c.dim)?
-        wide: p.put(room, f, data, c.dim, [("$at.mlp.gate_proj.weight", c.hidden), ("$at.mlp.up_proj.weight", c.hidden)])?
+        wide: Wide.new([p.put(room, f, data, c.dim, [("$at.mlp.gate_proj.weight", c.hidden), ("$at.mlp.up_proj.weight", c.hidden)])?])
         down: p.put(room, f, data, c.hidden, [("$at.mlp.down_proj.weight", c.dim)])?
     }
 }
@@ -277,7 +361,7 @@ priv fn Placer.attention(mut p: Placer, room: [u8], f: qwen35.safetensors.File, 
     let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
     Attention {
         norm: norm_of(f, data, "$at.input_layernorm.weight", c.dim)?
-        wide: p.put(room, f, data, c.dim, [("$at.self_attn.q_proj.weight", 2 * q), ("$at.self_attn.k_proj.weight", kv), ("$at.self_attn.v_proj.weight", kv)])?
+        wide: Wide.new([p.put(room, f, data, c.dim, [("$at.self_attn.q_proj.weight", 2 * q), ("$at.self_attn.k_proj.weight", kv), ("$at.self_attn.v_proj.weight", kv)])?])
         out: p.put(room, f, data, q, [("$at.self_attn.o_proj.weight", c.dim)])?
         q_norm: norm_of(f, data, "$at.self_attn.q_norm.weight", c.head_dim)?
         k_norm: norm_of(f, data, "$at.self_attn.k_norm.weight", c.head_dim)?
@@ -292,7 +376,7 @@ priv fn Placer.linear(mut p: Placer, room: [u8], f: qwen35.safetensors.File, dat
     let taps = f.floats(data, "$at.linear_attn.conv1d.weight", .BF16, [width, 1, qwen35.delta.TAPS])?
     Linear {
         norm: norm_of(f, data, "$at.input_layernorm.weight", c.dim)?
-        wide: p.put(room, f, data, c.dim, [("$at.linear_attn.in_proj_qkv.weight", width), ("$at.linear_attn.in_proj_z.weight", z)])?
+        wide: Wide.new([p.put(room, f, data, c.dim, [("$at.linear_attn.in_proj_qkv.weight", width), ("$at.linear_attn.in_proj_z.weight", z)])?])
         out: p.put(room, f, data, z, [("$at.linear_attn.out_proj.weight", c.dim)])?
         cell: qwen35.delta.Cell {
             taps: Vec.from_fn(taps.len()) { i => taps[i % width * qwen35.delta.TAPS + i / width] }
@@ -334,24 +418,239 @@ pub fn Model.load(move config: Config, f: qwen35.safetensors.File, data: [u8], f
     let norm = norm_of(f, data, "$root.norm.weight", c.dim)?
     p.at = 0
     let embedding = p.put(head_room, f, data, c.dim, [("$root.embed_tokens.weight", c.vocab)])?
-    let speeds: Vec<f64> = Vec.from_fn(c.turning / 2) { i => std.f64.exp(-std.f64.ln(c.theta) * (2 * i).to_f64() / c.turning.to_f64()) }
-    Model { form, layers: move layers, norm: move norm, embedding, room, head_room, mtp: move further, speeds: move speeds, config: move config }
+    Model { form, layers: move layers, norm: move norm, embedding, output: embedding, room, cpu_room: room[0..0], head_room, mtp: move further, speeds: speeds_of(c), config: move config }
 }
 
-pub fn Model.head(m: Model) -> qwen35.quant.Weight from { m } { m.embedding.of(m.head_room) }
+priv fn speeds_of(c: Config) -> Vec<f64> { Vec.from_fn(c.turning / 2) { i => std.f64.exp(-std.f64.ln(c.theta) * (2 * i).to_f64() / c.turning.to_f64()) } }
+
+// --- Weights from a GGUF file ------------------------------------------------------------------
+
+/// The most that goes into the memory shared with the NPU, which can map less than 2 GiB at once.
+const NPU_LIMIT: u64 = (1 << 31) - (16 << 20)
+/// Bytes that a task copies.
+const COPY_PIECE: u64 = 4 << 20
+
+/// Tensors of `cols` columns that multiply the same vectors, by name and rows.
+struct Group {
+    cols: u64
+    parts: Vec<(str, u64)>
+}
+
+priv fn attention_groups(c: Config, at: str) -> (Group, Group) {
+    let (q, kv) = (c.heads * c.head_dim, c.kv_heads * c.head_dim)
+    (Group { cols: c.dim, parts: [("$at.attn_q.weight", 2 * q), ("$at.attn_k.weight", kv), ("$at.attn_v.weight", kv)] }, Group { cols: q, parts: [("$at.attn_output.weight", c.dim)] })
+}
+
+priv fn linear_groups(c: Config, at: str) -> (Group, Group) {
+    let z = c.delta.heads * c.delta.value
+    (Group { cols: c.dim, parts: [("$at.attn_qkv.weight", c.delta.width()), ("$at.attn_gate.weight", z)] }, Group { cols: z, parts: [("$at.ssm_out.weight", c.dim)] })
+}
+
+priv fn mlp_groups(c: Config, at: str) -> (Group, Group) {
+    (Group { cols: c.dim, parts: [("$at.ffn_gate.weight", c.hidden), ("$at.ffn_up.weight", c.hidden)] }, Group { cols: c.hidden, parts: [("$at.ffn_down.weight", c.dim)] })
+}
+
+priv fn pair_group(c: Config, at: str) -> Group { Group { cols: 2 * c.dim, parts: [("$at.nextn.eh_proj.weight", c.dim)] } }
+
+/// The embedding, and the output matrix if the file has one of its own.
+priv fn head_groups(g: qwen35.gguf.Gguf, data: [u8], c: Config) -> Vec<Group> {
+    let out: Vec<Group> = [Group { cols: c.dim, parts: [("token_embd.weight", c.vocab)] }]
+    if g.tensor(data, "output.weight").is_some() { out.push(Group { cols: c.dim, parts: [("output.weight", c.vocab)] }) }
+    out
+}
+
+/// Decides where matrices go, one after another. [[gguf_sizes]] and [[Model.load_gguf]] both go by it.
+struct Layout {
+    /// Whether matrices that the NPU can't take go elsewhere.
+    split: bool
+    /// How far the memory shared with the NPU is taken, and the other.
+    npu: u64 = 0
+    cpu: u64 = 0
+}
+
+/// Places a group: the parts it makes, and for each of its tensors which memory it goes to, and where in it.
+priv fn Layout.place(mut l: Layout, g: qwen35.gguf.Gguf, data: [u8], x: Group) -> (Vec<qwen35.quant.Slot>, Vec<(bool, u64)>) fails { qwen35.gguf.Error } {
+    let slots: Vec<qwen35.quant.Slot> = []
+    let spots: Vec<(bool, u64)> = []
+    for (name, rows) in x.parts {
+        let (form, bytes) = g.matrix(data, name, rows, x.cols)?
+        let n = slots.len()
+        // A tensor goes on where the one before it ended if they can be one matrix.
+        let follows = n > 0 && slots[n - 1].form == form
+        let on_npu = if follows && slots[n - 1].in_npu { l.npu } else { aligned(l.npu) }
+        let in_npu = !l.split || qwen35.npu.takes(form, x.cols) && on_npu + bytes.len() <= NPU_LIMIT
+        let joins = follows && slots[n - 1].in_npu == in_npu
+        let at = if in_npu { on_npu } else if joins { l.cpu } else { aligned(l.cpu) }
+        if joins { slots[n - 1].rows += rows } else { slots.push(qwen35.quant.Slot { form, rows, cols: x.cols, at, in_npu }) }
+        spots.push((in_npu, at))
+        if in_npu { l.npu = at + bytes.len() } else { l.cpu = at + bytes.len() }
+    }
+    l.npu = aligned(l.npu)
+    l.cpu = aligned(l.cpu)
+    (slots, spots)
+}
+
+/// Bytes of memory that [[Model.load_gguf]] needs: shared with the NPU, for the CPU alone, and for the head. Without
+/// `split_npu` the first holds every layer. With it, only what the NPU can multiply and has room for.
+pub fn gguf_sizes(g: qwen35.gguf.Gguf, data: [u8], c: Config, mtp: bool, split_npu: bool) -> (u64, u64, u64) fails { qwen35.gguf.Error } {
+    let l = Layout { split: split_npu }
+    for i in 0..c.layers() + if mtp { 1 } else { 0 } {
+        let at = "blk.$i"
+        if i == c.layers() { let _ = l.place(g, data, pair_group(c, at))? }
+        let (wide, out) = if i == c.layers() || c.full[i] { attention_groups(c, at) } else { linear_groups(c, at) }
+        let _ = l.place(g, data, wide)?
+        let _ = l.place(g, data, out)?
+        let (gates, down) = mlp_groups(c, at)
+        let _ = l.place(g, data, gates)?
+        let _ = l.place(g, data, down)?
+    }
+    let h = Layout { split: false }
+    for x in head_groups(g, data, c) { let _ = h.place(g, data, x)? }
+    (l.npu, l.cpu, h.npu)
+}
+
+/// Writes `src`, a part of a mapped file, to `to`, which isn't Blood's own memory.
+priv fn copy_over(to: [u8], src: [u8]) needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } requires to.len() == src.len() {
+    let base = qwen35.memory.address(to)
+    let firsts: Vec<u64> = Vec.from_fn((src.len() + COPY_PIECE - 1) / COPY_PIECE) { i => i * COPY_PIECE }
+    std.tasks.par_for(firsts) { first =>
+        let some = src[first..std.num.min(first + COPY_PIECE, src.len())]
+        qwen35.memory.Copies.copy_bytes_out(base + first, some, some.len())
+    }
+    qwen35.memory.forget(src)
+}
+
+/// A GGUF file, and where its layers go.
+@derive(Copy)
+struct Source {
+    data: [u8]
+    room: [u8]
+    cpu_room: [u8]
+}
+
+/// Places a group and copies it there.
+priv fn Layout.put(mut l: Layout, g: qwen35.gguf.Gguf, f: Source, x: Group) -> Wide needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } fails { qwen35.gguf.Error } {
+    let (slots, spots) = l.place(g, f.data, x)?
+    for i in 0..spots.len() {
+        let (name, rows) = x.parts[i]
+        let (in_npu, at) = spots[i]
+        let src = g.matrix(f.data, name, rows, x.cols)?.1
+        // Slicing makes sure that the caller's memory is as large as it has to be.
+        copy_over(if in_npu { f.room[at..at + src.len()] } else { f.cpu_room[at..at + src.len()] }, src)
+    }
+    Wide.new(move slots)
+}
+
+/// The same for a group of one tensor.
+priv fn Layout.put_one(mut l: Layout, g: qwen35.gguf.Gguf, f: Source, x: Group) -> qwen35.quant.Slot needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } fails { qwen35.gguf.Error } {
+    l.put(g, f, x)?.parts[0]
+}
+
+// A GGUF file's norms are the factors themselves, not their distances from 1.
+
+priv fn Layout.mlp(mut l: Layout, g: qwen35.gguf.Gguf, f: Source, c: Config, at: str) -> Mlp needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } fails { qwen35.gguf.Error } {
+    let (wide, down) = mlp_groups(c, at)
+    Mlp { norm: g.floats(f.data, "$at.post_attention_norm.weight", c.dim)?, wide: l.put(g, f, wide)?, down: l.put_one(g, f, down)? }
+}
+
+priv fn Layout.attention(mut l: Layout, g: qwen35.gguf.Gguf, f: Source, c: Config, at: str) -> Attention needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } fails { qwen35.gguf.Error } {
+    let (wide, out) = attention_groups(c, at)
+    Attention {
+        norm: g.floats(f.data, "$at.attn_norm.weight", c.dim)?
+        wide: l.put(g, f, wide)?
+        out: l.put_one(g, f, out)?
+        q_norm: g.floats(f.data, "$at.attn_q_norm.weight", c.head_dim)?
+        k_norm: g.floats(f.data, "$at.attn_k_norm.weight", c.head_dim)?
+    }
+}
+
+priv fn Layout.linear(mut l: Layout, g: qwen35.gguf.Gguf, f: Source, c: Config, at: str) -> Linear needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } fails { qwen35.gguf.Error } {
+    let s = c.delta
+    let width = s.width()
+    let (wide, out) = linear_groups(c, at)
+    let taps = g.matrix_floats(f.data, "$at.ssm_conv1d.weight", width, qwen35.delta.TAPS)?
+    Linear {
+        norm: g.floats(f.data, "$at.attn_norm.weight", c.dim)?
+        wide: l.put(g, f, wide)?
+        out: l.put_one(g, f, out)?
+        cell: qwen35.delta.Cell {
+            taps: Vec.from_fn(taps.len()) { i => taps[i % width * qwen35.delta.TAPS + i / width] }
+            // The file has `-exp(A_log)`.
+            rate: [-x for x in g.floats(f.data, "$at.ssm_a", s.heads)?]
+            shift: g.floats(f.data, "$at.ssm_dt.bias", s.heads)?
+            a: g.matrix_floats(f.data, "$at.ssm_alpha.weight", s.heads, c.dim)?
+            b: g.matrix_floats(f.data, "$at.ssm_beta.weight", s.heads, c.dim)?
+            norm: g.floats(f.data, "$at.ssm_norm.weight", s.value)?
+            eps: c.eps
+        }
+    }
+}
+
+/// Finds and checks every tensor of a GGUF file, and copies the matrices as they are to `room`, `cpu_room` and
+/// `head_room`, memory of the sizes that [[gguf_sizes]] says for the same `mtp` and `split_npu`, which nobody else reads
+/// yet and which isn't Blood's own (see [[qwen35.memory.bytes_at]]). The model needs `data` no more.
+pub fn Model.load_gguf(move config: Config, g: qwen35.gguf.Gguf, data: [u8], mtp: bool, room: [u8], cpu_room: [u8], head_room: [u8], split_npu: bool) -> Model from { room, cpu_room, head_room }
+    needs { std.tasks.Tasks, qwen35.memory.Win32, qwen35.memory.Copies } fails { qwen35.gguf.Error }
+{
+    let c = config.clone()
+    let f = Source { data, room, cpu_room }
+    let l = Layout { split: split_npu }
+    let layers: Vec<Layer> = Vec.with_capacity(c.layers())
+    for i in 0..c.layers() {
+        let at = "blk.$i"
+        let mixer = if c.full[i] { Mixer.Full(l.attention(g, f, c, at)?) } else { Mixer.Linear(l.linear(g, f, c, at)?) }
+        layers.push(Layer { mixer: move mixer, mlp: l.mlp(g, f, c, at)? })
+    }
+    let norm = g.floats(data, "output_norm.weight", c.dim)?
+    let further: Option<Mtp> = if mtp {
+        let at = "blk.${c.layers()}"
+        let last = "$at.nextn.shared_head_norm.weight"
+        .Some(Mtp {
+            embed_norm: g.floats(data, "$at.nextn.enorm.weight", c.dim)?
+            hidden_norm: g.floats(data, "$at.nextn.hnorm.weight", c.dim)?
+            fc: l.put_one(g, f, pair_group(c, at))?
+            attention: l.attention(g, f, c, at)?
+            mlp: l.mlp(g, f, c, at)?
+            norm: if g.tensor(data, last).is_some() { g.floats(data, last, c.dim)? } else { norm.clone() }
+        })
+    } else { .None }
+    let h = Layout { split: false }
+    let heads: Vec<qwen35.quant.Slot> = []
+    for x in head_groups(g, data, c) { heads.push(h.put_one(g, Source { data, room: head_room, cpu_room: head_room[0..0] }, x)?) }
+    let (embedding, output) = (heads[0], heads[heads.len() - 1])
+    Model { form: embedding.form, layers: move layers, norm: move norm, embedding, output, room, cpu_room, head_room, mtp: move further, speeds: speeds_of(c), config: move config }
+}
+
+/// The matrix that makes tokens into vectors.
+pub fn Model.embed(m: Model) -> qwen35.quant.Weight from { m } { m.embedding.of(m.head_room) }
+
+/// The matrix that makes vectors into logits.
+pub fn Model.head(m: Model) -> qwen35.quant.Weight from { m } { m.output.of(m.head_room) }
+
+/// A layer's matrix, or a part of one.
+priv fn Model.weight(m: Model, s: qwen35.quant.Slot) -> qwen35.quant.Weight from { m } { s.of(if s.in_npu { m.room } else { m.cpu_room }) }
 
 /// Every matrix but the head.
 pub fn Model.matrices(m: Model) -> Vec<qwen35.quant.Slot> {
     let out: Vec<qwen35.quant.Slot> = []
     for l in m.layers {
-        let (wide, back) = match l.mixer {
-            .Full(a) => (a.wide, a.out)
-            .Linear(a) => (a.wide, a.out)
+        match l.mixer {
+            .Full(a) => push_all(mut out, a.wide, a.out)
+            .Linear(a) => push_all(mut out, a.wide, a.out)
         }
-        for x in [wide, back, l.mlp.wide, l.mlp.down] { out.push(x) }
+        push_all(mut out, l.mlp.wide, l.mlp.down)
     }
-    if m.mtp is .Some(w) { for x in [w.fc, w.attention.wide, w.attention.out, w.mlp.wide, w.mlp.down] { out.push(x) } }
+    if m.mtp is .Some(w) {
+        out.push(w.fc)
+        push_all(mut out, w.attention.wide, w.attention.out)
+        push_all(mut out, w.mlp.wide, w.mlp.down)
+    }
     out
+}
+
+priv fn push_all(mut to: Vec<qwen35.quant.Slot>, wide: Wide, back: qwen35.quant.Slot) {
+    for p in wide.parts { to.push(p) }
+    to.push(back)
 }
 
 pub fn Model.can_draft(m: Model) -> bool { m.mtp.is_some() }
@@ -386,8 +685,9 @@ pub struct State {
     turns: Vec<f32>
     x: Vec<f32>
     h: Vec<f32>
-    /// Outputs of a layer's input matrix.
+    /// Outputs of a layer's input matrix, and those of one part of it.
     wide: Vec<f32>
+    wide_tmp: Vec<f32>
     /// Each token's queries, then its keys, normalized and turned.
     turned: Vec<f32>
     mixed: Vec<f32>
@@ -436,7 +736,7 @@ pub fn sizes(c: Config, context: u64, batch: u64, format: qwen35.kv.Format, mtp:
     let full = c.full_layers()
     let (rows, cols) = extent(c, mtp)
     let cells = std.num.max(batch * rows, 2 * c.vocab)
-    let floats = 2 * c.vocab + batch * (3 * c.dim + rows + cols + c.turning + (c.heads + c.kv_heads) * c.head_dim) + if mtp { (batch + HOLD) * c.dim + std.num.min(DRAFT_ROWS, c.vocab) } else { 0 }
+    let floats = 2 * c.vocab + batch * (3 * c.dim + 2 * rows + cols + c.turning + (c.heads + c.kv_heads) * c.head_dim) + if mtp { (batch + HOLD) * c.dim + std.num.min(DRAFT_ROWS, c.vocab) } else { 0 }
     Sizes {
         cache: (full + if mtp { 1 } else { 0 }) * qwen35.kv.cache_size(format, c.kv_heads, context, c.head_dim)
         memory: (c.layers() - full) * qwen35.delta.memory_size(c.delta, mtp)
@@ -472,6 +772,7 @@ pub fn State.new(m: Model, context: u64, batch: u64, format: qwen35.kv.Format, d
         x: zeros(batch * c.dim)
         h: zeros(batch * c.dim)
         wide: zeros(batch * rows)
+        wide_tmp: zeros(batch * rows)
         turned: zeros(batch * (c.heads + c.kv_heads) * c.head_dim)
         mixed: zeros(batch * cols)
         delta: zeros(batch * c.dim)
@@ -541,7 +842,7 @@ pub fn forward_multimodal(mut s: State, m: Model, tokens: [u32], img: Option<Ima
                     let k = idx - span.start
                     let _ = std.slice.copy_from(mut s.x[t * dim..(t + 1) * dim], img_embeds[k * dim..(k + 1) * dim])
                 } else {
-                    m.head().row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[idx].to_u64())
+                    m.embed().row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[idx].to_u64())
                 }
             }
             s.set_mrope_turns(m, t_pos[done..done + n], h_pos[done..done + n], w_pos[done..done + n])
@@ -562,7 +863,7 @@ pub fn forward_multimodal(mut s: State, m: Model, tokens: [u32], img: Option<Ima
     } else {
         while done < tokens.len() {
             n = std.num.min(tokens.len() - done, s.batch)
-            for t in 0..n { m.head().row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[done + t].to_u64()) }
+            for t in 0..n { m.embed().row_floats(mut s.x[t * dim..(t + 1) * dim], tokens[done + t].to_u64()) }
             s.set_turns(m, s.rope_pos, n)
             for l in 0..m.layers.len() {
                 let at = s.place[l]
@@ -669,13 +970,36 @@ priv fn State.normalize(mut s: State, dim: u64, norm: [f32], eps: f32, n: u64) n
     }
 }
 
+/// Multiplies `w` by the `n` vectors in `h`, into `wide`, `[n, rows]`.
+priv fn mul_wide(mut s: State, m: Model, w: Wide, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let (dim, width) = (m.config.dim, w.rows)
+    let from: u64 = 0
+    for p in w.parts {
+        let rows = p.rows
+        // One part has all rows, and a single vector's outputs lie together whatever the parts.
+        if n == 1 || rows == width {
+            LinearBackend.mul(mut s.wide[n * from..n * (from + rows)], m.weight(p), s.h[0..n * dim], n, mut s.scratch)?
+        } else {
+            LinearBackend.mul(mut s.wide_tmp[0..n * rows], m.weight(p), s.h[0..n * dim], n, mut s.scratch)?
+            let part = s.wide_tmp.view_of()
+            std.tasks.par_for_chunks_mut(mut s.wide[0..n * width], if n < FEW { n * width } else { width }) { c, mut out =>
+                for i in 0..out.len() / width {
+                    let t = c + i
+                    let _ = std.slice.copy_from(mut out[i * width + from..i * width + from + rows], part[t * rows..(t + 1) * rows])
+                }
+            }
+        }
+        from += rows
+    }
+}
+
 priv fn linear(mut s: State, m: Model, w: Linear, at: u64, n: u64, keep: bool) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
     let c = m.config
     let (dim, width, mixed) = (c.dim, w.wide.rows, w.out.cols)
     s.normalize(dim, w.norm, c.eps, n)
-    LinearBackend.mul(mut s.wide[0..n * width], w.wide.of(m.room), s.h[0..n * dim], n, mut s.scratch)?
+    mul_wide(mut s, m, w.wide, n)?
     qwen35.delta.run(mut s.mixed[0..n * mixed], mut s.memories[at], mut s.desk, w.cell, c.delta, s.h[0..n * dim], s.wide[0..n * width], n, keep)
-    LinearBackend.mul(mut s.delta[0..n * dim], w.out.of(m.room), s.mixed[0..n * mixed], n, mut s.scratch)?
+    LinearBackend.mul(mut s.delta[0..n * dim], m.weight(w.out), s.mixed[0..n * mixed], n, mut s.scratch)?
     add(mut s.x[0..n * dim], s.delta[0..n * dim])
 }
 
@@ -686,7 +1010,7 @@ priv fn attention(mut s: State, m: Model, w: Attention, at: u64, pos: u64, n: u6
     let (dim, d, width) = (c.dim, c.head_dim, w.wide.rows)
     let (q, kv) = (c.heads * d, c.kv_heads * d)
     s.normalize(dim, w.norm, c.eps, n)
-    LinearBackend.mul(mut s.wide[0..n * width], w.wide.of(m.room), s.h[0..n * dim], n, mut s.scratch)?
+    mul_wide(mut s, m, w.wide, n)?
     let (wide, turns) = (s.wide.view_of(), s.turns.view_of())
     std.tasks.par_for_chunks_mut(mut s.turned[0..n * (q + kv)], if n < FEW { n * (q + kv) } else { q + kv }) { first, mut part =>
         for i in 0..part.len() / (q + kv) {
@@ -716,14 +1040,14 @@ priv fn attention(mut s: State, m: Model, w: Attention, at: u64, pos: u64, n: u6
             open(mut part[i * d..(i + 1) * d], gates[g..g + d])
         }
     }
-    LinearBackend.mul(mut s.delta[0..n * dim], w.out.of(m.room), s.mixed[0..n * q], n, mut s.scratch)?
+    LinearBackend.mul(mut s.delta[0..n * dim], m.weight(w.out), s.mixed[0..n * q], n, mut s.scratch)?
     add(mut s.x[0..n * dim], s.delta[0..n * dim])
 }
 
 priv fn mlp(mut s: State, m: Model, w: Mlp, n: u64) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
     let (dim, hidden) = (m.config.dim, m.config.hidden)
     s.normalize(dim, w.norm, m.config.eps, n)
-    LinearBackend.mul(mut s.wide[0..2 * n * hidden], w.wide.of(m.room), s.h[0..n * dim], n, mut s.scratch)?
+    mul_wide(mut s, m, w.wide, n)?
     let wide = s.wide.view_of()
     std.tasks.par_for_chunks_mut(mut s.mixed[0..n * hidden], if n < FEW { n * hidden } else { hidden }) { c, mut part =>
         for i in 0..part.len() / hidden {
@@ -731,7 +1055,7 @@ priv fn mlp(mut s: State, m: Model, w: Mlp, n: u64) needs { LinearBackend, std.t
             gated(mut part[i * hidden..(i + 1) * hidden], wide[at..at + hidden], wide[at + hidden..at + 2 * hidden])
         }
     }
-    LinearBackend.mul(mut s.delta[0..n * dim], w.down.of(m.room), s.mixed[0..n * hidden], n, mut s.scratch)?
+    LinearBackend.mul(mut s.delta[0..n * dim], m.weight(w.down), s.mixed[0..n * hidden], n, mut s.scratch)?
     add(mut s.x[0..n * dim], s.delta[0..n * dim])
 }
 
@@ -771,12 +1095,12 @@ priv fn State.pair_up(mut s: State, m: Model, from: u64, n: u64) needs { LinearB
     let dim = m.config.dim
     for t in 0..n {
         let to = 2 * t * dim
-        m.head().row_floats(mut s.mixed[to..to + dim], s.next[from + t].to_u64())
+        m.embed().row_floats(mut s.mixed[to..to + dim], s.next[from + t].to_u64())
         rms_scale(mut s.mixed[to..to + dim], w.embed_norm, m.config.eps)
         let _ = std.slice.copy_from(mut s.mixed[to + dim..to + 2 * dim], s.held[(from + t) * dim..(from + t + 1) * dim])
         rms_scale(mut s.mixed[to + dim..to + 2 * dim], w.hidden_norm, m.config.eps)
     }
-    LinearBackend.mul(mut s.x[0..n * dim], w.fc.of(m.room), s.mixed[0..2 * n * dim], n, mut s.scratch)?
+    LinearBackend.mul(mut s.x[0..n * dim], m.weight(w.fc), s.mixed[0..2 * n * dim], n, mut s.scratch)?
     s.set_turns(m, s.seen, n)
 }
 
@@ -849,15 +1173,15 @@ pub struct Truth {
 /// caches, batches or tables. Only the attention's keys and values are rounded, to the 16 bits the cache holds.
 pub fn Model.reference(m: Model, tokens: [u32], next: u32) -> Truth {
     let c = m.config
-    let x: Vec<Vec<f64>> = [m.head().row_f64(t.to_u64()) for t in tokens]
+    let x: Vec<Vec<f64>> = [m.embed().row_f64(t.to_u64()) for t in tokens]
     for l in m.layers {
         match l.mixer {
             .Full(a) => m.whole_attention(mut x, a)
             .Linear(a) => {
                 let h: Vec<Vec<f64>> = [normed(v, a.norm, c.eps) for v in x]
-                let wide: Vec<Vec<f64>> = [apply(a.wide.of(m.room), v) for v in h]
+                let wide: Vec<Vec<f64>> = [m.apply_wide(a.wide, v) for v in h]
                 let mixed = qwen35.delta.reference(a.cell, c.delta, h, wide)
-                for t in 0..x.len() { add_f64(mut x[t], apply(a.out.of(m.room), mixed[t])) }
+                for t in 0..x.len() { add_f64(mut x[t], apply(m.weight(a.out), mixed[t])) }
             }
         }
         m.whole_mlp(mut x, l.mlp)
@@ -867,9 +1191,9 @@ pub fn Model.reference(m: Model, tokens: [u32], next: u32) -> Truth {
     let .Some(w) = m.mtp else { return Truth { logits: move logits, guess: [] } }
     let y: Vec<Vec<f64>> = []
     for t in 0..tokens.len() {
-        let pair = normed(m.head().row_f64((if t + 1 < tokens.len() { tokens[t + 1] } else { next }).to_u64()), w.embed_norm, c.eps)
+        let pair = normed(m.embed().row_f64((if t + 1 < tokens.len() { tokens[t + 1] } else { next }).to_u64()), w.embed_norm, c.eps)
         pair.append_copy(normed(hidden[t], w.hidden_norm, c.eps))
-        y.push(apply(w.fc.of(m.room), pair))
+        y.push(apply(m.weight(w.fc), pair))
     }
     m.whole_attention(mut y, w.attention)
     m.whole_mlp(mut y, w.mlp)
@@ -880,7 +1204,7 @@ priv fn Model.whole_attention(m: Model, mut x: Vec<Vec<f64>>, w: Attention) {
     let c = m.config
     let (d, share) = (c.head_dim, c.heads / c.kv_heads)
     let (q, k): (Vec<Vec<f64>>, Vec<Vec<f64>>) = ([], [])
-    let wide: Vec<Vec<f64>> = [apply(w.wide.of(m.room), normed(v, w.norm, c.eps)) for v in x]
+    let wide: Vec<Vec<f64>> = [m.apply_wide(w.wide, normed(v, w.norm, c.eps)) for v in x]
     let keys = 2 * c.heads * d
     let values = keys + c.kv_heads * d
     for t in 0..x.len() {
@@ -905,7 +1229,7 @@ priv fn Model.whole_attention(m: Model, mut x: Vec<Vec<f64>>, w: Attention) {
             }
             for i in 0..d { row.push(mix[i] / sum / (1.0 + std.f64.exp(-wide[t][(2 * h + 1) * d + i]))) }
         }
-        add_f64(mut x[t], apply(w.out.of(m.room), row))
+        add_f64(mut x[t], apply(m.weight(w.out), row))
     }
 }
 
@@ -927,8 +1251,8 @@ priv fn Model.placed(m: Model, x: Vec<f64>, at: u64, norm: Vec<f32>, t: u64) -> 
 priv fn Model.whole_mlp(m: Model, mut x: Vec<Vec<f64>>, w: Mlp) {
     let c = m.config
     for v in mut x {
-        let wide = apply(w.wide.of(m.room), normed(v, w.norm, c.eps))
-        add_f64(mut v, apply(w.down.of(m.room), Vec.from_fn(c.hidden) { i => wide[i] / (1.0 + std.f64.exp(-wide[i])) * wide[c.hidden + i] }))
+        let wide = m.apply_wide(w.wide, normed(v, w.norm, c.eps))
+        add_f64(mut v, apply(m.weight(w.down), Vec.from_fn(c.hidden) { i => wide[i] / (1.0 + std.f64.exp(-wide[i])) * wide[c.hidden + i] }))
     }
 }
 
@@ -941,6 +1265,12 @@ priv fn apply(w: qwen35.quant.Weight, x: Vec<f64>) -> Vec<f64> {
         for i in 0..x.len() { s += row[i] * x[i] }
         s
     }
+}
+
+priv fn Model.apply_wide(m: Model, w: Wide, x: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for p in w.parts { out.append_copy(apply(m.weight(p), x)) }
+    out
 }
 
 priv fn normed(x: Vec<f64>, w: Vec<f32>, eps: f32) -> Vec<f64> {
@@ -960,4 +1290,232 @@ test "interleaved 3D MRoPE positions match the 128x96 golden sequence" {
     let (t2, h2, w2, next2) = mrope_positions(20, 28, span)
     assert next2 == 40
     for i in 0..28u64 { assert t2[i] == t_pos[i] + 20 && h2[i] == h_pos[i] + 20 && w2[i] == w_pos[i] + 20 }
+}
+
+// --- A GGUF file, for the checks ---------------------------------------------------------------
+
+/// A small GGUF file being put together: five layers, of which the third and fifth are of full attention, and the MTP
+/// layer.
+struct GgufFiller {
+    kvs: Vec<u8> = []
+    kv_count: u64 = 0
+    tensors: Vec<u8> = []
+    tensor_count: u64 = 0
+    data: Vec<u8> = []
+    seed: u64
+}
+
+priv fn put_text(mut to: Vec<u8>, text: str) {
+    to.push_u64_le(text.len())
+    to.push_str(text)
+}
+
+/// A key, and the type of the value that the caller appends.
+priv fn GgufFiller.key(mut b: GgufFiller, name: str, kind: u32) {
+    put_text(mut b.kvs, name)
+    b.kvs.push_u32_le(kind)
+    b.kv_count += 1
+}
+
+priv fn GgufFiller.count(mut b: GgufFiller, name: str, x: u32) {
+    b.key("qwen35.$name", 4)
+    b.kvs.push_u32_le(x)
+}
+
+priv fn GgufFiller.tensor(mut b: GgufFiller, name: str, dims: [u64], code: u32, bytes: [u8]) {
+    put_text(mut b.tensors, name)
+    b.tensors.push_u32_le(dims.len().to_u32())
+    for d in dims { b.tensors.push_u64_le(d) }
+    b.tensors.push_u32_le(code)
+    while b.data.len() % 32 != 0 { b.data.push(0) }
+    b.tensors.push_u64_le(b.data.len())
+    b.data.push_bytes(bytes)
+    b.tensor_count += 1
+}
+
+/// Floats between `middle - size` and `middle + size`.
+priv fn GgufFiller.floats(mut b: GgufFiller, name: str, dims: [u64], size: f32, middle: f32) {
+    let n: u64 = 1
+    for d in dims { n *= d }
+    let bytes: Vec<u8> = []
+    for x in qwen35.quant.random_floats(mut b.seed, n, size) { bytes.push_u32_le((x + middle).to_bits()) }
+    b.tensor(name, dims, 0, bytes)
+}
+
+priv fn GgufFiller.matrix(mut b: GgufFiller, name: str, rows: u64, cols: u64, form: qwen35.quant.Form, size: f32) {
+    let code: u32 = match form {
+        .Q8_0 => 8
+        .Q4_K => 12
+        .Q6_K => 14
+        _ => 1
+    }
+    let made: qwen35.quant.Form = if form is .Q8_0 | .Q4_K | .Q6_K { form } else { .F16 }
+    let bytes = qwen35.quant.random_matrix(made, rows, cols, size, mut b.seed)
+    b.tensor(name, [cols, rows], code, bytes)
+}
+
+priv fn GgufFiller.layer(mut b: GgufFiller, at: str, full: bool) {
+    b.floats("$at.attn_norm.weight", [256], 0.3, 0.2)
+    b.floats("$at.post_attention_norm.weight", [256], 0.3, 0.1)
+    b.matrix("$at.ffn_gate.weight", 512, 256, .Q4_K, 0.15)
+    b.matrix("$at.ffn_up.weight", 512, 256, .Q4_K, 0.15)
+    b.matrix("$at.ffn_down.weight", 256, 512, .Q6_K, 0.1)
+    if full {
+        b.matrix("$at.attn_q.weight", 512, 256, .Q4_K, 0.15)
+        b.matrix("$at.attn_k.weight", 128, 256, .Q4_K, 0.15)
+        b.matrix("$at.attn_v.weight", 128, 256, .Q6_K, 0.15)
+        b.matrix("$at.attn_output.weight", 256, 256, .Q4_K, 0.2)
+        b.floats("$at.attn_q_norm.weight", [64], 0.3, 0.4)
+        return b.floats("$at.attn_k_norm.weight", [64], 0.3, 0.4)
+    }
+    b.matrix("$at.attn_qkv.weight", 384, 256, .Q6_K, 0.3)
+    b.matrix("$at.attn_gate.weight", 256, 256, .Q4_K, 0.3)
+    b.matrix("$at.ssm_out.weight", 256, 256, .Q4_K, 0.2)
+    b.matrix("$at.ssm_alpha.weight", 4, 256, .Q4_K, 0.05)
+    b.matrix("$at.ssm_beta.weight", 4, 256, .Q4_K, 0.1)
+    b.floats("$at.ssm_conv1d.weight", [4, 384], 0.5, 0.1)
+    b.floats("$at.ssm_a", [4], 0.9, -1.0)
+    b.floats("$at.ssm_dt.bias", [4], 1.0, -2.0)
+    b.floats("$at.ssm_norm.weight", [64], 0.3, 0.9)
+}
+
+/// The whole file. With `untied`, it has an output matrix of its own. Without `kinds`, the layers' kinds follow from an
+/// interval.
+priv fn small_gguf(seed: u64, untied: bool, kinds: bool) -> Vec<u8> {
+    let b = GgufFiller { seed }
+    b.key("general.architecture", 8)
+    put_text(mut b.kvs, "qwen35")
+    for (name, x) in [("block_count", 6u32), ("nextn_predict_layers", 1), ("context_length", 512), ("embedding_length", 256), ("feed_forward_length", 512), ("attention.head_count", 4), ("attention.head_count_kv", 2), ("attention.key_length", 64), ("attention.value_length", 64), ("rope.dimension_count", 16), ("full_attention_interval", 3), ("ssm.conv_kernel", 4), ("ssm.state_size", 32), ("ssm.group_count", 2), ("ssm.time_step_rank", 4), ("ssm.inner_size", 256)] { b.count(name, x) }
+    for (name, x) in [("rope.freq_base", 10000.0f32), ("attention.layer_norm_rms_epsilon", 0.000001)] {
+        b.key("qwen35.$name", 6)
+        b.kvs.push_u32_le(x.to_bits())
+    }
+    if kinds {
+        b.key("qwen35.attention.recurrent_layers", 9)
+        b.kvs.push_u32_le(7)
+        b.kvs.push_u64_le(6)
+        for x in [1u8, 1, 0, 1, 0, 0] { b.kvs.push(x) }
+    }
+    b.matrix("token_embd.weight", 320, 256, .Q6_K, 1.0)
+    if untied { b.matrix("output.weight", 320, 256, .Q8_0, 1.0) }
+    b.floats("output_norm.weight", [256], 0.3, 0.5)
+    for l in 0..5u64 { b.layer("blk.$l", if kinds { l == 2 || l == 4 } else { l == 2 }) }
+    b.layer("blk.5", true)
+    b.matrix("blk.5.nextn.eh_proj.weight", 256, 512, .Q4_K, 0.1)
+    b.floats("blk.5.nextn.enorm.weight", [256], 0.2, 0.6)
+    b.floats("blk.5.nextn.hnorm.weight", [256], 0.2, 0.7)
+    if untied { b.floats("blk.5.nextn.shared_head_norm.weight", [256], 0.3, 0.5) }
+    let out: Vec<u8> = []
+    out.push_str("GGUF")
+    out.push_u32_le(3)
+    out.push_u64_le(b.tensor_count)
+    out.push_u64_le(b.kv_count)
+    out.push_bytes(b.kvs)
+    out.push_bytes(b.tensors)
+    while out.len() % 32 != 0 { out.push(0) }
+    out.push_bytes(b.data)
+    out
+}
+
+/// The bits of the logits after the checks' tokens, fed `step` at a time.
+priv fn bits_after(m: Model, step: u64) -> Vec<u32> needs { LinearBackend, std.tasks.Tasks } fails { Error, BackendError } { [x.to_bits() for x in qwen35.tiny.run(m, qwen35.tiny.TOKENS, step, .F16)?] }
+
+test "a GGUF model of mixed formats matches the f64 definition, wherever its matrices lie" {
+    provide { std.tasks.PoolTasks, qwen35.memory.Win32, qwen35.memory.Copies, std.Unsafe } {
+        for untied in [false, true] {
+            let d = small_gguf(if untied { 5 } else { 11 }, untied, true)
+            let g = qwen35.gguf.parse(d)?
+            let c = Config.from_gguf(g, d)?
+            assert c.full == [false, false, true, false, true] && c.mtp && c.vocab == 320 && c.hidden == 512 && c.turning == 16
+            assert c.delta.heads == 4 && c.delta.key_heads == 2 && c.delta.key == 32 && c.delta.value == 64 && c.delta.repeat_mod
+            let before: Vec<u32> = []
+            for split in [false, true] {
+                let (npu, cpu, head) = gguf_sizes(g, d, c, true, split)?
+                assert (cpu > 0) == split && head == aligned(320 * 210) + if untied { aligned(320 * 272) } else { 0 }
+                let pages = qwen35.memory.alloc_pages(4096 + npu + cpu + head)?
+                defer qwen35.memory.free_pages(pages)
+                let at = pages + 4096
+                let (room, cpu_room, head_room) = (qwen35.memory.bytes_at(pages, at, npu), qwen35.memory.bytes_at(pages, at + npu, cpu), qwen35.memory.bytes_at(pages, at + npu + cpu, head))
+                let m = Model.load_gguf(c.clone(), g, d, true, room, cpu_room, head_room, split)?
+
+                // The layout: neighbors of one format are one matrix, and only what the NPU takes lies in its memory.
+                let (npu_end, cpu_end) = (0u64, 0u64)
+                for s in m.matrices() {
+                    assert s.at % ALIGN == 0 && s.in_npu == (!split || s.form == .Q4_K)
+                    let end = aligned(s.at + s.rows * s.form.row_bytes(s.cols))
+                    if s.in_npu { npu_end = std.num.max(npu_end, end) } else { cpu_end = std.num.max(cpu_end, end) }
+                }
+                assert npu_end == npu && cpu_end == cpu
+                let .Linear(a) = m.layers[0].mixer else { fail Error.BadConfig { key: "a linear layer" } }
+                let .Full(b) = m.layers[2].mixer else { fail Error.BadConfig { key: "a full layer" } }
+                assert [p.rows for p in a.wide.parts] == [384u64, 256] && [p.rows for p in b.wide.parts] == [640u64, 128] && [p.rows for p in m.layers[0].mlp.wide.parts] == [1024u64]
+                assert m.embed().form == .Q6_K && m.head().form == (if untied { qwen35.quant.Form.Q8_0 } else { .Q6_K })
+
+                // The bytes, and the small weights as the file has them.
+                for (name, rows, slot, skip) in [("blk.2.attn_k.weight", 128u64, b.wide.parts[0], 512u64), ("blk.2.attn_v.weight", 128, b.wide.parts[1], 0), ("blk.0.attn_gate.weight", 256, a.wide.parts[1], 0)] {
+                    let w = m.weight(slot)
+                    let want = g.matrix(d, name, rows, 256)?.1
+                    let each = w.form.row_bytes(256)
+                    assert std.slice.eq(w.data[skip * each..(skip + rows) * each], want)
+                }
+                let (decay, taps) = (g.floats(d, "blk.0.ssm_a", 4)?, g.matrix_floats(d, "blk.0.ssm_conv1d.weight", 384, 4)?)
+                for i in 0..4u64 { assert a.cell.rate[i] == -decay[i] && a.cell.rate[i] > 0.0 && a.cell.taps[i * 384 + 5] == taps[5 * 4 + i] }
+                assert a.norm == g.floats(d, "blk.0.attn_norm.weight", 256)? && m.norm == g.floats(d, "output_norm.weight", 256)?
+
+                let tokens = qwen35.tiny.TOKENS
+                let truth = m.reference(tokens, 33)
+                provide { LinearBackend.Reference } {
+                    let s = State.new(m, 32, 8, .F16, true)
+                    forward(mut s, m, tokens, false)?
+                    assert qwen35.tiny.spread(truth.logits, s.logits[0..320]) < 1.0e-4
+                    let _ = draft(mut s, m, 33)?
+                    assert qwen35.tiny.spread(truth.guess, s.guess) < 3.0e-4
+                }
+                provide { LinearBackend.CpuPool } {
+                    let all = bits_after(m, 13)?
+                    assert qwen35.tiny.spread(truth.logits, [std.f32.from_bits(x) for x in all]) < 0.08
+                    for step in [1u64, 2, 3, 5] { assert bits_after(m, step)? == all }
+                    // Where a matrix lies makes no difference.
+                    if split { assert all == before }
+                    before = move all
+
+                    let s = State.new(m, 64, 8, .F16, true)
+                    let allocs = std.perf.heap_allocs()
+                    for _ in 0..2u64 { forward(mut s, m, tokens, false)? }
+                    for t in 0..6u32 {
+                        let next = draft(mut s, m, t)?
+                        forward(mut s, m, [t, next], true)?
+                        if t % 2 == 0 { s.undo() }
+                    }
+                    forward(mut s, m, [3], false)?
+                    assert std.perf.heap_allocs() == allocs
+                }
+            }
+        }
+    }
+}
+
+test "a GGUF file's kinds of layer may follow from an interval, and files this engine can't run are refused" {
+    let d = small_gguf(3, false, false)
+    let c = Config.from_gguf(qwen35.gguf.parse(d)?, d)?
+    assert c.full == [false, false, true, false, false] && c.layers() == 5
+    // What the NPU's memory has no more room for goes elsewhere, even from the middle of a group.
+    let g = qwen35.gguf.parse(d)?
+    let l = Layout { split: true, npu: NPU_LIMIT - 512 * 144 }
+    let (slots, spots) = l.place(g, d, mlp_groups(c, "blk.0").0)?
+    assert slots.len() == 2 && slots[0].in_npu && !slots[1].in_npu && spots[1] == (false, 0) && l.npu == NPU_LIMIT && l.cpu == 512 * 144
+    // Each value is the `u32` after its key and type.
+    for (key, x) in [("ssm.conv_kernel", 5u32), ("ssm.group_count", 3), ("ssm.time_step_rank", 3), ("ssm.inner_size", 250), ("attention.value_length", 32), ("nextn_predict_layers", 2), ("block_count", 1), ("full_attention_interval", 0), ("feed_forward_length", 65536), ("rope.dimension_count", 128), ("attention.head_count", 0)] {
+        let bad = d.clone()
+        let name = "qwen35.$key"
+        let at: u64 = 0
+        while !std.slice.eq(bad[at..at + name.len()], name) { at += 1 }
+        std.bytes.store_u32_le_slice(mut bad, at + name.len() + 4, x)
+        let refused = false
+        let _ = Config.from_gguf(qwen35.gguf.parse(bad)?, bad) catch { _ => {
+            refused = true
+            c.clone()
+        } }
+        assert refused
+    }
 }

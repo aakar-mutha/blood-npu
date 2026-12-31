@@ -23,10 +23,24 @@ pub struct Shape {
     /// Widths of a head's keys and values.
     pub key: u64
     pub value: u64
+    /// Number of key/query heads; 0 means equal to `heads` (value heads).
+    pub key_heads: u64 = 0
+    /// How `heads` maps onto `key_heads`: `true` uses `h % key_heads` (GGUF), `false` uses `h / (heads / key_heads)` (HF).
+    pub repeat_mod: bool = false
+}
+
+/// Key/query head count.
+pub fn Shape.k_heads(s: Shape) -> u64 { if s.key_heads == 0 { s.heads } else { s.key_heads } }
+
+/// Key/query head index for value head `h`.
+@inline(always)
+priv fn Shape.k_head_of(s: Shape, h: u64) -> u64 {
+    let kh = s.k_heads()
+    if kh == s.heads { h } else if s.repeat_mod { h % kh } else { h / (s.heads / kh) }
 }
 
 /// Queries, keys and values together.
-pub fn Shape.width(s: Shape) -> u64 { s.heads * (2 * s.key + s.value) }
+pub fn Shape.width(s: Shape) -> u64 { 2 * s.k_heads() * s.key + s.heads * s.value }
 priv fn Shape.lanes(s: Shape) -> u64 { s.heads * s.value / ROWS }
 
 /// A layer's small weights.
@@ -174,9 +188,12 @@ priv fn prepare(mut out: [f32], w: Cell, s: Shape, x: [f32], x0: [f32], x1: [f32
     let width = s.width()
     convolve(mut out[0..width], w.taps, x0, x1, x2, x3)
     let scale = 1.0 / std.f32.sqrt(s.key.to_f32())
-    for h in 0..s.heads {
+    let kh = s.k_heads()
+    for h in 0..kh {
         unit(mut out[h * s.key..(h + 1) * s.key], scale)
-        unit(mut out[(s.heads + h) * s.key..(s.heads + h + 1) * s.key], 1.0)
+        unit(mut out[(kh + h) * s.key..(kh + h + 1) * s.key], 1.0)
+    }
+    for h in 0..s.heads {
         let a = product(w.a.view_of()[h * x.len()..(h + 1) * x.len()], x) + w.shift[h]
         let b = product(w.b.view_of()[h * x.len()..(h + 1) * x.len()], x)
         out[width + h] = std.f64.exp(-w.rate[h].to_f64() * softplus(a.to_f64())).to_f32()
@@ -229,7 +246,9 @@ priv fn Lane.step_all(mut l: Lane, s: Shape, rows: [f32], stride: u64, at: u64, 
     let per = s.value / ROWS
     let head = at / per
     let d = s.key
-    let (qs, ks, vs) = (head * d, (s.heads + head) * d, 2 * s.heads * d + head * s.value + at % per * ROWS)
+    let kh_n = s.k_heads()
+    let kh = s.k_head_of(head)
+    let (qs, ks, vs) = (kh * d, (kh_n + kh) * d, 2 * kh_n * d + head * s.value + at % per * ROWS)
     let gates = s.width() + head
     // What each row of the memory answers to the key at hand, before it fades.
     let seen: [f32; 32] = [0.0; 32]
@@ -340,8 +359,10 @@ pub fn reference(w: Cell, s: Shape, x: Vec<Vec<f64>>, wide: Vec<Vec<f64>>) -> Ve
             sum / (1.0 + std.f64.exp(-sum))
         }
         let row: Vec<f64> = []
+        let kh_n = s.k_heads()
         for h in 0..s.heads {
-            let (q, k) = (unit_f64(c, h * s.key, s.key), unit_f64(c, (s.heads + h) * s.key, s.key))
+            let kh = s.k_head_of(h)
+            let (q, k) = (unit_f64(c, kh * s.key, s.key), unit_f64(c, (kh_n + kh) * s.key, s.key))
             let (a, b) = (w.shift[h].to_f64(), 0.0f64)
             for i in 0..dim {
                 a += w.a[h * dim + i].to_f64() * x[t][i]
@@ -354,7 +375,7 @@ pub fn reference(w: Cell, s: Shape, x: Vec<Vec<f64>>, wide: Vec<Vec<f64>>) -> Ve
                 let base = (h * s.value + v) * s.key
                 let held: f64 = 0.0
                 for i in 0..s.key { held += alpha * memory[base + i] * k[i] }
-                let delta = (c[2 * s.heads * s.key + h * s.value + v] - held) * beta
+                let delta = (c[2 * kh_n * s.key + h * s.value + v] - held) * beta
                 let sum: f64 = 0.0
                 for i in 0..s.key {
                     memory[base + i] = alpha * memory[base + i] + k[i] * delta
@@ -446,4 +467,39 @@ test "sizes are predicted exactly" {
     for l in m.lanes { n += l.len() }
     for l in m.kept { n += l.len() }
     assert 4 * n == memory_size(s, true)
+}
+
+test "GQA DeltaNet (value heads > key heads) matches f64 reference for mod and interleaved modes" {
+    provide { std.tasks.PoolTasks } {
+        for repeat_mod in [false, true] {
+            let s = Shape { heads: 4, key: 32, value: 64, key_heads: 2, repeat_mod }
+            let (dim, n) = (32u64, 11u64)
+            let seed: u64 = if repeat_mod { 19 } else { 13 }
+            let w = Cell {
+                taps: qwen35.quant.random_floats(mut seed, TAPS * s.width(), 1.0)
+                rate: [0.05, 0.4, 1.2, 2.5]
+                shift: [-2.0, -0.2, 0.5, 1.5]
+                a: qwen35.quant.random_floats(mut seed, s.heads * dim, 0.3)
+                b: qwen35.quant.random_floats(mut seed, s.heads * dim, 0.3)
+                norm: Vec.from_fn(s.value) { i => 0.5 + i.to_f32() / 64.0 }
+                eps: 1.0e-6
+            }
+            let (each, stride) = (s.heads * s.value, s.width() + s.heads * s.value)
+            let x = qwen35.quant.random_floats(mut seed, n * dim, 2.0)
+            let wide = qwen35.quant.random_floats(mut seed, n * stride, 2.0)
+            let desk = Desk.new(s, n)
+            let all: Vec<f32> = Vec.filled(n * each, 0.0)
+            let m = Memory.new(s, false)
+            run(mut all, mut m, mut desk, w, s, x, wide, n, false)
+            let want = reference(w, s, Vec.from_fn(n) { t => Vec.from_fn(dim) { i => x[t * dim + i].to_f64() } }, Vec.from_fn(n) { t => Vec.from_fn(stride) { i => wide[t * stride + i].to_f64() } })
+            let (peak, off) = (0.0f64, 0.0f64)
+            for t in 0..n {
+                for i in 0..each {
+                    peak = std.f64.max(peak, want[t][i].abs())
+                    off = std.f64.max(off, (want[t][i] - all[t * each + i].to_f64()).abs())
+                }
+            }
+            assert off / peak < 2.0e-5
+        }
+    }
 }

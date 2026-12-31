@@ -79,9 +79,10 @@ pub fn Tri.close(move t: Tri) needs { qwen35.memory.Win32, qwen35.npu.Abi, std.U
 }
 
 /// Runs each matrix once for one vector, now that they are in place, without the flag that says the DSP's cache is
-/// right about them: it drops what that held for these addresses.
+/// right about them: it drops what that held for these addresses. Those that only the CPU multiplies are left out.
 pub fn Work.warm(w: Work, slots: [qwen35.quant.Slot]) needs { qwen35.npu.Calls, qwen35.memory.Copies, std.Unsafe } fails { qwen35.npu.Error } {
     for s in slots {
+        if !s.in_npu || !qwen35.npu.takes(s.form, s.cols) { continue }
         qwen35.memory.Copies.copy_out(w.io.addr, Vec.filled(s.cols, 0.0f32), s.cols * 4)
         let p = w.prepare(s, s.at)
         let code: u32 = 1

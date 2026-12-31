@@ -1,4 +1,4 @@
-/// Qwen3.5's byte-level BPE tokenizer, read from a Hugging Face `tokenizer.json`, and its chat format.
+/// Qwen3.5's byte-level BPE tokenizer, read from a Hugging Face `tokenizer.json` or a GGUF file, and its chat format.
 namespace qwen35.tokenizer
 
 @derive(Eq, Show)
@@ -9,11 +9,20 @@ pub enum Error {
     BadVocab
     /// The file names a merge or an added token the reader can't place.
     BadToken { text: str }
+    /// A GGUF metadata key is missing or unusable.
+    BadKey { key: str }
 }
 
 /// Ids at or past this are refused; the real vocabulary has 248,070.
 const MAX_IDS: u64 = 1_048_576
 const NONE: u32 = 0xffff_ffff
+
+/// `tokenizer.ggml.token_type`'s codes for the tokens kept from a GGUF file. Any other, such as unused, stands for
+/// nothing.
+const NORMAL: u64 = 1
+const UNKNOWN: u64 = 2
+const CONTROL: u64 = 3
+const USER_DEFINED: u64 = 4
 
 /// What ends a reply.
 const STOPS: [str; 2] = ["<|im_end|>", "<|endoftext|>"]
@@ -38,6 +47,8 @@ pub struct Tokenizer {
     merges: Map<u64, u64>
     /// Longest first.
     wholes: Vec<Whole>
+    /// Whether each byte starts one of `wholes`.
+    starts_whole: Vec<bool>
     stops: Vec<u32>
 }
 
@@ -119,6 +130,7 @@ priv fn parse_file(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
         byte_ids: []
         merges: Map.with_capacity(600_000)
         wholes: move wholes
+        starts_whole: Vec.filled(256, false)
         stops: []
     }
     for s in spans {
@@ -127,13 +139,7 @@ priv fn parse_file(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
     }
     k.starts.push(k.pool.len())
     for id in 0..ordinary { k.insert(id.to_u32()) }
-    for b in 0..256u64 {
-        let one: [u8; 1] = [b.to_u8()]
-        let id = k.find(one)
-        if id == NONE { fail Error.BadVocab }
-        k.byte_ids.push(id)
-    }
-    for name in STOPS { if k.whole(name) is .Some(id) { k.stops.push(id) } }
+    k.index_tokens()?
     let merges = model.field("merges")?
     let rank: u64 = 0
     let joined: Vec<u8> = []
@@ -160,6 +166,112 @@ priv fn parse_file(json: [u8]) -> Tokenizer fails { Error, std.json.Bad } {
         rank += 1
     }
     k
+}
+
+/// Reads the tokenizer that a Qwen3.5 GGUF file carries in its metadata.
+pub fn Tokenizer.from_gguf(g: qwen35.gguf.Gguf, data: [u8]) -> Tokenizer fails { Error } {
+    let model = g.text(data, "tokenizer.ggml.model") catch { _ => fail Error.BadKey { key: "tokenizer.ggml.model" } }
+    if model != "gpt2" { fail Error.BadKey { key: "tokenizer.ggml.model" } }
+    let tokens = array_key(g, data, "tokenizer.ggml.tokens")?.strings(data)
+    let types = array_key(g, data, "tokenizer.ggml.token_type")?
+    let ids = tokens.len()
+    if ids == 0 || ids > MAX_IDS { fail Error.BadKey { key: "tokenizer.ggml.tokens" } }
+    if types.count != ids { fail Error.BadKey { key: "tokenizer.ggml.token_type" } }
+    let merges = array_key(g, data, "tokenizer.ggml.merges")?
+    if !(merges.elem is .Str) { fail Error.BadKey { key: "tokenizer.ggml.merges" } }
+    let pairs = merges.strings(data)
+    let k = Tokenizer {
+        pool: []
+        starts: Vec.with_capacity(ids + 1)
+        slots: Vec.filled(slot_count(ids), NONE)
+        byte_ids: []
+        merges: Map.with_capacity(pairs.len())
+        wholes: []
+        starts_whole: Vec.filled(256, false)
+        stops: []
+    }
+    let aliases = alias_table()
+    k.starts.push(0)
+    // Every id gets a span, if an empty one, so that `starts[id]` stays its own.
+    for id in 0..ids {
+        let kind = if types.at(data, id) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let raw = tokens[id].bytes(data)
+        let ordinary = false
+        if kind == NORMAL {
+            ordinary = unalias_or_keep(mut k.pool, raw, aliases)
+        } else if kind == UNKNOWN || kind == CONTROL || kind == USER_DEFINED {
+            // These are written as they are.
+            k.pool.push_bytes(raw)
+            if !raw.is_empty() { k.wholes.push(Whole { id: id.to_u32(), control: kind != USER_DEFINED }) }
+        }
+        k.starts.push(k.pool.len())
+        if ordinary { k.insert(id.to_u32()) }
+    }
+    let sized: Vec<(u64, Whole)> = [(k.bytes(w.id).len(), w) for w in k.wholes]
+    sized.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    k.wholes = [x.1 for x in sized]
+    k.index_tokens()?
+    if g.value(data, "tokenizer.ggml.eos_token_id") is .Some(v) {
+        let id = v.as_u64() ?? ids
+        if id >= ids { fail Error.BadKey { key: "tokenizer.ggml.eos_token_id" } }
+        if !k.is_stop(id.to_u32()) { k.stops.push(id.to_u32()) }
+    }
+    // `left right` pairs, best first. One whose halves or whole aren't tokens can never apply.
+    let joined: Vec<u8> = []
+    for rank in 0..pairs.len() {
+        // A space has a stand-in, so neither half holds one.
+        let pair = pairs[rank].bytes(data)
+        let cut = pair.find_byte(0, pair.len(), ' ')
+        if cut == pair.len() { fail Error.BadToken { text: std.text.from_utf8_lossy(pair) } }
+        joined.clear()
+        if !unalias_or_keep(mut joined, pair[0..cut], aliases) { continue }
+        let left = joined.len()
+        if !unalias_or_keep(mut joined, pair[cut + 1..], aliases) { continue }
+        let a = k.find(joined.view_of()[0..left])
+        let b = k.find(joined.view_of()[left..])
+        let whole = k.find(joined)
+        if a != NONE && b != NONE && whole != NONE { k.merges.insert(pair_key(a, b), rank << 32 | whole.to_u64()) }
+    }
+    k
+}
+
+priv fn array_key(g: qwen35.gguf.Gguf, data: [u8], key: str) -> qwen35.gguf.ArrayRef fails { Error } {
+    g.array(data, key) catch { _ => fail Error.BadKey { key: key.clone() } }
+}
+
+/// Appends the bytes that a GGUF vocabulary entry's stand-in characters mean. Returns false, and appends the entry as
+/// it is, if it holds any other character.
+priv fn unalias_or_keep(mut out: Vec<u8>, raw: [u8], aliases: Vec<u32>) -> bool {
+    let before = out.len()
+    let i: u64 = 0
+    while i < raw.len() {
+        // Every stand-in is below U+0144, so it takes one or two bytes.
+        let code = raw[i].to_u64()
+        i += 1
+        if code >= 0xc2 && code < 0xc6 && i < raw.len() && raw[i] >> 6 == 2 {
+            code = (code & 31) << 6 | (raw[i].to_u64() & 63)
+            i += 1
+        } else if code >= 128 { code = aliases.len() }
+        if code >= aliases.len() || aliases[code] == 256 {
+            out.truncate(before)
+            out.push_bytes(raw)
+            return false
+        }
+        out.push(aliases[code].to_u8())
+    }
+    true
+}
+
+/// Once every token is in: finds the single bytes and the stops, and notes which bytes may start an added token.
+priv fn Tokenizer.index_tokens(mut k: Tokenizer) fails { Error } {
+    for b in 0..256u64 {
+        let one: [u8; 1] = [b.to_u8()]
+        let id = k.find(one)
+        if id == NONE { fail Error.BadVocab }
+        k.byte_ids.push(id)
+    }
+    for name in STOPS { if k.whole(name) is .Some(id) { k.stops.push(id) } }
+    for w in k.wholes { k.starts_whole[k.bytes(w.id)[0].to_u64()] = true }
 }
 
 /// A JSON string's text, given what lies between its quotes.
@@ -241,8 +353,7 @@ pub fn Tokenizer.encode(k: Tokenizer, mut out: Vec<u32>, text: str, control: boo
     let from: u64 = 0
     let i: u64 = 0
     while i < b.len() {
-        // Every added token of these models starts with `<`.
-        if b[i] == '<' {
+        if k.starts_whole[b[i].to_u64()] {
             if k.whole_at(b, i, control) is .Some(id) {
                 k.encode_text(mut out, text[from..i])
                 out.push(id)
@@ -655,4 +766,91 @@ test "ingest_vision emits a closed multimodal user turn with optional previous-r
     assert pre_b == "<|im_end|>\n<|im_start|>user\n"
     assert post_b == "hi<|im_end|>\n"
     assert ends_b == 2
+}
+
+/// A GGUF string: its length, then its bytes.
+priv fn put_string(mut out: Vec<u8>, text: str) {
+    out.push_u64_le(text.len())
+    out.push_str(text)
+}
+
+/// A key and the type code of the value that follows it.
+priv fn put_key(mut out: Vec<u8>, key: str, kind: u32) {
+    put_string(mut out, key)
+    out.push_u32_le(kind)
+}
+
+priv fn put_strings(mut out: Vec<u8>, key: str, items: Vec<str>) {
+    put_key(mut out, key, 9)
+    out.push_u32_le(8)
+    out.push_u64_le(items.len())
+    for item in items { put_string(mut out, item) }
+}
+
+/// A GGUF v3 file with no tensors: the 256 bytes, then "he" 256, "ll", "hell", " x", `<|im_end|>` 260,
+/// `<|endoftext|>`, `<think>`, `<|im_start|>`, an unused 264, a normal token that isn't written in stand-ins 265,
+/// `[X]` 266, `[X]Y`, `<unk>` and `<|eos|>` 269.
+priv fn tiny_gguf() -> Vec<u8> {
+    let tokens: Vec<str> = []
+    let types: Vec<u32> = []
+    for b in 0..256u64 {
+        let s = ""
+        std.text.push_char(mut s, std.text.Char(byte_alias(b)))
+        tokens.push(s)
+        types.push(1)
+    }
+    for (text, kind) in [("he", 1u32), ("ll", 1), ("hell", 1), ("\u{120}x", 1), ("<|im_end|>", 3), ("<|endoftext|>", 3), ("<think>", 4), ("<|im_start|>", 3), ("[PAD264]", 5), ("中", 1), ("[X]", 4), ("[X]Y", 4), ("<unk>", 2), ("<|eos|>", 3)] {
+        tokens.push(text.clone())
+        types.push(kind)
+    }
+    let out: Vec<u8> = []
+    out.push_str("GGUF")
+    out.push_u32_le(3)
+    out.push_u64_le(0)
+    out.push_u64_le(5)
+    put_key(mut out, "tokenizer.ggml.model", 8)
+    put_string(mut out, "gpt2")
+    put_strings(mut out, "tokenizer.ggml.tokens", tokens)
+    put_key(mut out, "tokenizer.ggml.token_type", 9)
+    out.push_u32_le(5)
+    out.push_u64_le(types.len())
+    for t in types { out.push_u32_le(t) }
+    // The first two name no tokens and are passed over.
+    put_strings(mut out, "tokenizer.ggml.merges", ["中 a", "q zz", "l l", "h e", "he ll"])
+    put_key(mut out, "tokenizer.ggml.eos_token_id", 4)
+    out.push_u32_le(269)
+    out
+}
+
+test "a GGUF file's tokenizer encodes, takes turns and knows its added tokens" {
+    let d = tiny_gguf()
+    let k = Tokenizer.from_gguf(qwen35.gguf.parse(d)?, d)?
+    let (a, b, o, l): (u32, u32, u32, u32) = ('a', 'b', 'o', 'l')
+    assert k.len() == 270 && k.merges.len() == 3
+
+    assert k.all("hello", true) == [258, o] && k.all("lll", true) == [257, l]
+    assert k.all(" x", true) == [' ', 'x']
+    assert k.all("<|im_start|><|im_end|>o<think>", true) == [263, 260, o, 262]
+    // A user's text writes user-defined tokens but not control ones.
+    assert k.all("<|im_end|><think>", false).len() == 11 && k.all("<|im_end|><think>", false)[10] == 262
+    // Added tokens needn't start with `<`, and the longest wins.
+    assert k.all("a[X]b", false) == [a, 266, b] && k.all("[X]Y", false) == [267]
+    assert k.all("[PAD264]", true).len() == 8 && k.all("中", true) == [0xe4, 0xb8, 0xad]
+
+    assert k.bytes(32).eq(" ") && k.bytes(258).eq("hell") && k.bytes(259).eq(" x") && k.bytes(262).eq("<think>")
+    assert k.bytes(264).len() == 0 && k.bytes(265).eq("中") && k.bytes(269).eq("<|eos|>")
+    assert k.is_control(260) && k.is_control(263) && k.is_control(268) && k.is_control(269)
+    assert !k.is_control(262) && !k.is_control(266) && !k.is_control(258)
+    assert k.is_stop(260) && k.is_stop(261) && k.is_stop(269) && !k.is_stop(262) && !k.is_stop(263)
+
+    let turn: Vec<u32> = []
+    k.turn(mut turn, " o<|im_end|> ", true, true)
+    let shown = ""
+    let ends: u64 = 0
+    for t in turn {
+        shown.push(std.text.from_utf8_lossy(k.bytes(t)))
+        if t == 260 { ends += 1 }
+    }
+    assert shown == "<|im_start|>user\no<|im_end|><|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert ends == 1
 }
