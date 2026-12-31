@@ -11,12 +11,14 @@ pub enum Kind {
     Gguf
     /// A Hugging Face Qwen3.5 safetensors directory, for `qwen35.exe`.
     Qwen35
+    /// A Parakeet speech-to-text GGUF file, for `parakeet.exe`. It writes speech down and can't chat.
+    Parakeet
 }
 
-pub fn Kind.name(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf", .Qwen35 => "qwen35" } }
+pub fn Kind.name(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf", .Qwen35 => "qwen35", .Parakeet => "parakeet" } }
 
 /// The program that runs it, without the `.exe`.
-pub fn Kind.program(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf_runner", .Qwen35 => "qwen35" } }
+pub fn Kind.program(k: Kind) -> str { match k { .Puli => "puli", .Dory2 => "dory2", .Gguf => "gguf_runner", .Qwen35 => "qwen35", .Parakeet => "parakeet" } }
 
 /// A program and the arguments it always gets first.
 pub struct Engine {
@@ -50,6 +52,7 @@ pub fn Model.abilities(m: Model) -> str {
         .Dory2 => { parts.push("loops=1..${m.max_loops}") }
         .Gguf => { parts.push(if m.engine.is_some() { "KV f16/q8" } else { "listed only: no gguf_runner.exe" }) }
         .Qwen35 => { parts.push("DeltaNet + MTP, KV f16/q8") }
+        .Parakeet => { parts.push("STT (audio/transcriptions, Hexagon HMX NPU)") }
     }
     std.text.join(parts, ", ")
 }
@@ -67,18 +70,40 @@ pub fn find(models: Vec<Model>, name: str) -> Option<u64> {
     .None
 }
 
+/// The model for chats that name none: the smallest that can run, as it starts soonest. Never one that only
+/// transcribes.
+pub fn default_chat(models: Vec<Model>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..models.len() {
+        if models[i].engine.is_none() || models[i].kind == .Parakeet { continue }
+        if best is .Some(j) && models[j].size <= models[i].size { continue }
+        best = .Some(i)
+    }
+    best
+}
+
 /// How deep below the models directory a model may lie.
 const DEPTH: u64 = 3
 
 /// Every model under `dir`, by id. The engines are looked for from each of `homes`, in order. Anything
-/// unreadable is left out.
-pub fn discover(dir: str, homes: Vec<str>) -> Vec<Model> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// unreadable is left out. Speech-to-text models are also looked for in `speech`, which may be empty or
+/// missing. Whatever else lies there, such as voice detectors, is for other programs.
+pub fn discover(dir: str, speech: str, homes: Vec<str>) -> Vec<Model> needs { std.sys.Fs } fails { std.sys.IoError } {
     let found: Vec<Model> = []
     scan(mut found, dir, homes, DEPTH)?
+    if !speech.is_empty() && exists(speech) {
+        let more: Vec<Model> = []
+        let _ = try scan(mut more, speech, homes, DEPTH)
+        let known: Vec<str> = [real_path(m.path) for m in found]
+        for m in more { if m.kind == .Parakeet && !known.contains(real_path(m.path)) { found.push(m.clone()) } }
+    }
     found.sort_by { a, b => a.id.cmp(b.id) }
     settle_ids(mut found)
     found
 }
+
+/// A path to compare with others: Windows ignores case, and takes either slash.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.resolve(path) ?? path.clone()).replace("\\", "/").lower() }
 
 priv fn dir_model(dir: str, homes: Vec<str>) -> Option<Model> needs { std.sys.Fs } {
     if puli_model(dir, homes) is .Some(m) { return .Some(m) }
@@ -203,12 +228,18 @@ priv fn describe(path: str, file: str, h: blood_infer.gguf.Header, size: u64) ->
     let looped = h.max_loops.is_some() || h.loops.is_some()
     let named = "${h.architecture} ${h.name} $file".lower()
     let is_dory = h.architecture == "dory2" || (looped && (named.contains("dory") || named.contains("nemotron")))
+    let kind: Kind = if h.architecture == "parakeet" { .Parakeet } else if is_dory { .Dory2 } else if h.architecture == "qwen35" { .Qwen35 } else { .Gguf }
     Model {
         id: short
         aliases: [full]
         path: path.clone()
-        kind: if is_dory { .Dory2 } else { .Gguf }
-        family: if is_dory { "Dory 2.0 looped GDP" } else { "GGUF ${h.architecture}" }
+        kind
+        family: match kind {
+            .Parakeet => "NVIDIA Parakeet FastConformer RNN-T"
+            .Dory2 => "Dory 2.0 looped GDP"
+            .Qwen35 => "Qwen3.5 Gated DeltaNet (GGUF)"
+            _ => "GGUF ${h.architecture}"
+        }
         architecture: h.architecture.clone()
         quant
         size
@@ -284,7 +315,7 @@ test "models are found, named and matched to engines" {
         std.sys.Fs.write(std.path.join(models, "llama-Q4_0.gguf"), blood_infer.gguf.sample([("general.architecture", "llama")], [("general.file_type", 2)]).into_vec())?
         std.sys.write_text(std.path.join(models, "broken.gguf"), "GGU")?
 
-        let found = discover(models, [home.clone()])?
+        let found = discover(models, "", [home.clone()])?
         assert found.len() == 3
         assert found[0].id == "dory9" && found[0].kind == .Dory2 && found[0].engine.is_none() && found[0].max_loops == 4
         assert found[1].id == "llama" && found[1].kind == .Gguf && found[1].quant == "Q4_0" && found[1].tensors == 5 && found[1].engine.is_none()
@@ -293,6 +324,40 @@ test "models are found, named and matched to engines" {
         assert find(found, "Dory9-Q8_0") == .Some(0) && find(found, "TINY-PULI") == .Some(2) && find(found, "gpt-4") == .None
         assert at_path(puli, [home.clone()]).is_some() && at_path(std.path.join(models, "Empty"), []).is_none()
         assert default_dir(std.path.join(root, "a/b")) == .Some(std.path.normalize(models))
+    }
+}
+
+test "speech models are found in their own directory, and are never the default for chats" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("blood-infer")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path()
+        let models = std.path.join(root, "models")
+        let speech = std.path.join(root, "speech/models")
+        let homes: Vec<str> = [root.clone()]
+        std.sys.Fs.make_dir_all(models)?
+        std.sys.Fs.make_dir_all(speech)?
+        for name in ["gguf_runner.exe", "parakeet.exe"] { std.sys.write_text(std.path.join(root, name), "")? }
+        let ears = blood_infer.gguf.sample([("general.architecture", "parakeet")], [("general.file_type", 7)])
+        std.sys.Fs.write(std.path.join(speech, "Parakeet-EN-Q8_0.gguf"), ears.clone().into_vec())?
+        std.sys.Fs.write(std.path.join(speech, "vad.gguf"), blood_infer.gguf.sample([("general.architecture", "silero_vad")], []).into_vec())?
+
+        // Without a chat model there is no default.
+        let alone = discover(models, speech, homes)?
+        assert alone.len() == 1 && default_chat(alone) == .None
+        assert alone[0].id == "parakeet-en" && alone[0].kind == .Parakeet && alone[0].engine.is_some()
+        assert alone[0].family == "NVIDIA Parakeet FastConformer RNN-T" && alone[0].abilities() == "STT (audio/transcriptions, Hexagon HMX NPU)"
+        assert find(alone, "PARAKEET-en-q8_0") == .Some(0)
+
+        // The chat model is the default, though it is larger and comes later.
+        let long = "x".repeat(500)
+        std.sys.Fs.write(std.path.join(models, "zebra.gguf"), blood_infer.gguf.sample([("general.architecture", "llama"), ("general.name", long)], []).into_vec())?
+        let both = discover(models, speech, homes)?
+        assert both.len() == 2 && both[1].id == "zebra" && both[1].size > both[0].size && default_chat(both) == .Some(1)
+
+        // A missing directory is no trouble, and one that is searched already adds nothing twice.
+        assert discover(models, std.path.join(root, "nowhere"), homes)?.len() == 1
+        assert discover(speech, speech, homes)?.len() == 2
     }
 }
 

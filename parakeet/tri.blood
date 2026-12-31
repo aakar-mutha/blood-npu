@@ -1,0 +1,487 @@
+/// The Hexagon v73 NPU for Parakeet: [[Fused]] runs the encoder's layers in one call (`--backend npu`), and [[Work]]
+/// a matrix product per call (`--backend tri`), which also takes over what [[Fused]] can't do.
+///
+/// All encoder weights sit in one zero-copy `rpcmem` buffer shared by the CPU and Hexagon DSP.
+/// Batches of any length `n >= min_batch` are automatically chunked into `<= BATCH` (128) tiles
+/// and executed on the Hexagon HMX tensor core (`OP_HMX_Q8_0`), while single-step RNN-T predictor
+/// & joint calls (`n = 1`) run on the Oryon NEON CPU directly from the same buffer.
+namespace parakeet.tri
+
+pub const BATCH: u64 = 1024
+pub const DEFAULT_MIN_BATCH: u64 = 8
+const PATIENCE: u64 = 3
+/// Room for [[parakeet.memory.floats_at]] in the page that holds the calls.
+const LOAN_AT: u64 = 2048
+const PIECE: u64 = 1 << 19
+const RELAXED: std.sync.Ordering = std.sync.Ordering.Relaxed
+
+struct Clocks {
+    products: std.sync.Atomic<u64>
+    /// Moving vectors that don't lie in the shared memory.
+    copies: std.sync.Atomic<u64>
+    call: std.sync.Atomic<u64>
+    dsp: std.sync.Atomic<u64>
+}
+
+priv fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+priv fn add(to: std.sync.Atomic<u64>, x: u64) { let _ = to.fetch_add(x, RELAXED) }
+
+pub struct Work {
+    npu: parakeet.npu.Caller
+    room: parakeet.npu.Shared
+    io: parakeet.npu.Shared
+    y_at: u64
+    /// Where the memory for [[Work.lend]] begins in `io`, and its floats.
+    lent_at: u64
+    lent: u64
+    call_at: u64
+    min_batch: u64
+    failed: std.sync.Atomic<u64>
+    streak: std.sync.Atomic<u64>
+    code: std.sync.Atomic<u64>
+    clocks: Clocks
+}
+
+pub linear struct Tri {
+    session: parakeet.npu.Session
+    pages: u64
+    pub room_at: u64
+    pub work: Work
+}
+
+priv fn page_up(x: u64) -> u64 { (x + 4095) / 4096 * 4096 }
+
+/// `lent` is how many floats the model may use of the memory shared with the DSP.
+pub fn Tri.open(bytes: u64, max_rows: u64, max_cols: u64, min_batch: u64, lent: u64) -> Tri
+    needs { parakeet.npu.Win32, parakeet.npu.Abi, parakeet.memory.Win32, std.Unsafe }
+    fails { parakeet.npu.Error, parakeet.memory.NoPages }
+{
+    let pages = parakeet.memory.alloc_pages(4096)?
+    errdefer parakeet.memory.free_pages(pages)
+    let session = parakeet.npu.Session.open()?
+    errdefer parakeet.npu.Session.close(move session)
+    let y_at = page_up(BATCH * max_cols * 4)
+    let lent_at = y_at + page_up(BATCH * max_rows * 4)
+    let io = session.share(lent_at + page_up(lent * 4))?
+    let room = session.share(page_up(bytes))?
+    let clocks = Clocks { products: zero(), copies: zero(), call: zero(), dsp: zero() }
+    let work = Work {
+        npu: session.caller, room, io, y_at, lent_at, lent, call_at: pages, min_batch,
+        failed: zero(), streak: zero(), code: zero(), clocks: move clocks
+    }
+    Tri { session: move session, pages, room_at: room.addr, work: move work }
+}
+
+/// Frames that [[Fused]] takes, 82 seconds.
+pub const MOST_FRAMES: u64 = 1024
+/// Frames whose 24 layers go into one call, 25.6 seconds. Such a call takes about 1.1 s, and attention, most of it, grows
+/// with the square of the frames. Windows resets the NPU for every process when a call takes too long, so that more
+/// frames get several calls of a few layers each.
+const FRAMES_AT_ONCE: u64 = 320
+const LAYERS_AT_ONCE: u64 = 24
+/// Where the page of the calls has that of [[Fused]].
+const FUSED_AT: u64 = 1024
+
+/// The DSP's own times, in microseconds, and the whole calls', in nanoseconds.
+struct Totals {
+    calls: std.sync.Atomic<u64>
+    call: std.sync.Atomic<u64>
+    dsp: std.sync.Atomic<u64>
+    hmx: std.sync.Atomic<u64>
+    hvx: std.sync.Atomic<u64>
+    attention: std.sync.Atomic<u64>
+    convolution: std.sync.Atomic<u64>
+    /// Utterances that took several calls, and those of more than [[MOST_FRAMES]].
+    split: std.sync.Atomic<u64>
+    long: std.sync.Atomic<u64>
+    failed: std.sync.Atomic<u64>
+}
+
+/// Layers for one call with `t` frames.
+priv fn layers_at_once(t: u64) -> u64 requires t > 0 { std.num.max(LAYERS_AT_ONCE * FRAMES_AT_ONCE * FRAMES_AT_ONCE / (t * t), 1) }
+
+/// The whole encoder on HMX and four HVX threads.
+///
+/// Its shared memory has a fixed place for each part, whatever the number of frames, because the DSP's cache may write
+/// back `scratch` late.
+pub struct Fused {
+    npu: parakeet.npu.Caller
+    io: parakeet.npu.Shared
+    call_at: u64
+    lent_at: u64
+    /// Everything but the flags, the number of frames and where their distances begin.
+    request: parakeet.npu.ParakeetReq
+    /// The DSP's cache has nothing old of the weights.
+    warmed: std.sync.Atomic<bool>
+    streak: std.sync.Atomic<u64>
+    code: std.sync.Atomic<u64>
+    totals: Totals
+}
+
+/// Bytes of `scratch` for `t` frames, from `parakeet_dsp.h`.
+priv fn scratch_bytes(t: u64, d: u64, ff: u64) -> u64 { 4 * (d * (8 * t - 2) + t * std.num.max(ff, 3 * d)) }
+
+/// Where the parts of [[Fused]]'s memory begin: `desc`, `in`, `dist`, `out` and `scratch`, then its end. Between two
+/// calls for the same frames, `in` and `out` hold what one layer hands to the next.
+priv fn parts(c: parakeet.model.Config) -> [u64; 6] {
+    let sizes: [u64; 5] = [
+        c.n_layers * 128, MOST_FRAMES * std.num.max(c.sub_width(), c.d_model) * 4, (2 * MOST_FRAMES - 1) * c.d_model * 4
+        MOST_FRAMES * std.num.max(c.joint_hidden, c.d_model) * 4, scratch_bytes(MOST_FRAMES, c.d_model, c.d_ff)
+    ]
+    let at: [u64; 6] = [0; 6]
+    for i in 0..5u64 { at[i + 1] = at[i] + page_up(sizes[i]) }
+    at
+}
+
+/// [[parakeet.memory.floats_at]], whose answer may be written. `own` only tells the compiler so.
+priv fn writable(mut own: [f32], cell: u64, at: u64, n: u64) -> [f32] needs { std.Unsafe } { if n == 0 { own } else { parakeet.memory.floats_at(cell, at, n) } }
+
+/// Gets the encoder of `m`, whose weights lie in `t`'s room, ready for the DSP, and has it work on a frame so that its
+/// cache takes in all of the weights.
+pub fn Tri.fuse(mut t: Tri, m: parakeet.model.Model) -> Fused
+    needs { parakeet.npu.Abi, parakeet.npu.Calls, parakeet.memory.Win32, std.Unsafe, std.tasks.Tasks } fails { parakeet.npu.Error }
+{
+    let c = m.config
+    let w = m.shared
+    let at = parts(c)
+    let io = t.session.share(at[5])?
+    let desc: std.ffi.MutPtr<parakeet.npu.ParakeetLayerDesc> = std.ffi.MutPtr.from_raw(io.addr + at[0])
+    for i in 0..w.layers.len() { desc.write_at(i, w.layers[i]) }
+    // Those for fewer frames are in the middle of these.
+    let none: Vec<f32> = []
+    let distances = writable(mut none, t.pages + LOAN_AT, io.addr + at[2], (2 * MOST_FRAMES - 1) * c.d_model)
+    parakeet.model.encode_distances(mut distances, MOST_FRAMES, c.d_model)
+    let nothing: Vec<f32> = []
+    let first = writable(mut nothing, t.pages + LOAN_AT, io.addr + at[1], c.sub_width())
+    std.slice.fill(mut first, 0.0)
+    let f = Fused {
+        npu: t.session.caller, io, call_at: t.pages + FUSED_AT, lent_at: t.pages + LOAN_AT
+        request: parakeet.npu.ParakeetReq {
+            d_model: c.d_model.to_u32(), d_ff: c.d_ff.to_u32(), n_heads: c.n_heads.to_u32(), n_layers: c.n_layers.to_u32()
+            joint_hidden: c.joint_hidden.to_u32(), sub_width: c.sub_width().to_u32(), w_buf: t.work.room.buf, io_buf: io.buf
+            desc_off: at[0].to_u32(), w_f32_off: w.floats_at.to_u32(), w_f32_bytes: w.floats_bytes.to_u32()
+            pre_w_off: w.enter_w.to_u32(), pre_b_off: w.enter_b.to_u32()
+            xscale: if c.xscaling { std.f32.sqrt(c.d_model.to_f32()) } else { 1.0 }
+            joint_enc_w_off: w.joint_w.to_u32(), joint_enc_b_off: w.joint_b.to_u32()
+            in_off: at[1].to_u32(), dist_off: at[2].to_u32(), out_off: at[3].to_u32()
+            scratch_off: at[4].to_u32(), scratch_bytes: (at[5] - at[4]).to_u32()
+        }
+        warmed: std.sync.Atomic.new(false), streak: zero(), code: zero()
+        totals: Totals {
+            calls: zero(), call: zero(), dsp: zero(), hmx: zero(), hvx: zero(), attention: zero(), convolution: zero(), split: zero(), long: zero(), failed: zero()
+        }
+    }
+    for _ in 0..PATIENCE { if f.encode(1) != 0 { break } }
+    if !f.warmed.load(RELAXED) { fail parakeet.npu.Error { op: "run the fused encoder", code: f.code.load(RELAXED).to_u32() } }
+    f.reset_stats()
+    f
+}
+
+/// Has the DSP encode the `t` frames in its memory. Returns where in there the answer begins, or 0 if a call failed.
+priv fn Fused.encode(f: Fused, t: u64) -> u64 needs { parakeet.npu.Calls, std.Unsafe } requires t > 0 && t <= MOST_FRAMES {
+    let all = f.request.n_layers.to_u64()
+    let each = layers_at_once(t)
+    // The memory is synced for all weights at once, so the first call ever, for one frame, must not be split.
+    let clean = f.warmed.load(RELAXED)
+    if !clean { each = all }
+    let (from, to) = (f.request.in_off, f.request.out_off)
+    let done: u64 = 0
+    while done < all {
+        let n = std.num.min(each, all - done)
+        let q = f.request
+        q.flags = if clean { parakeet.npu.F_W_CLEAN } else { 0 }
+        q.t = t.to_u32()
+        q.dist_off += ((MOST_FRAMES - t) * q.d_model.to_u64() * 4).to_u32()
+        q.desc_off += (done * 128).to_u32()
+        q.n_layers = n.to_u32()
+        q.in_off = from
+        q.out_off = to
+        if done > 0 {
+            q.pre_w_off = parakeet.npu.PK_NONE
+            q.pre_b_off = parakeet.npu.PK_NONE
+        }
+        if done + n < all {
+            q.joint_enc_w_off = parakeet.npu.PK_NONE
+            q.joint_enc_b_off = parakeet.npu.PK_NONE
+        }
+        if !f.call(q) { return 0 }
+        done += n
+        let last = from
+        from = to
+        to = last
+    }
+    if each < all { add(f.totals.split, 1) }
+    f.warmed.store(true, RELAXED)
+    f.streak.store(0, RELAXED)
+    from.to_u64()
+}
+
+/// Has the DSP work on some layers. Returns true on success.
+priv fn Fused.call(f: Fused, q: parakeet.npu.ParakeetReq) -> bool needs { parakeet.npu.Calls, std.Unsafe } {
+    let p = parakeet.npu.prepare_parakeet(f.call_at, q)
+    let start = std.perf.now_ns()
+    let code = f.npu.parakeet(p)
+    let took = std.perf.now_ns() - start
+    let r = p.parakeet_answer()
+    let bad = if code == 0 { r.status.to_u32() } else { code }
+    if bad != 0 {
+        f.code.store(bad.to_u64(), RELAXED)
+        add(f.streak, 1)
+        add(f.totals.failed, 1)
+        return false
+    }
+    add(f.totals.calls, 1)
+    add(f.totals.call, took)
+    add(f.totals.dsp, r.total_us)
+    add(f.totals.hmx, r.hmx_us)
+    add(f.totals.hvx, r.hvx_us)
+    add(f.totals.attention, r.attn_us)
+    add(f.totals.convolution, r.conv_us)
+    true
+}
+
+pub layer Encoder.Fused(f: Fused): parakeet.model.Encoder needs { parakeet.npu.Calls, parakeet.memory.Copies, std.Unsafe } {
+    fn takes(t: u64) -> bool {
+        if t > MOST_FRAMES { add(f.totals.long, 1) }
+        t > 0 && t <= MOST_FRAMES
+    }
+    fn lend(mut own: [f32], cells: u64) -> [f32] {
+        if cells > MOST_FRAMES * f.request.sub_width.to_u64() { own } else { parakeet.memory.floats_at(f.lent_at, f.io.addr + f.request.in_off.to_u64(), cells) }
+    }
+    fn run(mut out: [f32], t: u64) -> bool {
+        if f.streak.load(RELAXED) >= PATIENCE {
+            add(f.totals.failed, 1)
+            return false
+        }
+        let at = f.encode(t)
+        if at == 0 { return false }
+        parakeet.memory.Copies.copy_in(mut out, f.io.addr + at, out.len() * 4)
+        true
+    }
+}
+
+priv fn Fused.reset_stats(f: Fused) { let _ = f.report() }
+
+/// What happened since the last report, and then what went wrong.
+pub fn Fused.report(f: Fused) -> (Vec<str>, Vec<str>) {
+    let (lines, warnings): (Vec<str>, Vec<str>) = ([], [])
+    let n = f.totals.calls.swap(0, RELAXED)
+    let call = f.totals.call.swap(0, RELAXED)
+    let us: Vec<str> = []
+    us.push(micros(f.totals.dsp))
+    us.push(micros(f.totals.hmx))
+    us.push(micros(f.totals.hvx))
+    us.push(micros(f.totals.attention))
+    us.push(micros(f.totals.convolution))
+    if n > 0 {
+        lines.push("Fused HMX+HVX NPU: $n calls, total ${us[0]} ms (HMX ${us[1]} ms, 4x HVX ${us[2]} ms [attn ${us[3]} ms, conv ${us[4]} ms])")
+        lines.push("Fused FastRPC: ${std.text.fmt_f64_fixed(call.to_f64() / 1.0e6, 2)} ms round trip (attn and conv are whole modules, their HMX products included)")
+    }
+    let split = f.totals.split.swap(0, RELAXED)
+    if split > 0 { lines.push("$split utterances of more than $FRAMES_AT_ONCE frames took several fused calls each, to keep calls short") }
+    let long = f.totals.long.swap(0, RELAXED)
+    if long > 0 { lines.push("$long utterances of more than $MOST_FRAMES frames took the per-matmul path") }
+    let failed = f.totals.failed.swap(0, RELAXED)
+    if failed > 0 { warnings.push("warning: $failed fused NPU calls failed and took the per-matmul path (last status 0x${std.text.fmt_hex_u64(f.code.load(RELAXED), 8)})") }
+    (lines, warnings)
+}
+
+/// Takes the microseconds out of `x`, as milliseconds.
+priv fn micros(x: std.sync.Atomic<u64>) -> str { std.text.fmt_f64_fixed(x.swap(0, RELAXED).to_f64() / 1000.0, 2) }
+
+pub fn Tri.close(move t: Tri) needs { parakeet.memory.Win32, parakeet.npu.Abi, std.Unsafe } {
+    let Tri { session, pages, .. } = t
+    parakeet.npu.Session.close(move session)
+    parakeet.memory.free_pages(pages)
+}
+
+/// Invalidates DSP cache lines for all weight matrices once after loading so live calls can pass `F_W_CLEAN`.
+pub fn Work.warm(w: Work, slots: [parakeet.quant.Slot])
+    needs { parakeet.npu.Calls, parakeet.memory.Copies, std.Unsafe }
+    fails { parakeet.npu.Error }
+{
+    for s in slots {
+        parakeet.memory.Copies.copy_out(w.io.addr, Vec.filled(s.cols, 0.0f32), s.cols * 4)
+        let p = w.prepare(s.rows, s.cols, s.at, 0, w.y_at)
+        let code: u32 = 1
+        for _ in 0..PATIENCE {
+            if code == 0 { break }
+            p.arm(1, 0)
+            code = w.npu.run(p)
+            if code == 0 { code = p.answer().0 }
+        }
+        if code != 0 { fail parakeet.npu.Error { op: "warm HMX weight matrix", code } }
+    }
+}
+
+priv fn Work.prepare(w: Work, rows: u64, cols: u64, at: u64, x_at: u64, y_at: u64) -> parakeet.npu.Prepared needs { std.Unsafe } {
+    parakeet.npu.prepare(
+        w.call_at, rows, cols,
+        parakeet.npu.Place { buf: w.io.buf, off: x_at.to_u32() },
+        parakeet.npu.Place { buf: w.room.buf, off: at.to_u32() },
+        parakeet.npu.Place { buf: w.io.buf, off: y_at.to_u32() }
+    )
+}
+
+/// Where in `io` the DSP can reach `xs` itself, or `other` if it can't.
+priv fn Work.place(w: Work, xs: [f32], other: u64) -> u64 needs { parakeet.memory.Win32 } {
+    let at = parakeet.memory.address_of_floats(xs)
+    let first = w.io.addr + w.lent_at
+    if at >= first && at + xs.len() * 4 <= first + w.lent * 4 && (at - first) % parakeet.npu.ALIGN == 0 { at - w.io.addr } else { other }
+}
+
+/// Runs one chunk `chunk <= BATCH` on HMX. Returns true on success.
+priv fn Work.mul_chunk(w: Work, mut out: [f32], rows: u64, cols: u64, w_off: u64, x: [f32], chunk: u64) -> bool
+    needs { parakeet.npu.Calls, parakeet.memory.Copies, parakeet.memory.Win32, std.Unsafe, std.tasks.Tasks }
+{
+    let (began, called) = (std.perf.now_ns(), w.clocks.call.load(RELAXED))
+    let to = w.io.addr
+    let (x_at, y_at) = (w.place(x, 0), w.place(out, w.y_at))
+    if x_at != 0 {
+        // It lies there already.
+    } else if x.len() <= PIECE {
+        parakeet.memory.Copies.copy_out(to, x, x.len() * 4)
+    } else {
+        std.tasks.parallel_for((x.len() + PIECE - 1) / PIECE) { i =>
+            let some = x[i * PIECE..std.num.min((i + 1) * PIECE, x.len())]
+            parakeet.memory.Copies.copy_out(to + i * PIECE * 4, some, some.len() * 4)
+        }
+    }
+    let p = w.prepare(rows, cols, w_off, x_at, y_at)
+    p.arm(chunk, parakeet.npu.F_W_CLEAN)
+    if !w.finish(p, w.run(p)) { return false }
+    let from = w.io.addr + w.y_at
+    if y_at != w.y_at {
+        // The DSP wrote it in place.
+    } else if out.len() <= PIECE {
+        parakeet.memory.Copies.copy_in(mut out, from, out.len() * 4)
+    } else {
+        std.tasks.par_for_chunks_mut(mut out, PIECE) { i, mut part =>
+            parakeet.memory.Copies.copy_in(mut part, from + i * PIECE * 4, part.len() * 4)
+        }
+    }
+    add(w.clocks.copies, std.perf.now_ns() - began - (w.clocks.call.load(RELAXED) - called))
+    true
+}
+
+/// Has the DSP work on a product, and says what became of the call.
+priv fn Work.run(w: Work, p: parakeet.npu.Prepared) -> u32 needs { parakeet.npu.Calls } {
+    let start = std.perf.now_ns()
+    let code = w.npu.run(p)
+    add(w.clocks.call, std.perf.now_ns() - start)
+    code
+}
+
+/// Whether the DSP did it. `code` is what [[Work.run]] said.
+priv fn Work.finish(w: Work, p: parakeet.npu.Prepared, code: u32) -> bool needs { std.Unsafe } {
+    let (status, dsp) = p.answer()
+    let bad = if code == 0 { status } else { code }
+    if bad != 0 {
+        add(w.failed, 1)
+        add(w.streak, 1)
+        w.code.store(bad.to_u64(), RELAXED)
+        return false
+    }
+    w.streak.store(0, RELAXED)
+    add(w.clocks.dsp, dsp)
+    add(w.clocks.products, 1)
+    true
+}
+
+/// Where a product can wait for [[Work.run]], or 0 if it isn't one for the DSP to do in place.
+priv fn Work.start(w: Work, out: [f32], m: parakeet.quant.Weight, x: [f32], n: u64) -> u64 needs { parakeet.memory.Win32, std.Unsafe } {
+    if n < w.min_batch || n > BATCH || w.streak.load(RELAXED) >= PATIENCE || !parakeet.npu.takes(m.cols) { return 0 }
+    let at = parakeet.memory.address(m.data)
+    let (x_at, y_at) = (w.place(x, 0), w.place(out, 0))
+    if x_at == 0 || y_at == 0 || at < w.room.addr || at + m.data.len() > w.room.addr + w.room.bytes { return 0 }
+    let p = w.prepare(m.rows, m.cols, at - w.room.addr, x_at, y_at)
+    p.arm(n, parakeet.npu.F_W_CLEAN)
+    p.at
+}
+
+pub fn Work.mul(w: Work, mut out: [f32], m: parakeet.quant.Weight, x: [f32], n: u64, mut s: parakeet.quant.Scratch)
+    needs { parakeet.npu.Calls, parakeet.memory.Copies, parakeet.memory.Win32, std.Unsafe, std.tasks.Tasks }
+    requires out.len() == n * m.rows && x.len() == n * m.cols
+{
+    if n < w.min_batch || w.streak.load(RELAXED) >= PATIENCE {
+        return parakeet.quant.mul(mut out, m, x, n, mut s)
+    }
+    let at = parakeet.memory.address(m.data)
+    if at < w.room.addr || at + m.data.len() > w.room.addr + w.room.bytes || !parakeet.npu.takes(m.cols) {
+        return parakeet.quant.mul(mut out, m, x, n, mut s)
+    }
+    let w_off = at - w.room.addr
+    let done: u64 = 0
+    while done < n {
+        let chunk = std.num.min(BATCH, n - done)
+        if chunk * m.rows * 4 > w.io.bytes - w.y_at || chunk * m.cols * 4 > w.y_at {
+            return parakeet.quant.mul(mut out[done * m.rows..n * m.rows], m, x[done * m.cols..n * m.cols], n - done, mut s)
+        }
+        let ok = w.mul_chunk(
+            mut out[done * m.rows..(done + chunk) * m.rows],
+            m.rows, m.cols, w_off,
+            x[done * m.cols..(done + chunk) * m.cols],
+            chunk
+        )
+        if !ok {
+            return parakeet.quant.mul(mut out[done * m.rows..n * m.rows], m, x[done * m.cols..n * m.cols], n - done, mut s)
+        }
+        done += chunk
+    }
+}
+
+pub layer Device.Tri(w: Work): parakeet.model.Device needs { parakeet.npu.Calls } {
+    fn run(call: u64) -> u32 { w.run(parakeet.npu.Prepared { at: call }) }
+}
+
+pub layer LinearBackend.Tri(w: Work): parakeet.model.LinearBackend
+    needs { parakeet.npu.Calls, parakeet.memory.Copies, parakeet.memory.Win32, std.Unsafe, std.tasks.Tasks }
+{
+    fn mul(mut out: [f32], m: parakeet.quant.Weight, x: [f32], n: u64, mut s: parakeet.quant.Scratch) {
+        w.mul(mut out, m, x, n, mut s)
+    }
+    fn start(out: [f32], m: parakeet.quant.Weight, x: [f32], n: u64) -> u64 { w.start(out, m, x, n) }
+    fn finish(mut out: [f32], m: parakeet.quant.Weight, x: [f32], n: u64, call: u64, code: u32, mut s: parakeet.quant.Scratch) {
+        if !w.finish(parakeet.npu.Prepared { at: call }, code) { parakeet.quant.mul(mut out, m, x, n, mut s) }
+    }
+    fn room() -> u64 { w.lent }
+    fn lend(mut own: [f32], at: u64, cells: u64) -> [f32] {
+        if at + cells > w.lent { own } else { parakeet.memory.floats_at(w.call_at + LOAN_AT, w.io.addr + w.lent_at + at * 4, cells) }
+    }
+}
+
+pub fn Work.reset_stats(w: Work) {
+    let _ = w.clocks.products.swap(0, RELAXED)
+    let _ = w.clocks.copies.swap(0, RELAXED)
+    let _ = w.clocks.call.swap(0, RELAXED)
+    let _ = w.clocks.dsp.swap(0, RELAXED)
+    let _ = w.failed.swap(0, RELAXED)
+}
+
+pub fn Work.report(w: Work) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = w.clocks.products.swap(0, RELAXED)
+    let copies = w.clocks.copies.swap(0, RELAXED)
+    let call = w.clocks.call.swap(0, RELAXED)
+    let dsp = w.clocks.dsp.swap(0, RELAXED)
+    if n > 0 {
+        let m0 = std.text.fmt_f64_fixed((copies + call).to_f64() / 1.0e6, 2)
+        let m1 = std.text.fmt_f64_fixed(call.to_f64() / 1.0e6, 2)
+        let m2 = std.text.fmt_f64_fixed(dsp.to_f64() / 1.0e6, 2)
+        lines.push("HMX NPU: $n matmuls in $m0 ms ($m1 ms FastRPC calls, $m2 ms pure DSP)")
+    }
+    let failed = w.failed.swap(0, RELAXED)
+    if failed > 0 {
+        lines.push("warning: $failed NPU matmuls fell back to CPU (last status ${w.code.load(RELAXED)})")
+    }
+    lines
+}
+
+test "long utterances take several calls" {
+    assert layers_at_once(1) >= 24 && layers_at_once(320) == 24 && layers_at_once(321) == 23 && layers_at_once(1024) == 2
+}
+
+test "scratch memory is what the DSP's header says" {
+    assert scratch_bytes(315, 1024, 4096) == 15_474_688 && scratch_bytes(1024, 1024, 4096) == 50_323_456
+    assert FUSED_AT % parakeet.npu.ALIGN == 0 && FUSED_AT + parakeet.npu.PARAKEET_CALL_BYTES <= LOAN_AT
+}

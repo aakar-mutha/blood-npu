@@ -579,6 +579,49 @@ test "a character split between tokens is held back" {
 
 // --- Scoring -----------------------------------------------------------------------------------
 
+/// Escapes control characters and quotes so each scored token fits on one line.
+priv fn escape_token_bytes(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for c in bytes {
+        if c == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if c == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if c == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if c == 39u8 {
+            out.push(92u8)
+            out.push(39u8)
+        } else if c == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Prints the top `top_n` next-token logits and probabilities as `SCORE <rank> <id> <logit> <prob> '<token>'`.
+priv fn emit_scores(raw_logits: [f32], k: gemma4.tokenizer.Tokenizer, top_n: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let logits = raw_logits.to_vec()
+    let top = logits[gemma4.sampler.best(logits).to_u64()].to_f64()
+    let all: f64 = 0.0
+    for x in logits { all += std.f64.exp(x.to_f64() - top) }
+    for place in 1..top_n + 1 {
+        let id = gemma4.sampler.best(logits)
+        let x = logits[id.to_u64()].to_f64()
+        let esc = escape_token_bytes(k.bytes(id))
+        say("SCORE $place $id ${fixed(x, 4)} ${fixed(std.f64.exp(x - top) / all, 4)} '$esc'")?
+        logits[id.to_u64()] = std.f32.NEG_INFINITY
+    }
+}
+
 /// Prints the five likeliest tokens after `text` (or with an embedded image when `--image` is given).
 priv fn score(mut s: gemma4.model.State, m: gemma4.model.Model, vm: Option<gemma4.vision.VisionModel>, k: gemma4.tokenizer.Tokenizer, o: Options, text: str)
     needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, gemma4.model.LinearBackend } fails { std.sys.IoError, gemma4.model.Error, gemma4.model.BackendError, BadImage }
@@ -884,6 +927,92 @@ priv fn chat(mut s: gemma4.model.State, mut g: Picker, m: gemma4.model.Model, vm
             owed = r.owed
             needs_close = true
             note("[${tokens.len()} new tokens after $cached in memory, first token in ${fixed(seconds(r.first_ns), 3)} s; ${r.count} tokens at ${fixed(r.speed(), 2)} tok/s${r.ending(k)}; ${s.pos} of ${s.context}]")
+            continue
+        }
+        if text.starts_with("/score_file ") {
+            let raw = std.sys.Fs.read_regular_bounded(text[12..].trim(), 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read the score file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let prompt_text = std.text.from_utf8_lossy(raw).trim().clone()
+            if prompt_text.is_empty() {
+                say("ERR empty")?
+                continue
+            }
+            s.clear()
+            owed = .None
+            needs_close = false
+            let tokens: Vec<u32> = []
+            k.turn(mut tokens, prompt_text, true, false, false)
+            if tokens.len() >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /score_file: ${tokens.len()} >= ${s.room()} left")
+                continue
+            }
+            let pbegan = std.perf.now_ns()
+            gemma4.model.forward(mut s, m, tokens, .None, [], true)?
+            let pns = std.perf.now_ns() - pbegan
+            emit_scores(s.logits[0..m.config.vocab], k, 8)?
+            s.clear()
+            note("[score_file ${tokens.len()} tok in ${millis(pns)} ms; 0 of ${s.context}]")
+            continue
+        }
+        if text.starts_with("/score_image ") {
+            let .Some(v) = vm else {
+                say("ERR no_vision")?
+                note("vision not loaded; restart with --vision")
+                continue
+            }
+            let (w, h, rgb_path, prompt_path) = parse_image_cmd(text[13..]) catch {
+                BadImage { why } => {
+                    say("ERR bad_image")?
+                    note(why)
+                    continue
+                }
+            }
+            let rgb = load_rgb(rgb_path, w, h) catch {
+                BadImage { why } => {
+                    say("ERR bad_image")?
+                    note(why)
+                    continue
+                }
+                std.sys.IoError { path, kind } => {
+                    say("ERR bad_image")?
+                    note("couldn't read the image: $path: $kind")
+                    continue
+                }
+            }
+            let raw_prompt = std.sys.Fs.read_regular_bounded(prompt_path, 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read the prompt file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let prompt_text = std.text.from_utf8_lossy(raw_prompt).trim().clone()
+            s.clear()
+            owed = .None
+            needs_close = false
+            let vbegan = std.perf.now_ns()
+            let (n_img, img_embeds) = v.encode_budget(rgb, w, h, o.vision_tokens)?
+            let vns = std.perf.now_ns() - vbegan
+            let tokens: Vec<u32> = []
+            let img_start = k.turn_vision(mut tokens, prompt_text, n_img, true, false, false)
+            if tokens.len() >= s.room() {
+                say("FULL pos=${s.pos} ctx=${s.context}")?
+                note("context full for /score_image: ${tokens.len()} >= ${s.room()} left")
+                continue
+            }
+            let pbegan = std.perf.now_ns()
+            let span = gemma4.model.ImageSpan { start: img_start, count: n_img }
+            gemma4.model.forward(mut s, m, tokens, .Some(span), img_embeds, true)?
+            let pns = std.perf.now_ns() - pbegan
+            emit_scores(s.logits[0..m.config.vocab], k, 8)?
+            s.clear()
+            note("[score_image ${w}x${h} -> $n_img img, ${tokens.len()} tok in ${millis(vns)} ms + ${millis(pns)} ms; 0 of ${s.context}]")
             continue
         }
         if text.starts_with("/image ") {

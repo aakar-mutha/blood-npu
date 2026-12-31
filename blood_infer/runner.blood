@@ -109,7 +109,7 @@ pub fn complaint(notes: str) -> str {
     for line in notes.lines() {
         let t = line.trim()
         if t.is_empty() { continue }
-        for name in ["puli: ", "dory2: ", "gguf_runner: ", "qwen35: ", "mock: "] { if t.starts_with(name) { return t.clone() } }
+        for name in ["puli: ", "dory2: ", "gguf_runner: ", "qwen35: ", "parakeet: ", "mock: "] { if t.starts_with(name) { return t.clone() } }
         last = t.clone()
     }
     last
@@ -187,6 +187,20 @@ pub fn arguments(m: blood_infer.registry.Model, usage: str, p: blood_infer.opena
     b.args
 }
 
+/// Whether a program with this usage text transcribes recordings.
+pub fn takes_audio(usage: str) -> bool { usage.contains("--audio") }
+
+/// The arguments that make `m` transcribe the file `audio`, and say so in JSON alone. None of the options for
+/// chats apply. A `backend` asked for must be possible; a `fallback` that isn't becomes the NPU.
+pub fn transcription_arguments(m: blood_infer.registry.Model, usage: str, audio: str, backend: str, fallback: str) -> Vec<str> fails { blood_infer.openai.Refusal } {
+    let b = Builder { args: ["--model", m.path.clone(), "--audio", audio.clone()], usage: usage.clone(), model: m.id.clone() }
+    let usual = if fallback.is_empty() || rules_out(usage, "--backend", fallback) { "tri" } else { fallback.clone() }
+    b.add("--backend", word(backend), word(usual))?
+    b.args.push("--json")
+    b.args.push("--quiet")
+    b.args
+}
+
 // --- Tests -------------------------------------------------------------------------------------
 
 test "a chat engine is ready when it shows its prompt" {
@@ -196,6 +210,7 @@ test "a chat engine is ready when it shows its prompt" {
 test "a failed engine's own words are found" {
     assert complaint("loading\npuli: no room\nusage: x\n") == "puli: no room"
     assert complaint("loading\ngguf_runner: no room\nusage: x\n") == "gguf_runner: no room"
+    assert complaint("loading\nparakeet: bad WAV file: x\nusage: x\n") == "parakeet: bad WAV file: x"
     assert complaint("a\nb\n\n") == "b"
     assert complaint("") == "the engine stopped without saying why"
 }
@@ -241,4 +256,14 @@ test "a GGUF model's arguments are the runner's own" {
     let hybrid = blood_infer.openai.Params { backend: "hybrid", fp16: .Some(true), loops: .Some(2), effort: "low" }
     assert arguments(m, usage, blood_infer.openai.Params {}, hybrid)?.len() == 2
     assert if (try arguments(m, usage, blood_infer.openai.Params { backend: "hybrid" }, hybrid)) is .Err(e) { e.param == "backend" && e.status == 400 } else { false }
+}
+
+test "a recording's arguments are its own, whatever the defaults for chats" {
+    let m = blood_infer.registry.Model { id: "p", path: "C:/m/p.gguf", kind: .Parakeet, family: "" }
+    let usage = blood_infer.mock.PARAKEET_USAGE
+    assert takes_audio(usage) && !takes_prompts(usage) && !takes_audio(blood_infer.mock.GGUF_USAGE)
+    assert std.text.join(transcription_arguments(m, usage, "a b.wav", "", "")?, "|") == "--model|C:/m/p.gguf|--audio|a b.wav|--backend|tri|--json|--quiet"
+    assert transcription_arguments(m, usage, "a", "", "cpu")?.contains("cpu") && transcription_arguments(m, usage, "a", "", "hybrid")?.contains("tri")
+    assert transcription_arguments(m, usage, "a", "npu", "cpu")?.contains("npu")
+    assert if (try transcription_arguments(m, usage, "a", "gpu", "")) is .Err(e) { e.status == 400 && e.param == "backend" } else { false }
 }

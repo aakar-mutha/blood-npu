@@ -1,0 +1,469 @@
+/// WAV files to 16 kHz mono samples, and those to the log-mel features that Parakeet's encoder reads.
+///
+/// The features follow NeMo's `AudioToMelSpectrogramPreprocessor`: pre-emphasis, a centered STFT with a symmetric Hann
+/// window, a Slaney mel filterbank, a logarithm, and every mel bin scaled to mean 0 and deviation 1 over the recording.
+namespace parakeet.audio
+
+@derive(Show)
+pub enum Error {
+    BadWav { why: str }
+    EmptyAudio
+}
+
+// --- WAV ---------------------------------------------------------------------------------------
+
+/// Samples per second that the model takes.
+const RATE: u64 = 16000
+
+const TAG_PCM: u16 = 1
+const TAG_FLOAT: u16 = 3
+const TAG_EXTENSIBLE: u16 = 0xfffe
+
+pub struct Audio {
+    /// One channel, between -1 and 1 unless a float file goes beyond.
+    pub samples: Vec<f32>
+    /// Always 16000. The file's own is `orig_sample_rate`.
+    pub sample_rate: u32
+    pub orig_sample_rate: u32
+    pub orig_channels: u16
+}
+
+@derive(Copy, Eq)
+enum Sample { I16, I24, I32, F32 }
+
+priv fn Sample.size(s: Sample) -> u64 { match s { .I16 => 2, .I24 => 3, .I32 | .F32 => 4 } }
+
+/// What a `fmt ` chunk says.
+@derive(Copy)
+struct Format {
+    sample: Sample
+    channels: u16
+    rate: u32
+}
+
+priv fn parse_format(b: [u8]) -> Format fails { Error } {
+    if b.len() < 16 { fail Error.BadWav { why: "the fmt chunk has ${b.len()} bytes, not 16 or more" } }
+    let tag = std.bytes.load_u16_le(b, 0)
+    let channels = std.bytes.load_u16_le(b, 2)
+    let rate = std.bytes.load_u32_le(b, 4)
+    let align = std.bytes.load_u16_le(b, 12)
+    let bits = std.bytes.load_u16_le(b, 14)
+    if tag == TAG_EXTENSIBLE {
+        if b.len() < 40 { fail Error.BadWav { why: "the extensible fmt chunk has ${b.len()} bytes, not 40 or more" } }
+        // The real tag starts the subformat's GUID.
+        tag = std.bytes.load_u16_le(b, 24)
+    }
+    let sample = if tag == TAG_PCM && bits == 16 { Sample.I16 }
+        else if tag == TAG_PCM && bits == 24 { Sample.I24 }
+        else if tag == TAG_PCM && bits == 32 { Sample.I32 }
+        else if tag == TAG_FLOAT && bits == 32 { Sample.F32 }
+        else { fail Error.BadWav { why: "unsupported samples: format tag $tag with $bits bits" } }
+    if channels == 0 { fail Error.BadWav { why: "no channels" } }
+    if rate == 0 { fail Error.BadWav { why: "a sample rate of 0" } }
+    if align.to_u64() != channels.to_u64() * sample.size() { fail Error.BadWav { why: "$align bytes per frame do not fit $channels channels of $bits bits" } }
+    Format { sample, channels, rate }
+}
+
+/// The sample at `b[at..]`. An `f64` holds every one of them exactly.
+@inline
+priv fn sample_at(b: [u8], at: u64, s: Sample) -> f64 {
+    match s {
+        .I16 => std.bytes.load_i16_le(b, at).to_f64() / 32768.0
+        .I24 => {
+            let raw = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+            // To the top of the word and back, for the sign.
+            ((raw << 8).to_i32() >> 8).to_f64() / 8_388_608.0
+        }
+        .I32 => std.bytes.load_i32_le(b, at).to_f64() / 2_147_483_648.0
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(b, at)).to_f64()
+    }
+}
+
+/// Reads a RIFF/WAVE file as 16 kHz mono. Channels are averaged, and other rates interpolated linearly.
+///
+/// A `data` chunk that claims more bytes than there are, as in a file cut short or written to a pipe, ends with the file.
+pub fn parse_wav(bytes: [u8]) -> Audio fails { Error } {
+    if bytes.len() < 12 || !std.slice.eq(bytes[0..4], b"RIFF") || !std.slice.eq(bytes[8..12], b"WAVE") { fail Error.BadWav { why: "not a RIFF/WAVE file" } }
+    let format: Option<Format> = .None
+    let data: Option<(u64, u64)> = .None
+    let at: u64 = 12
+    while bytes.len() - at >= 8 && (format.is_none() || data.is_none()) {
+        let id = bytes[at..at + 4]
+        let size = std.bytes.load_u32_le(bytes, at + 4).to_u64()
+        let from = at + 8
+        let end = std.num.min(from + size, bytes.len())
+        if std.slice.eq(id, b"fmt ") && format.is_none() { format = .Some(parse_format(bytes[from..end])?) }
+        else if std.slice.eq(id, b"data") && data.is_none() { data = .Some((from, end)) }
+        // Chunks start at even offsets.
+        at = std.num.min(from + size + size % 2, bytes.len())
+    }
+    let .Some(f) = format else { fail Error.BadWav { why: "no fmt chunk" } }
+    let .Some((from, end)) = data else { fail Error.BadWav { why: "no data chunk" } }
+
+    let body = bytes[from..end]
+    let channels = f.channels.to_u64()
+    let size = f.sample.size()
+    let frames = body.len() / (channels * size)
+    if frames == 0 { fail Error.EmptyAudio }
+    let samples: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let sum: f64 = 0.0
+        for c in 0..channels { sum += sample_at(body, (i * channels + c) * size, f.sample) }
+        let x = (sum / channels.to_f64()).to_f32()
+        // One of these would spread to every feature.
+        if !x.is_finite() { fail Error.BadWav { why: "sample $i is not a finite number" } }
+        samples.push(x)
+    }
+    if f.rate.to_u64() != RATE { samples = resample(samples, f.rate.to_u64()) }
+    Audio { samples, sample_rate: RATE.to_u32(), orig_sample_rate: f.rate, orig_channels: f.channels }
+}
+
+/// `x` at [[RATE]] instead of `rate`, by linear interpolation. Positions are exact, so they don't drift.
+priv fn resample(x: [f32], rate: u64) -> Vec<f32> requires x.len() > 0 && rate > 0 {
+    let n = std.num.max(x.len() * RATE / rate, 1)
+    let last = x.len() - 1
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = i * rate / RATE
+        let part = (i * rate % RATE).to_f64() / RATE.to_f64()
+        let a = x[k].to_f64()
+        let b = x[std.num.min(k + 1, last)].to_f64()
+        out.push((a + (b - a) * part).to_f32())
+    }
+    out
+}
+
+// --- FFT ---------------------------------------------------------------------------------------
+
+/// Tables for an in-place radix-2 FFT of `n` values.
+struct Fft {
+    n: u64
+    /// Where each input goes: its index with the bits reversed.
+    rev: Vec<u64>
+    /// Twiddle factors. Those of the stage that joins halves of `h` values are the `h` from `h` on.
+    cos: Vec<f64>
+    sin: Vec<f64>
+}
+
+priv fn Fft.new(n: u64) -> Fft requires n >= 2 && n & (n - 1) == 0 {
+    let rev: Vec<u64> = Vec.filled(n, 0)
+    for i in 1..n { rev[i] = rev[i / 2] / 2 + i % 2 * (n / 2) }
+    let cos: Vec<f64> = Vec.filled(n, 0.0)
+    let sin: Vec<f64> = Vec.filled(n, 0.0)
+    let half: u64 = 1
+    while half < n {
+        for k in 0..half {
+            let (s, c) = std.f64.sin_cos(-std.f64.PI * k.to_f64() / half.to_f64())
+            cos[half + k] = c
+            sin[half + k] = s
+        }
+        half *= 2
+    }
+    Fft { n, rev, cos, sin }
+}
+
+/// Transforms values that are already in the order of `rev`.
+@overflow(wrap)
+priv fn Fft.run(f: Fft, mut re: [f64], mut im: [f64]) requires re.len() == f.n && im.len() == f.n {
+    let half: u64 = 1
+    while half < f.n {
+        let (cos, sin) = (f.cos.view_of()[half..2 * half], f.sin.view_of()[half..2 * half])
+        let base: u64 = 0
+        while base < f.n {
+            for k in 0..half {
+                let (a, b) = (base + k, base + k + half)
+                let (c, s) = (cos[k], sin[k])
+                let (x, y) = (re[b] * c - im[b] * s, re[b] * s + im[b] * c)
+                let (u, v) = (re[a], im[a])
+                re[a] = u + x
+                im[a] = v + y
+                re[b] = u - x
+                im[b] = v - y
+            }
+            base += 2 * half
+        }
+        half *= 2
+    }
+}
+
+// --- Mel filterbank ----------------------------------------------------------------------------
+
+// Slaney's scale: linear up to 1000 Hz, logarithmic above.
+const HZ_PER_MEL: f64 = 200.0 / 3.0
+const LOG_FROM_HZ: f64 = 1000.0
+const LOG_FROM_MEL: f64 = LOG_FROM_HZ / HZ_PER_MEL
+
+priv fn log_step() -> f64 { std.f64.ln(6.4) / 27.0 }
+
+priv fn hz_to_mel(hz: f64) -> f64 { if hz >= LOG_FROM_HZ { LOG_FROM_MEL + std.f64.ln(hz / LOG_FROM_HZ) / log_step() } else { hz / HZ_PER_MEL } }
+
+priv fn mel_to_hz(mel: f64) -> f64 { if mel >= LOG_FROM_MEL { LOG_FROM_HZ * std.f64.exp(log_step() * (mel - LOG_FROM_MEL)) } else { mel * HZ_PER_MEL } }
+
+/// The bins `start..end` that a mel band covers. Their weights start at `weights[at]`.
+@derive(Copy)
+struct Band {
+    start: u64
+    end: u64
+    at: u64
+}
+
+struct Filters {
+    bands: Vec<Band>
+    weights: Vec<f32>
+}
+
+/// Triangles between points at equal distances on the mel scale, each of the same area.
+priv fn Filters.new(cfg: MelConfig) -> Filters {
+    let bins = cfg.n_fft / 2 + 1
+    let (low, high) = (hz_to_mel(cfg.f_min), hz_to_mel(cfg.f_max))
+    let step = (high - low) / (cfg.n_mels + 1).to_f64()
+    let points: Vec<f64> = Vec.with_capacity(cfg.n_mels + 2)
+    for i in 0..cfg.n_mels + 1 { points.push(mel_to_hz(low + i.to_f64() * step)) }
+    points.push(mel_to_hz(high))
+    let bands: Vec<Band> = Vec.with_capacity(cfg.n_mels)
+    let weights: Vec<f32> = []
+    for m in 0..cfg.n_mels {
+        let (left, mid, right) = (points[m], points[m + 1], points[m + 2])
+        let area = 2.0 / (right - left)
+        // A band too narrow to hold a bin stays empty.
+        let band = Band { start: 0, end: 0, at: weights.len() }
+        for k in 0..bins {
+            let hz = k.to_f64() * cfg.sample_rate.to_f64() / cfg.n_fft.to_f64()
+            let w = std.f64.min((hz - left) / (mid - left), (right - hz) / (right - mid))
+            if w > 0.0 {
+                if band.end == 0 { band.start = k }
+                band.end = k + 1
+                weights.push((w * area).to_f32())
+            }
+        }
+        bands.push(band)
+    }
+    Filters { bands, weights }
+}
+
+// --- Features ----------------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct MelConfig {
+    pub sample_rate: u64 = 16000
+    /// Values per FFT, a power of two.
+    pub n_fft: u64 = 512
+    /// Samples under the window, in the middle of the FFT's.
+    pub win_length: u64 = 400
+    /// Samples from one frame to the next.
+    pub hop_length: u64 = 160
+    pub n_mels: u64 = 128
+    pub pre_emphasis: f32 = 0.97
+    pub f_min: f64 = 0.0
+    pub f_max: f64 = 8000.0
+}
+
+/// Features as `[frames, n_mels]`, frame after frame.
+pub struct Mel {
+    pub data: Vec<f32>
+    pub frames: u64
+    pub n_mels: u64
+}
+
+/// 2^-24, which keeps the logarithm of silence finite.
+const LOG_GUARD: f64 = 5.960464477539063e-8
+/// Added to each deviation.
+const STD_GUARD: f64 = 1.0e-5
+/// Frames that a task computes with one set of buffers.
+const FRAMES_PER_TASK: u64 = 32
+
+/// The features of `samples`, which are at `cfg.sample_rate`. Traps on a configuration that makes no sense.
+pub fn compute_mel(samples: [f32], cfg: MelConfig) -> Mel needs { std.tasks.Tasks } fails { Error } {
+    assert cfg.n_fft >= 2 && cfg.n_fft & (cfg.n_fft - 1) == 0
+    assert cfg.win_length >= 2 && cfg.win_length <= cfg.n_fft
+    assert cfg.hop_length > 0 && cfg.n_mels > 0 && cfg.sample_rate > 0
+    assert cfg.f_min >= 0.0 && cfg.f_min < cfg.f_max
+    if samples.len() == 0 { fail Error.EmptyAudio }
+
+    // Emphasized, with half an FFT of zeros on either side.
+    let pad = cfg.n_fft / 2
+    let x: Vec<f32> = Vec.filled(samples.len() + 2 * pad, 0.0)
+    x[pad] = samples[0]
+    for t in 1..samples.len() { x[pad + t] = samples[t] - cfg.pre_emphasis * samples[t - 1] }
+
+    let left = (cfg.n_fft - cfg.win_length) / 2
+    let window: Vec<f32> = Vec.filled(cfg.n_fft, 0.0)
+    for i in 0..cfg.win_length { window[left + i] = (0.5 - 0.5 * std.f64.cos(std.f64.TAU * i.to_f64() / (cfg.win_length - 1).to_f64())).to_f32() }
+
+    let fft = Fft.new(cfg.n_fft)
+    let filters = Filters.new(cfg)
+    let (n_fft, hop, n_mels) = (cfg.n_fft, cfg.hop_length, cfg.n_mels)
+    let frames = 1 + (x.len() - n_fft) / hop
+    let data: Vec<f32> = Vec.filled(frames * n_mels, 0.0)
+    std.tasks.par_for_chunks_mut(mut data, FRAMES_PER_TASK * n_mels) { c, mut part =>
+        let re: Vec<f64> = Vec.filled(n_fft, 0.0)
+        let im: Vec<f64> = Vec.filled(n_fft, 0.0)
+        let power: Vec<f32> = Vec.filled(n_fft / 2 + 1, 0.0)
+        for t in 0..part.len() / n_mels {
+            let from = (c * FRAMES_PER_TASK + t) * hop
+            log_mel(mut part[t * n_mels..(t + 1) * n_mels], x.view_of()[from..from + n_fft], window, fft, filters, mut re, mut im, mut power)
+        }
+    }
+    normalize(mut data, frames, n_mels)
+    Mel { data, frames, n_mels }
+}
+
+/// The logarithms of a frame's mel energies. The last three are working memory.
+priv fn log_mel(mut out: [f32], x: [f32], window: [f32], fft: Fft, filters: Filters, mut re: [f64], mut im: [f64], mut power: [f32])
+    requires out.len() == filters.bands.len() && x.len() == fft.n && window.len() == fft.n && power.len() == fft.n / 2 + 1
+{
+    for i in 0..fft.n {
+        let k = fft.rev[i]
+        re[i] = (x[k] * window[k]).to_f64()
+        im[i] = 0.0
+    }
+    fft.run(mut re, mut im)
+    for k in 0..power.len() { power[k] = (re[k] * re[k] + im[k] * im[k]).to_f32() }
+    for m in 0..out.len() {
+        let band = filters.bands[m]
+        let sum: f64 = 0.0
+        for k in band.start..band.end { sum += power[k].to_f64() * filters.weights[band.at + k - band.start].to_f64() }
+        out[m] = std.f64.ln(sum + LOG_GUARD).to_f32()
+    }
+}
+
+/// Takes each mel bin's mean over all frames from it, and divides it by its sample standard deviation.
+priv fn normalize(mut data: [f32], frames: u64, n_mels: u64) requires frames > 0 && data.len() == frames * n_mels {
+    let mean: Vec<f64> = Vec.filled(n_mels, 0.0)
+    for t in 0..frames { for m in 0..n_mels { mean[m] += data[t * n_mels + m].to_f64() } }
+    for m in 0..n_mels { mean[m] /= frames.to_f64() }
+    let std_of: Vec<f64> = Vec.filled(n_mels, 0.0)
+    for t in 0..frames {
+        for m in 0..n_mels {
+            let d = data[t * n_mels + m].to_f64() - mean[m]
+            std_of[m] += d * d
+        }
+    }
+    // One frame has no deviation.
+    for m in 0..n_mels { std_of[m] = if frames > 1 { std.f64.sqrt(std_of[m] / (frames - 1).to_f64()) + STD_GUARD } else { 1.0 } }
+    for t in 0..frames { for m in 0..n_mels { data[t * n_mels + m] = ((data[t * n_mels + m].to_f64() - mean[m]) / std_of[m]).to_f32() } }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// A WAV file with an odd-sized chunk before its format and another before its samples.
+priv fn wav(tag: u16, channels: u16, rate: u32, bits: u16, extensible: bool, data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(128 + data.len())
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(0)
+    out.push_bytes(b"WAVEJUNK")
+    out.push_u32_le(3)
+    out.push_bytes(b"abc\0fmt ")
+    out.push_u32_le(if extensible { 40 } else { 16 })
+    out.push_u16_le(if extensible { TAG_EXTENSIBLE } else { tag })
+    out.push_u16_le(channels)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * channels.to_u32() * bits.to_u32() / 8)
+    out.push_u16_le(channels * bits / 8)
+    out.push_u16_le(bits)
+    if extensible {
+        out.push_u16_le(22)
+        out.push_u16_le(bits)
+        out.push_u32_le(0)
+        out.push_u16_le(tag)
+        for _ in 0..14u64 { out.push_byte(0) }
+    }
+    out.push_bytes(b"LIST")
+    out.push_u32_le(4)
+    out.push_bytes(b"INFOdata")
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    out
+}
+
+/// Whether `parse_wav` calls the file bad (1), empty (2) or neither (0).
+priv fn verdict(bytes: [u8]) -> u64 {
+    try {
+        let _ = parse_wav(bytes)?
+        0
+    } catch {
+        Error.BadWav { .. } => 1
+        Error.EmptyAudio => 2
+    }
+}
+
+test "every sample format reads as -0.5, 0.25" {
+    let i16s: Vec<u8> = [0x00, 0xc0, 0x00, 0x20]
+    let i24s: Vec<u8> = [0x00, 0x00, 0xc0, 0x00, 0x00, 0x20]
+    let i32s: Vec<u8> = [0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x20]
+    let f32s: Vec<u8> = [0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x80, 0x3e]
+    for extensible in [false, true] {
+        for file in [wav(1, 1, 16000, 16, extensible, i16s), wav(1, 1, 16000, 24, extensible, i24s), wav(1, 1, 16000, 32, extensible, i32s), wav(3, 1, 16000, 32, extensible, f32s)] {
+            let a = parse_wav(file)?
+            assert a.samples.len() == 2 && a.samples[0] == -0.5 && a.samples[1] == 0.25
+        }
+    }
+    let both = parse_wav(wav(1, 2, 16000, 16, false, i16s))?
+    assert both.samples.len() == 1 && both.samples[0] == -0.125 && both.orig_channels == 2
+}
+
+test "other rates become 16 kHz" {
+    let ramp = Vec.with_capacity_u8(0)
+    for i in 0..480u64 { ramp.push_u16_le((i * 60).to_u16()) }
+    for (rate, n) in [(48000u32, 160u64), (44100, 174), (8000, 960)] {
+        let a = parse_wav(wav(1, 1, rate, 16, false, ramp))?
+        assert a.samples.len() == n && a.sample_rate == 16000 && a.orig_sample_rate == rate
+        // A ramp stays one up to the last sample, which has no next to go to.
+        for i in 0..n {
+            let want = std.f64.min(i.to_f64() * rate.to_f64() / 16000.0, 479.0) * 60.0 / 32768.0
+            assert (a.samples[i].to_f64() - want).abs() < 1.0e-6
+        }
+    }
+}
+
+test "broken files are refused, and cut ones read to their end" {
+    let two: Vec<u8> = [0, 64, 0, 64]
+    let good = wav(1, 1, 16000, 16, false, two)
+    assert verdict(good) == 0
+    for n in 0..good.len() - 4 { assert verdict(good.view_of()[0..n]) == 1 }
+    assert verdict(good.view_of()[0..good.len() - 4]) == 2
+    assert parse_wav(good.view_of()[0..good.len() - 1])?.samples.len() == 1
+    assert verdict(wav(1, 0, 16000, 16, false, two)) == 1
+    assert verdict(wav(1, 1, 0, 16, false, two)) == 1
+    assert verdict(wav(1, 1, 16000, 8, false, two)) == 1
+    assert verdict(wav(6, 1, 16000, 16, true, two)) == 1
+    let nan: Vec<u8> = [0, 0, 0xc0, 0x7f]
+    assert verdict(wav(3, 1, 16000, 32, false, nan)) == 1
+}
+
+test "the FFT matches its definition" {
+    let f = Fft.new(64)
+    let x: Vec<f64> = Vec.from_fn(64) { i => std.f64.sin(i.to_f64() * i.to_f64()) }
+    let re: Vec<f64> = Vec.from_fn(64) { i => x[f.rev[i]] }
+    let im: Vec<f64> = Vec.filled(64, 0.0)
+    f.run(mut re, mut im)
+    for k in 0..64u64 {
+        let (a, b) = (0.0f64, 0.0f64)
+        for i in 0..64u64 {
+            let (s, c) = std.f64.sin_cos(-std.f64.TAU * (i * k % 64).to_f64() / 64.0)
+            a += x[i] * c
+            b += x[i] * s
+        }
+        assert (re[k] - a).abs() < 1.0e-12 && (im[k] - b).abs() < 1.0e-12
+    }
+}
+
+test "features have mean 0 and deviation 1, and one frame is all zeros" {
+    provide { std.tasks.PoolTasks } {
+        let x: Vec<f32> = Vec.from_fn(16000) { i => (std.f64.sin(i.to_f64() * i.to_f64() * 1.0e-4) * 0.5).to_f32() }
+        let mel = compute_mel(x, MelConfig {})?
+        assert mel.frames == 101 && mel.n_mels == 128 && mel.data.len() == 101 * 128
+        for m in 0..128u64 {
+            let (sum, squares) = (0.0f64, 0.0f64)
+            for t in 0..101u64 {
+                let v = mel.data[t * 128 + m].to_f64()
+                sum += v
+                squares += v * v
+            }
+            assert (sum / 101.0).abs() < 1.0e-5 && (squares / 100.0 - 1.0).abs() < 1.0e-3
+        }
+        let short = compute_mel(x.view_of()[0..159], MelConfig {})?
+        assert short.frames == 1
+        for v in short.data { assert v == 0.0 }
+    }
+}

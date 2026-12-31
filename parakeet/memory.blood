@@ -1,0 +1,98 @@
+/// Win32 memory allocation, address resolution, and process memory counters.
+namespace parakeet.memory
+
+@repr(C) @derive(Copy)
+pub struct Status {
+    pub length: u32 = 64
+    pub load: u32 = 0
+    pub total_phys: u64 = 0
+    pub avail_phys: u64 = 0
+    pub total_page_file: u64 = 0
+    pub avail_page_file: u64 = 0
+    pub total_virtual: u64 = 0
+    pub avail_virtual: u64 = 0
+    pub avail_extended_virtual: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Counters {
+    pub length: u32 = 72
+    pub page_faults: u32 = 0
+    pub peak_working_set: u64 = 0
+    pub working_set: u64 = 0
+    pub quota_peak_paged: u64 = 0
+    pub quota_paged: u64 = 0
+    pub quota_peak_nonpaged: u64 = 0
+    pub quota_nonpaged: u64 = 0
+    pub commit: u64 = 0
+    pub peak_commit: u64 = 0
+}
+
+pub shareable extern service Win32 {
+    fn global_memory_status_ex(mut status: Status) -> i32 = "GlobalMemoryStatusEx";
+    fn get_process_memory_info(process: u64, mut counters: Counters, size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    fn get_current_process() -> u64 = "GetCurrentProcess";
+    fn encode_pointer(@ptr xs: [u8]) -> u64 = "EncodePointer";
+    fn encode_floats(@ptr xs: [f32]) -> u64 = "EncodePointer";
+    fn decode_pointer(code: u64) -> u64 = "DecodePointer";
+    fn virtual_unlock(@ptr xs: [u8], bytes: u64) -> i32 = "VirtualUnlock";
+    fn virtual_alloc(at: u64, bytes: u64, kind: u32, protect: u32) -> u64 = "VirtualAlloc";
+    fn virtual_free(at: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree";
+    fn get_last_error() -> u32 = "GetLastError";
+    fn get_proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+}
+
+pub shareable extern service Copies {
+    fn copy_out(to: u64, @ptr from: [f32], bytes: u64) = "RtlMoveMemory";
+    fn copy_bytes_out(to: u64, @ptr from: [u8], bytes: u64) = "RtlMoveMemory";
+    fn copy_in(@ptr mut to: [f32], from: u64, bytes: u64) = "RtlMoveMemory";
+}
+
+@derive(Show)
+pub struct NoPages { pub code: u32 }
+
+const MEM_COMMIT_RESERVE: u32 = 0x3000
+const MEM_RELEASE: u32 = 0x8000
+const PAGE_READWRITE: u32 = 4
+
+pub fn alloc_pages(bytes: u64) -> u64 needs { Win32 } fails { NoPages } {
+    let at = Win32.virtual_alloc(0, bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+    if at == 0 { fail NoPages { code: Win32.get_last_error() } }
+    at
+}
+
+pub fn free_pages(at: u64) needs { Win32 } { let _ = Win32.virtual_free(at, 0, MEM_RELEASE) }
+
+pub fn address(xs: [u8]) -> u64 needs { Win32 } { Win32.decode_pointer(Win32.encode_pointer(xs)) }
+
+pub fn address_of_floats(xs: [f32]) -> u64 needs { Win32 } { Win32.decode_pointer(Win32.encode_floats(xs)) }
+
+pub fn forget(xs: [u8]) needs { Win32 } { if xs.len() > 0 { let _ = Win32.virtual_unlock(xs, xs.len()) } }
+
+pub fn bytes_at(cell: u64, at: u64, n: u64) -> [u8] needs { std.Unsafe } {
+    let words: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(cell)
+    words.write_at(0, at)
+    words.write_at(1, n)
+    let whole: std.ffi.Ptr<[u8]> = std.ffi.Ptr.from_raw(cell)
+    whole.read()
+}
+
+/// The `n` floats at `at`, as [[bytes_at]].
+pub fn floats_at(cell: u64, at: u64, n: u64) -> [f32] needs { std.Unsafe } {
+    let words: std.ffi.MutPtr<u64> = std.ffi.MutPtr.from_raw(cell)
+    words.write_at(0, at)
+    words.write_at(1, n)
+    let whole: std.ffi.Ptr<[f32]> = std.ffi.Ptr.from_raw(cell)
+    whole.read()
+}
+
+pub fn available() -> u64 needs { Win32 } {
+    let s = Status {}
+    if Win32.global_memory_status_ex(mut s) == 0 { 0 } else { s.avail_phys }
+}
+
+pub fn usage() -> Counters needs { Win32 } {
+    let c = Counters {}
+    let _ = Win32.get_process_memory_info(Win32.get_current_process(), mut c, 72)
+    c
+}

@@ -13,7 +13,7 @@ pub struct App {
     pub quiet: bool = false
     /// The chat page's file, for `GET /`. Empty if there is none.
     pub page: str = ""
-    /// Directory for temporary prompt files (used for >4K or multi-line prompts).
+    /// Directory for temporary files: prompts of >4K or of many lines, and recordings to transcribe.
     pub temp_dir: str = ""
     /// Seconds since 1970.
     pub started: u64 = 0
@@ -157,11 +157,12 @@ priv fn route(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>,
     // Some programs leave out the /v1, some add it twice.
     let path = r.path.trim_matches("/").replace("v1/", "")
     let is_ask = path == "chat/completions" || path == "completions"
-    let wanted = if is_ask { "POST" } else { "GET" }
+    let is_speech = path == "audio/transcriptions"
+    let wanted = if is_ask || is_speech { "POST" } else { "GET" }
     // The chat page, if there is one. Without it `/` gives what `/health` does.
     let html: Option<std.bytes.Bytes> = if path == "" || path == "index.html" { read_page(app.page) } else { .None }
     let is_page = html.is_some() || path == "" || path == "health" || path == "models" || path.starts_with("models/")
-    if !is_ask && !is_page {
+    if !is_ask && !is_speech && !is_page {
         return refuse(conn, blood_infer.openai.Refusal { status: 404, why: "nothing at ${r.path}", code: "not_found" })?
     }
     if r.method != wanted {
@@ -169,10 +170,12 @@ priv fn route(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>,
         conn.send(blood_infer.http.answer(405, "application/json", "Allow: $wanted, OPTIONS\r\n", body))?
         return 405
     }
-    if is_ask {
+    if is_ask || is_speech {
         return try {
-            let a = blood_infer.openai.parse_ask(r.body, path == "chat/completions")?
-            ask(app, slot, board, live, conn, a)?
+            if is_speech { transcribe(app, slot, board, live, conn, r)? } else {
+                let a = blood_infer.openai.parse_ask(r.body, path == "chat/completions")?
+                ask(app, slot, board, live, conn, a)?
+            }
         } catch {
             blood_infer.openai.Refusal { status, why, param, code } => refuse(conn, blood_infer.openai.Refusal { status, why, param, code })?
             blood_infer.win32_net.Error { op, code } => fail blood_infer.win32_net.Error { op, code }
@@ -213,7 +216,7 @@ priv fn read_page(file: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
 priv fn health(app: App, board: std.sync.Mutex<Status>, live: Live) -> str needs { blood_infer.win32_proc.Kernel32, std.sys.Clock } {
     let m = blood_infer.win32_proc.memory()
     let engines: Vec<str> = []
-    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf, .Qwen35] {
+    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf, .Qwen35, .Parakeet] {
         let ready = false
         for x in app.models { if x.kind == kind && x.engine.is_some() { ready = true } }
         if ready { engines.push("\"${kind.name()}\"") }
@@ -337,13 +340,21 @@ priv fn ask(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, b
     let which = if a.model.is_empty() || a.model == "default" { app.default_model } else { blood_infer.registry.find(app.models, a.model) }
     let .Some(i) = which else { fail no_model(a.model) }
     let m = app.models[i]
-    if m.engine.is_none() {
-        fail no_engine(m, "was not found; build it, then restart blood_infer")
+    if m.kind == .Parakeet {
+        fail blood_infer.openai.Refusal { why: "${m.id} only transcribes speech: POST recordings to /v1/audio/transcriptions, and name another model here", param: "model" }
     }
-    let before = live.waiting.fetch_add(1, .SeqCst)
+    if m.engine.is_none() { fail no_engine(m, NOT_BUILT) }
     defer leave(live)
-    if before > MOST_WAITING { fail blood_infer.openai.Refusal { status: 503, why: "$before requests are already waiting", code: "busy" } }
+    queue_up(live)?
     slot.with { mut one => generate(app, board, live, conn, a, m, mut one)? }
+}
+
+const NOT_BUILT: str = "was not found; build it, then restart blood_infer"
+
+/// Counts a request that wants the engine. [[leave]] must follow, whether or not there was room for it.
+priv fn queue_up(live: Live) fails { blood_infer.openai.Refusal } {
+    let before = live.waiting.fetch_add(1, .SeqCst)
+    if before > MOST_WAITING { fail blood_infer.openai.Refusal { status: 503, why: "$before requests are already waiting", code: "busy" } }
 }
 
 priv fn leave(live: Live) { let _ = live.waiting.fetch_sub(1, .SeqCst) }
@@ -361,6 +372,17 @@ priv fn broken(e: blood_infer.win32_proc.Error) -> blood_infer.openai.Refusal {
     blood_infer.openai.Refusal { status: 500, why: "couldn't run the engine: ${e.op} failed with ${e.code}", code: "engine_failed" }
 }
 
+/// The usage text of `m`'s engine.
+priv fn usage_of(m: blood_infer.registry.Model, engine: blood_infer.registry.Engine) -> str needs { blood_infer.win32_proc.Kernel32 } fails { blood_infer.openai.Refusal } {
+    blood_infer.runner.usage_of(engine) catch {
+        e => {
+            // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND: it was there when the server started.
+            if e.code == 2 || e.code == 3 { fail no_engine(m, "is gone") }
+            fail broken(e)
+        }
+    }
+}
+
 /// Serves one request with the engine to itself.
 priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, a: blood_infer.openai.Ask, m: blood_infer.registry.Model, mut slot: Option<blood_infer.runner.Worker>) -> u64
     needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
@@ -370,13 +392,7 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
     if conn.is_gone() { return 499 }
     if live.is_stopping() { fail stopping() }
     let .Some(engine) = m.engine else { fail no_model(m.id) }
-    let usage = blood_infer.runner.usage_of(engine) catch {
-        e => {
-            // ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND: it was there when the server started.
-            if e.code == 2 || e.code == 3 { fail no_engine(m, "is gone") }
-            fail broken(e)
-        }
-    }
+    let usage = usage_of(m, engine)?
     if !blood_infer.runner.takes_prompts(usage) { fail no_engine(m, "has no --prompt option yet") }
     let args = blood_infer.runner.arguments(m, usage, a.params, app.defaults)?
 
@@ -386,7 +402,8 @@ priv fn generate(app: App, board: std.sync.Mutex<Status>, live: Live, conn: bloo
         .Puli => .Labels
         // Without the chat format it only continues the text.
         .Dory2 | .Qwen35 => if !a.chat || args.contains("--no-think") { .Plain } else { .Think }
-        .Gguf => .Plain
+        // Parakeet never gets here: `ask` turns it away.
+        .Gguf | .Parakeet => .Plain
     }
     let has_tools = a.chat && !a.tools.is_empty() && a.tool_choice != "none"
     let s = Sink {
@@ -582,6 +599,183 @@ priv fn conclude(app: App, conn: blood_infer.win32_net.TcpStream, a: blood_infer
     if a.include_usage { s.say(conn, s.reply.usage_chunk(stats))? }
     conn.send(blood_infer.http.event("[DONE]"))?
     200
+}
+
+// --- Speech ------------------------------------------------------------------------------------
+
+const FORMATS: [str; 3] = ["json", "text", "verbose_json"]
+/// The form's fields that matter besides the file.
+const FIELDS: [str; 3] = ["model", "response_format", "backend"]
+/// Names that ask for no model in particular.
+const ANY_SPEECH: [str; 4] = ["", "default", "whisper-1", "parakeet"]
+
+/// A recording to transcribe, and how its text is wanted.
+struct Speech {
+    model: str = ""
+    format: str = "json"
+    backend: str = ""
+    /// Where in the request's body the recording lies.
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// Reads a request to `/v1/audio/transcriptions`: a form, as OpenAI's clients send, or the recording itself
+/// with the other fields in the query. Fields this server has no use for, such as `language`, are ignored.
+priv fn read_speech(r: blood_infer.http.Request) -> Speech fails { blood_infer.openai.Refusal } {
+    let s = Speech {}
+    let kind = r.header("content-type")
+    let media = kind.splitn(";", 2)[0].trim().lower()
+    if media == "multipart/form-data" {
+        let parts = blood_infer.http.parse_multipart(kind, r.body) catch { blood_infer.http.Bad { status, why } => fail blood_infer.openai.Refusal { status, why } }
+        let has_file = false
+        for p in parts {
+            if p.name == "file" {
+                has_file = true
+                s.from = p.from
+                s.to = p.to
+                continue
+            }
+            if !FIELDS.to_vec().contains(p.name) { continue }
+            let value = std.text.from_utf8_lossy(p.data(r.body)).trim().clone()
+            if p.name == "model" { s.model = value } else if p.name == "backend" { s.backend = value } else if !value.is_empty() { s.format = value }
+        }
+        if !has_file { fail blood_infer.openai.Refusal { why: "the form has no 'file'", param: "file" } }
+    } else if media.is_empty() || media == "application/octet-stream" || media.starts_with("audio/") {
+        s.model = r.field("model")
+        s.backend = r.field("backend")
+        let format = r.field("response_format")
+        if !format.is_empty() { s.format = format }
+        s.to = r.body.len()
+    } else {
+        fail blood_infer.openai.Refusal { status: 415, why: "send multipart/form-data with a 'file', or the recording itself as audio/wav, not $media" }
+    }
+    if !FORMATS.to_vec().contains(s.format) {
+        fail blood_infer.openai.Refusal { why: "'response_format' can be json, text or verbose_json, not '${s.format}'", param: "response_format" }
+    }
+    // The engine reads nothing else, so there is no need to start it.
+    let wav = r.body.view_of()[s.from..s.to]
+    if wav.len() < 12 || !std.bytes.starts_with(wav, "RIFF") || !std.bytes.starts_with(wav[8..], "WAVE") {
+        fail blood_infer.openai.Refusal { why: "the recording isn't a WAV file, which is the only kind supported", param: "file" }
+    }
+    s
+}
+
+/// The index of the speech model called `name`. OpenAI's own name for one, or none, means any that can run.
+priv fn pick_speech(app: App, name: str) -> u64 fails { blood_infer.openai.Refusal } {
+    if blood_infer.registry.find(app.models, name) is .Some(i) {
+        if app.models[i].kind != .Parakeet { fail blood_infer.openai.Refusal { why: "${app.models[i].id} doesn't transcribe speech", param: "model" } }
+        return i
+    }
+    if !ANY_SPEECH.to_vec().contains(name.trim().lower()) { fail no_model(name) }
+    if app.default_model is .Some(i) { if app.models[i].kind == .Parakeet && app.models[i].engine.is_some() { return i } }
+    let idle: Option<u64> = .None
+    for i in 0..app.models.len() {
+        if app.models[i].kind != .Parakeet { continue }
+        if app.models[i].engine.is_some() { return i }
+        if idle.is_none() { idle = .Some(i) }
+    }
+    // One without an engine still says what is missing.
+    let .Some(i) = idle else { fail blood_infer.openai.Refusal { status: 404, why: "there is no speech-to-text model here", param: "model", code: "model_not_found" } }
+    i
+}
+
+/// Finds the model, waits for the engine to be free, and answers with the recording's text. Returns the status.
+priv fn transcribe(app: App, slot: std.sync.Mutex<Option<blood_infer.runner.Worker>>, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, r: blood_infer.http.Request) -> u64
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Fs }
+    fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
+{
+    let s = read_speech(r)?
+    let m = app.models[pick_speech(app, s.model)?]
+    if m.engine.is_none() { fail no_engine(m, NOT_BUILT) }
+    defer leave(live)
+    queue_up(live)?
+    slot.with { mut one => write_down(app, board, live, conn, s, r.body.view_of()[s.from..s.to], m, mut one)? }
+}
+
+/// Transcribes one recording with the engine to itself.
+priv fn write_down(app: App, board: std.sync.Mutex<Status>, live: Live, conn: blood_infer.win32_net.TcpStream, s: Speech, wav: [u8], m: blood_infer.registry.Model, mut slot: Option<blood_infer.runner.Worker>) -> u64
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32, std.sys.Clock, std.sys.Fs }
+    fails { blood_infer.openai.Refusal, blood_infer.win32_net.Error }
+{
+    // It may have waited long.
+    if conn.is_gone() { return 499 }
+    if live.is_stopping() { fail stopping() }
+    let .Some(engine) = m.engine else { fail no_model(m.id) }
+    let usage = usage_of(m, engine)?
+    if !blood_infer.runner.takes_audio(usage) { fail no_engine(m, "has no --audio option yet") }
+    // The time in nanoseconds keeps servers that share the directory apart.
+    let name = "blood_infer_audio_${std.sys.Clock.wall().ns}_${live.count.fetch_add(1, .SeqCst)}.wav"
+    let file = std.path.join(if app.temp_dir.is_empty() { "." } else { app.temp_dir }, name)
+    let args = blood_infer.runner.transcription_arguments(m, usage, file, s.backend, app.defaults.backend)?
+    drop_worker(board, mut slot)
+    check_memory(app, m)?
+
+    defer remove_quiet(file)
+    write_new(file, wav) catch { std.sys.IoError { path, kind } => fail blood_infer.openai.Refusal { status: 500, why: "couldn't write $path: $kind", code: "engine_failed" } }
+    let w = blood_infer.runner.Worker.start(engine, args, false) catch { e => fail broken(e) }
+    mark(board, m.id, w.pid(), false, true)
+    let out = std.bytes.Bytes.new()
+    let how = collect(live, conn, mut w, mut out)
+    let notes = std.text.from_utf8_lossy(w.notes)
+    let code = if how == .Done { w.exit_code() } else { 0 }
+    // It has to end before its file can go.
+    w.end()
+    mark(board, "", 0, false, false)
+
+    if how == .Gone { return 499 }
+    if how == .Quit { fail stopping() }
+    if code != 0 { fail no_transcript(blood_infer.runner.complaint(notes)) }
+    let json = std.text.from_utf8_lossy(out).trim().clone()
+    let .Some(text) = transcript(json) else { fail no_transcript("the engine gave no transcript") }
+    if s.format == "text" {
+        conn.send(blood_infer.http.answer(200, "text/plain; charset=utf-8", "", text))?
+    } else {
+        send_json(conn, 200, if s.format == "verbose_json" { json } else { "{\"text\":${blood_infer.openai.quoted(text)}}" })?
+    }
+    200
+}
+
+/// Writes a file that mustn't exist yet.
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Gathers all an engine says, until it ends or there is nobody left to tell.
+priv fn collect(live: Live, conn: blood_infer.win32_net.TcpStream, mut w: blood_infer.runner.Worker, mut out: std.bytes.Bytes) -> End
+    needs { blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 }
+{
+    let looked = std.perf.now_ns()
+    loop {
+        match w.step(mut out) {
+            .Text => {}
+            .Done => return .Done
+            .Idle => {
+                let now = std.perf.now_ns()
+                if now - looked > 100 * MS {
+                    looked = now
+                    if live.is_stopping() { return .Quit }
+                    if conn.is_gone() { return .Gone }
+                }
+                blood_infer.win32_proc.sleep_ms(1)
+            }
+        }
+    }
+}
+
+/// The `text` in what the engine wrote.
+priv fn transcript(json: str) -> Option<str> {
+    let doc = std.json.Doc.parse(json) catch { _ => return .None }
+    let .Some(t) = doc.root().get("text") else { return .None }
+    t.as_str()
+}
+
+/// Why a recording has no transcript. The engine's words tell a bad recording from its own trouble.
+priv fn no_transcript(why: str) -> blood_infer.openai.Refusal {
+    for fault in ["bad WAV file", "no samples", "empty audio"] { if why.contains(fault) { return blood_infer.openai.Refusal { why: why.clone(), param: "file" } } }
+    let status: u64 = if why.contains("free RAM") || why.contains("free memory") { 503 } else { 500 }
+    blood_infer.openai.Refusal { status, why: why.clone(), code: "engine_failed" }
 }
 
 // --- Warm engines ------------------------------------------------------------------------------
@@ -826,4 +1020,50 @@ test "the chat page is read when it is there" {
         std.sys.write_text(file, "<p>")?
         assert if read_page(file) is .Some(h) { h.view_of().eq("<p>") } else { false }
     }
+}
+
+/// What a recording sent as `kind` is refused with, or 200.
+priv fn speech_status(kind: str, query: str, body: str) -> u64 {
+    let r = blood_infer.http.Request { query: query.clone(), headers: [("content-type", kind.clone())], body: std.bytes.of_str(body) }
+    let _ = read_speech(r) catch { blood_infer.openai.Refusal { status, .. } => return status }
+    200
+}
+
+test "recordings come in forms or on their own" {
+    let form = "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF1234WAVEx\r\n--b\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n--b--\r\n"
+    let r = blood_infer.http.Request { headers: [("content-type", "multipart/form-data; boundary=b")], body: std.bytes.of_str(form) }
+    let s = read_speech(r)?
+    assert s.model == "whisper-1" && s.format == "text" && s.backend == "" && form[s.from..s.to].eq("RIFF1234WAVEx")
+    let q = read_speech(blood_infer.http.Request { query: "model=a%20b&backend=cpu", headers: [("content-type", "Audio/WAV; x=1")], body: std.bytes.of_str("RIFF1234WAVE") })?
+    assert q.model == "a b" && q.format == "json" && q.backend == "cpu" && q.from == 0 && q.to == 12
+    assert speech_status("", "", "RIFF1234WAVE") == 200 && speech_status("application/octet-stream", "response_format=verbose_json", "RIFF1234WAVE") == 200
+    assert speech_status("audio/wav", "response_format=srt", "RIFF1234WAVE") == 400
+    assert speech_status("audio/mpeg", "", "ID3 and so on, at length") == 400 && speech_status("audio/wav", "", "") == 400
+    assert speech_status("application/json", "", "{}") == 415
+    assert speech_status("multipart/form-data; boundary=b", "", "--b--") == 400 && speech_status("multipart/form-data", "", form) == 400
+}
+
+test "the speech model is found by its name, by OpenAI's or by none" {
+    let on: Option<blood_infer.registry.Engine> = .Some(blood_infer.registry.Engine { exe: "x" })
+    let chat = blood_infer.registry.Model { id: "chat", path: "", kind: .Gguf, family: "", engine: on.clone() }
+    let off = blood_infer.registry.Model { id: "p-off", path: "", kind: .Parakeet, family: "" }
+    let ears = blood_infer.registry.Model { id: "p-on", path: "", kind: .Parakeet, family: "", engine: on.clone() }
+    let app = App { models: [chat.clone(), off.clone(), ears.clone(), blood_infer.registry.Model { id: "p-two", path: "", kind: .Parakeet, family: "", engine: on.clone() }], default_model: .Some(0), defaults: blood_infer.openai.Params {}, warm: false }
+    for name in ["", "whisper-1", "Parakeet", "default"] { assert pick_speech(app, name)? == 2 }
+    assert pick_speech(app, "P-OFF")? == 1
+    app.default_model = .Some(3)
+    assert pick_speech(app, "whisper-1")? == 3 && pick_speech(app, "p-on")? == 2
+    assert if (try pick_speech(app, "chat")) is .Err(e) { e.status == 400 && e.param == "model" } else { false }
+    assert if (try pick_speech(app, "whisper-9")) is .Err(e) { e.status == 404 } else { false }
+    let few = App { models: [chat.clone(), off.clone()], default_model: .None, defaults: blood_infer.openai.Params {}, warm: false }
+    assert pick_speech(few, "")? == 1
+    let none = App { models: [chat.clone()], default_model: .None, defaults: blood_infer.openai.Params {}, warm: false }
+    assert if (try pick_speech(none, "")) is .Err(e) { e.status == 404 && e.code == "model_not_found" } else { false }
+}
+
+test "a transcript is taken from the engine's JSON, and its troubles are told apart" {
+    assert transcript("{\"text\":\"a \\\"b\\\"\",\"rtf\":0.1}") == .Some("a \"b\"") && transcript("{\"text\":\"\"}") == .Some("")
+    assert transcript("{\"error\":\"x\"}") == .None && transcript("loaded") == .None && transcript("") == .None && transcript("{\"text\":1}") == .None
+    assert no_transcript("parakeet: bad WAV file: no data chunk").status == 400 && no_transcript("parakeet: audio file has no samples").status == 400
+    assert no_transcript("parakeet: needs 2 GB free RAM, only 1 GB available").status == 503 && no_transcript("parakeet: NPU open failed").status == 500
 }

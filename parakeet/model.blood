@@ -1,0 +1,1618 @@
+/// Parakeet: a FastConformer encoder and an RNN-T decoder that together turn a mel spectrogram into text.
+///
+/// [[Model.load]] puts every matrix into memory that the caller gives it, as `Q8_0`, so that the CPU and the NPU can
+/// read the same bytes and the file can be closed. The few small tensors stay `f32`.
+/// [[transcribe]] runs the encoder over the whole utterance at once, then searches greedily, a token at a time.
+namespace parakeet.model
+
+// --- The backend -------------------------------------------------------------------------------
+
+/// A device refused or lost a product. `code` is the driver's own status.
+@derive(Copy, Eq, Show)
+pub struct BackendError { pub code: i32 }
+
+/// The matrix products, which are nearly all of the work. The model calls nothing else for them.
+pub service LinearBackend default LinearBackend.CpuPool {
+    /// Multiplies `w` by the `n` vectors in `x`. The outputs are `[n, rows]`.
+    fn mul(mut out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64, mut s: parakeet.quant.Scratch) fails { BackendError };
+    /// Floats of memory that the device can reach by itself. [[mul]] needn't copy vectors that lie there.
+    fn room() -> u64;
+    /// The `cells` floats of that memory from number `at` on, or `own` if there aren't as many. Every call for the same
+    /// place gives the same memory, so the caller sees to it that the parts it uses don't overlap.
+    fn lend(mut own: [f32], at: u64, cells: u64) -> [f32] from { own };
+    /// Gets a product ready for [[Device.run]], which may go on beside other work, or returns 0 if it can't. Until
+    /// [[finish]] nobody may touch `out` or call [[mul]].
+    fn start(out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64) -> u64;
+    /// Ends what [[start]] began, given the answers of both. `out` is then as [[mul]] leaves it.
+    fn finish(mut out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64, call: u64, code: u32, mut s: parakeet.quant.Scratch) fails { BackendError };
+}
+
+/// What works on a product that [[LinearBackend.start]] got ready.
+pub shareable service Device default Device.Missing { fn run(call: u64) -> u32; }
+
+pub layer Device.Missing: Device { fn run(call: u64) -> u32 { 1 } }
+
+/// NEON on every core.
+pub layer LinearBackend.CpuPool: LinearBackend needs { std.tasks.Tasks } {
+    fn mul(mut out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64, mut s: parakeet.quant.Scratch) { parakeet.quant.mul(mut out, w, x, n, mut s) }
+    fn room() -> u64 { 0 }
+    fn lend(mut own: [f32], at: u64, cells: u64) -> [f32] { own }
+    fn start(out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64) -> u64 { 0 }
+    fn finish(mut out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64, call: u64, code: u32, mut s: parakeet.quant.Scratch) { parakeet.quant.mul(mut out, w, x, n, mut s) }
+}
+
+/// A device that runs everything between the first convolutions and the joint network in one go.
+pub service Encoder default Encoder.Missing {
+    /// Whether it takes `t` frames.
+    fn takes(t: u64) -> bool;
+    /// Memory for the `cells` numbers that it reads, or `own` if it takes none. Every call gives the same memory.
+    fn lend(mut own: [f32], cells: u64) -> [f32] from { own };
+    /// From the convolutions' `[t][sub_width]` in the memory of [[lend]] to `[t][joint_hidden]`, bias included. If this
+    /// is false, `out` has nothing of use.
+    fn run(mut out: [f32], t: u64) -> bool;
+}
+
+pub layer Encoder.Missing: Encoder {
+    fn takes(t: u64) -> bool { false }
+    fn lend(mut own: [f32], cells: u64) -> [f32] { own }
+    fn run(mut out: [f32], t: u64) -> bool { false }
+}
+
+// --- Configuration -----------------------------------------------------------------------------
+
+@derive(Show)
+pub enum Error {
+    /// This engine can't run a model that has this value for `key`.
+    BadConfig { key: str }
+    /// There are no frames to transcribe.
+    EmptyInput
+}
+
+pub struct Config {
+    pub n_layers: u64
+    pub d_model: u64
+    pub n_heads: u64
+    pub d_ff: u64
+    pub conv_kernel: u64
+    pub sub_channels: u64
+    pub xscaling: bool
+    pub pred_hidden: u64
+    pub pred_layers: u64
+    pub vocab: u64
+    pub blank_id: u64
+    pub joint_hidden: u64
+    pub mel: parakeet.audio.MelConfig
+}
+
+/// Taps of the encoder's depthwise convolution, half of them on either side of the frame.
+const TAPS: u64 = 9
+const LSTM_LAYERS: u64 = 2
+
+priv fn u64_or(g: parakeet.gguf.Gguf, data: [u8], key: str, def: u64) -> u64 {
+    if g.value(data, key) is .Some(v) { v.as_u64() ?? def } else { def }
+}
+
+pub fn Config.from_gguf(g: parakeet.gguf.Gguf, data: [u8]) -> Config fails { parakeet.gguf.Error, Error } {
+    if (g.str_val(data, "general.architecture") ?? "") != "parakeet" { fail Error.BadConfig { key: "general.architecture" } }
+    let c = Config {
+        n_layers: g.u64_val(data, "stt.parakeet.encoder.n_layers")?
+        d_model: g.u64_val(data, "stt.parakeet.encoder.d_model")?
+        n_heads: g.u64_val(data, "stt.parakeet.encoder.n_heads")?
+        d_ff: g.u64_val(data, "stt.parakeet.encoder.d_ff")?
+        conv_kernel: g.u64_val(data, "stt.parakeet.encoder.conv_kernel")?
+        sub_channels: g.u64_val(data, "stt.parakeet.encoder.subsampling_channels")?
+        xscaling: g.bool_or(data, "stt.parakeet.encoder.xscaling", false)
+        pred_hidden: g.u64_val(data, "stt.parakeet.predictor.hidden")?
+        pred_layers: g.u64_val(data, "stt.parakeet.predictor.n_layers")?
+        vocab: g.u64_val(data, "stt.parakeet.predictor.vocab")?
+        blank_id: g.u64_val(data, "tokenizer.ggml.blank_token_id")?
+        joint_hidden: g.u64_val(data, "stt.parakeet.joint.hidden")?
+        mel: parakeet.audio.MelConfig {
+            sample_rate: u64_or(g, data, "stt.frontend.sample_rate", 16000)
+            n_fft: u64_or(g, data, "stt.frontend.n_fft", 512)
+            win_length: u64_or(g, data, "stt.frontend.win_length", 400)
+            hop_length: u64_or(g, data, "stt.frontend.hop_length", 160)
+            n_mels: u64_or(g, data, "stt.frontend.num_mels", 128)
+            pre_emphasis: g.f64_or(data, "stt.frontend.pre_emphasis", 0.97).to_f32()
+            f_min: g.f64_or(data, "stt.frontend.f_min", 0.0)
+            f_max: g.f64_or(data, "stt.frontend.f_max", 8000.0)
+        }
+    }
+    // The upper limits only keep a broken file from overflowing the sizes below.
+    for (key, ok) in [
+        ("stt.parakeet.encoder.n_layers", c.n_layers > 0 && c.n_layers <= 1024),
+        ("stt.parakeet.encoder.d_model", c.d_model > 0 && c.d_model % 32 == 0 && c.d_model <= 65536),
+        ("stt.parakeet.encoder.n_heads", c.n_heads > 0 && c.d_model % c.n_heads == 0 && c.d_model / c.n_heads % 32 == 0),
+        ("stt.parakeet.encoder.d_ff", c.d_ff > 0 && c.d_ff % 32 == 0 && c.d_ff <= 65536),
+        ("stt.parakeet.encoder.conv_kernel", c.conv_kernel == TAPS),
+        ("stt.parakeet.encoder.subsampling_factor", u64_or(g, data, "stt.parakeet.encoder.subsampling_factor", 8) == 8),
+        ("stt.parakeet.encoder.subsampling_channels", c.sub_channels > 0 && c.sub_channels % 32 == 0 && c.sub_channels <= 4096),
+        ("stt.parakeet.predictor.hidden", c.pred_hidden > 0 && c.pred_hidden % 32 == 0 && c.pred_hidden <= 65536),
+        ("stt.parakeet.predictor.n_layers", c.pred_layers == LSTM_LAYERS),
+        ("stt.parakeet.predictor.vocab", c.vocab > 0 && c.vocab < 1 << 24),
+        ("tokenizer.ggml.blank_token_id", c.blank_id < c.vocab),
+        ("stt.parakeet.joint.hidden", c.joint_hidden > 0 && c.joint_hidden % 32 == 0 && c.joint_hidden <= 65536),
+        ("stt.frontend.num_mels", c.mel.n_mels > 0 && c.mel.n_mels % 8 == 0 && c.mel.n_mels <= 1024),
+    ] { if !ok { fail Error.BadConfig { key: key.clone() } } }
+    c
+}
+
+/// Width of a frame after the convolutions that shorten the input: every channel's bins.
+pub fn Config.sub_width(c: Config) -> u64 { c.sub_channels * (c.mel.n_mels / 8) }
+
+/// Matrices start at multiples of this.
+const ALIGN: u64 = 128
+priv fn aligned(x: u64) -> u64 { (x + ALIGN - 1) / ALIGN * ALIGN }
+priv fn room_of(rows: u64, cols: u64) -> u64 { aligned(rows * parakeet.quant.row_bytes(cols)) }
+
+/// Bytes of memory that [[Model.load]] needs.
+pub fn weight_bytes(c: Config) -> u64 {
+    let (d, ff, p, j) = (c.d_model, c.d_ff, c.pred_hidden, c.joint_hidden)
+    let feed = room_of(ff, d) + room_of(d, ff)
+    let layer = 2 * feed + room_of(3 * d, d) + 2 * room_of(d, d) + room_of(2 * d, d) + room_of(d, d)
+    room_of(d, c.sub_width()) + c.n_layers * layer + room_of(j, d) + room_of(c.vocab, p) + LSTM_LAYERS * room_of(4 * p, 2 * p) + room_of(j, p) + room_of(c.vocab, j) + shared_floats(c) * 4
+}
+
+/// Numbers in the block of `f32` for a device, see [[Shared]]: whole vectors of 32, so that each tensor is [[aligned]].
+priv fn shared_floats(c: Config) -> u64 { c.d_model + c.joint_hidden + c.n_layers * (31 * c.d_model + 2 * c.d_ff) }
+
+/// The most outputs and the most inputs of any matrix.
+pub fn max_extent(c: Config) -> (u64, u64) {
+    let rows = std.num.max(std.num.max(c.d_ff, 3 * c.d_model), std.num.max(4 * c.pred_hidden, std.num.max(c.vocab, c.joint_hidden)))
+    let cols = std.num.max(std.num.max(c.d_ff, c.sub_width()), std.num.max(c.d_model, std.num.max(2 * c.pred_hidden, c.joint_hidden)))
+    (rows, cols)
+}
+
+// --- Weights -----------------------------------------------------------------------------------
+
+/// A layer norm's scale and shift.
+struct Norm {
+    w: Vec<f32>
+    b: Vec<f32>
+}
+
+/// A matrix product with something added.
+struct Affine {
+    w: parakeet.quant.Slot
+    b: Vec<f32>
+}
+
+/// A half-step feed-forward module.
+struct Feed {
+    norm: Norm
+    up: Affine
+    down: Affine
+}
+
+struct Attention {
+    norm: Norm
+    /// `linear_q`, `linear_k` and `linear_v`, one below the other.
+    qkv: Affine
+    out: Affine
+    pos: parakeet.quant.Slot
+    /// `[head][head_dim]`
+    u: Vec<f32>
+    v: Vec<f32>
+}
+
+struct Conv {
+    norm: Norm
+    wide: Affine
+    /// The depthwise convolution with its batch norm folded in, `[TAPS][channel]`.
+    taps: Vec<f32>
+    shift: Vec<f32>
+    out: Affine
+}
+
+struct Layer {
+    ff1: Feed
+    attention: Attention
+    conv: Conv
+    ff2: Feed
+    norm: Norm
+}
+
+/// A 3x3 convolution with one input channel per output channel, `[3][3][channel]`: time, bin, channel.
+struct Small {
+    taps: Vec<f32>
+    b: Vec<f32>
+}
+
+/// A 1x1 convolution, `[output / WIDE][input][WIDE]`.
+struct Point {
+    w: Vec<f32>
+    b: Vec<f32>
+}
+
+/// The convolutions that make one frame of eight. Each [[Small]] one halves both time and bins.
+struct Shorten {
+    c0: Small
+    c2: Small
+    c3: Point
+    c5: Small
+    c6: Point
+    out: Affine
+}
+
+struct Lstm {
+    /// What the input and the last output are multiplied by, side by side, so that one product does for both.
+    w: parakeet.quant.Slot
+    b: Vec<f32>
+}
+
+/// Where a device that runs the [[Encoder]] by itself finds the weights in the model's memory. The `f32` ones are copies.
+pub struct Shared {
+    /// The block of all `f32`.
+    pub floats_at: u64
+    pub floats_bytes: u64
+    pub enter_w: u64
+    pub enter_b: u64
+    pub joint_w: u64
+    pub joint_b: u64
+    pub layers: Vec<parakeet.npu.ParakeetLayerDesc>
+}
+
+pub struct Model {
+    pub config: Config
+    pub shared: Shared
+    /// What the matrices lie in.
+    room: [u8]
+    shorten: Shorten
+    layers: Vec<Layer>
+    joint_enc: Affine
+    embed: parakeet.quant.Slot
+    lstm: Vec<Lstm>
+    joint_pred: Affine
+    joint_out: Affine
+    /// Each token's text, with `▁` for a space.
+    pieces: Vec<str>
+}
+
+// --- Loading -----------------------------------------------------------------------------------
+
+/// Puts matrices into place one after another.
+struct Placer { at: u64 }
+
+/// Rows that a task copies or converts.
+const ROWS_PER_TASK: u64 = 64
+
+/// Copies the named matrices of `cols` columns, one below the other. Those stored as `F16` become `Q8_0`.
+priv fn Placer.put(mut p: Placer, room: [u8], g: parakeet.gguf.Gguf, data: [u8], cols: u64, parts: [(str, u64)]) -> parakeet.quant.Slot
+    needs { std.tasks.Tasks, parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error }
+{
+    let (start, each) = (p.at, parakeet.quant.row_bytes(cols))
+    let base = parakeet.memory.address(room) + start
+    let all: u64 = 0
+    for (name, rows) in parts {
+        let t = g.require_tensor(data, name)?
+        let d = t.dims
+        // GGML names the closest dimension first. A 1x1 convolution has its kernel's length, 1, before the inputs.
+        let plain = d[0] == cols && d[1] == rows && d[2] == 1 && d[3] == 1
+        let point = d[0] == 1 && d[1] == cols && d[2] == rows && d[3] == 1
+        if !plain && !point { fail parakeet.gguf.Error.BadTensor { name: name.clone(), why: "expected $rows rows of $cols" } }
+        let halves = t.ggml_type == .F16
+        if !halves && t.ggml_type != .Q8_0 { fail parakeet.gguf.Error.BadTensor { name: name.clone(), why: "expected Q8_0 or F16" } }
+        let src = g.tensor_bytes(data, t)
+        let to = base + all * each
+        std.tasks.parallel_for((rows + ROWS_PER_TASK - 1) / ROWS_PER_TASK) { i =>
+            let first = i * ROWS_PER_TASK
+            let end = std.num.min(first + ROWS_PER_TASK, rows)
+            if halves {
+                let row = Vec.zeroed_u8(each)
+                for r in first..end {
+                    parakeet.quant.quantize_f16_row(mut row, src[r * 2 * cols..(r + 1) * 2 * cols])
+                    parakeet.memory.Copies.copy_bytes_out(to + r * each, row, each)
+                }
+            } else {
+                let some = src[first * each..end * each]
+                parakeet.memory.Copies.copy_bytes_out(to + first * each, some, some.len())
+            }
+        }
+        parakeet.memory.forget(src)
+        all += rows
+    }
+    p.at = aligned(start + all * each)
+    parakeet.quant.Slot { rows: all, cols, at: start }
+}
+
+/// Two `Q8_0` or `F16` matrices of the same shape, side by side.
+priv fn Placer.beside(mut p: Placer, room: [u8], g: parakeet.gguf.Gguf, data: [u8], left: str, right: str, rows: u64, cols: u64) -> parakeet.quant.Slot
+    needs { parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error }
+{
+    let (start, each) = (p.at, parakeet.quant.row_bytes(cols))
+    let base = parakeet.memory.address(room) + start
+    for side in 0..2u64 {
+        let name = if side == 0 { left } else { right }
+        let t = g.require_tensor(data, name)?
+        if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail parakeet.gguf.Error.BadTensor { name: name.clone(), why: "expected $rows rows of $cols" } }
+        let halves = t.ggml_type == .F16
+        if !halves && t.ggml_type != .Q8_0 { fail parakeet.gguf.Error.BadTensor { name: name.clone(), why: "expected Q8_0 or F16" } }
+        let src = g.tensor_bytes(data, t)
+        let row = Vec.zeroed_u8(each)
+        for r in 0..rows {
+            let to = base + (2 * r + side) * each
+            if halves {
+                parakeet.quant.quantize_f16_row(mut row, src[r * 2 * cols..(r + 1) * 2 * cols])
+                parakeet.memory.Copies.copy_bytes_out(to, row, each)
+            } else {
+                parakeet.memory.Copies.copy_bytes_out(to, src[r * each..(r + 1) * each], each)
+            }
+        }
+        parakeet.memory.forget(src)
+    }
+    p.at = aligned(start + 2 * rows * each)
+    parakeet.quant.Slot { rows, cols: 2 * cols, at: start }
+}
+
+/// The matrix `at.weight` with `at.bias`.
+priv fn Placer.affine(mut p: Placer, room: [u8], g: parakeet.gguf.Gguf, data: [u8], at: str, rows: u64, cols: u64) -> Affine
+    needs { std.tasks.Tasks, parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error }
+{
+    Affine { w: p.put(room, g, data, cols, [("$at.weight", rows)])?, b: g.read_f32(data, "$at.bias", rows)? }
+}
+
+/// Copies numbers, and says where they are.
+priv fn Placer.floats(mut p: Placer, room: [u8], x: [f32]) -> u32 needs { parakeet.memory.Win32, parakeet.memory.Copies }
+    requires p.at + x.len() * 4 <= room.len()
+{
+    let start = p.at
+    parakeet.memory.Copies.copy_out(parakeet.memory.address(room) + start, x, x.len() * 4)
+    p.at = aligned(start + x.len() * 4)
+    start.to_u32()
+}
+
+/// Copies every `f32` that the encoder needs between its matrices into one block.
+priv fn Placer.share(mut p: Placer, room: [u8], enter: Affine, layers: [Layer], joint: Affine) -> Shared needs { parakeet.memory.Win32, parakeet.memory.Copies } {
+    let start = p.at
+    let (enter_b, joint_b) = (p.floats(room, enter.b), p.floats(room, joint.b))
+    let out: Vec<parakeet.npu.ParakeetLayerDesc> = Vec.with_capacity(layers.len())
+    for l in layers {
+        out.push(parakeet.npu.ParakeetLayerDesc {
+            ff1_w1: l.ff1.up.w.at.to_u32(), ff1_w2: l.ff1.down.w.at.to_u32()
+            qkv_w: l.attention.qkv.w.at.to_u32(), out_w: l.attention.out.w.at.to_u32(), pos_w: l.attention.pos.at.to_u32()
+            pw1_w: l.conv.wide.w.at.to_u32(), pw2_w: l.conv.out.w.at.to_u32()
+            ff2_w1: l.ff2.up.w.at.to_u32(), ff2_w2: l.ff2.down.w.at.to_u32()
+            norm_ff1_w: p.floats(room, l.ff1.norm.w), norm_ff1_b: p.floats(room, l.ff1.norm.b)
+            ff1_b1: p.floats(room, l.ff1.up.b), ff1_b2: p.floats(room, l.ff1.down.b)
+            norm_attn_w: p.floats(room, l.attention.norm.w), norm_attn_b: p.floats(room, l.attention.norm.b)
+            qkv_b: p.floats(room, l.attention.qkv.b), out_b: p.floats(room, l.attention.out.b), pos_u: p.floats(room, l.attention.u), pos_v: p.floats(room, l.attention.v)
+            norm_conv_w: p.floats(room, l.conv.norm.w), norm_conv_b: p.floats(room, l.conv.norm.b)
+            pw1_b: p.floats(room, l.conv.wide.b), dw_taps: p.floats(room, l.conv.taps), dw_shift: p.floats(room, l.conv.shift), pw2_b: p.floats(room, l.conv.out.b)
+            norm_ff2_w: p.floats(room, l.ff2.norm.w), norm_ff2_b: p.floats(room, l.ff2.norm.b)
+            ff2_b1: p.floats(room, l.ff2.up.b), ff2_b2: p.floats(room, l.ff2.down.b)
+            norm_out_w: p.floats(room, l.norm.w), norm_out_b: p.floats(room, l.norm.b)
+        })
+    }
+    Shared {
+        floats_at: start, floats_bytes: p.at - start, enter_w: enter.w.at, enter_b: enter_b.to_u64()
+        joint_w: joint.w.at, joint_b: joint_b.to_u64(), layers: move out
+    }
+}
+
+priv fn norm_of(g: parakeet.gguf.Gguf, data: [u8], at: str, n: u64) -> Norm fails { parakeet.gguf.Error } {
+    Norm { w: g.read_f32(data, "$at.weight", n)?, b: g.read_f32(data, "$at.bias", n)? }
+}
+
+priv fn Placer.feed(mut p: Placer, room: [u8], g: parakeet.gguf.Gguf, data: [u8], c: Config, at: str, name: str) -> Feed
+    needs { std.tasks.Tasks, parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error }
+{
+    Feed {
+        norm: norm_of(g, data, "$at.norm_$name", c.d_model)?
+        up: p.affine(room, g, data, "$at.$name.linear1", c.d_ff, c.d_model)?
+        down: p.affine(room, g, data, "$at.$name.linear2", c.d_model, c.d_ff)?
+    }
+}
+
+priv fn Placer.attention(mut p: Placer, room: [u8], g: parakeet.gguf.Gguf, data: [u8], c: Config, at: str) -> Attention
+    needs { std.tasks.Tasks, parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error }
+{
+    let d = c.d_model
+    let shifts = g.read_f32(data, "$at.attn.linear_q.bias", d)?
+    shifts.append_copy(g.read_f32(data, "$at.attn.linear_k.bias", d)?)
+    shifts.append_copy(g.read_f32(data, "$at.attn.linear_v.bias", d)?)
+    Attention {
+        norm: norm_of(g, data, "$at.norm_attn", d)?
+        qkv: Affine {
+            w: p.put(room, g, data, d, [("$at.attn.linear_q.weight", d), ("$at.attn.linear_k.weight", d), ("$at.attn.linear_v.weight", d)])?
+            b: move shifts
+        }
+        out: p.affine(room, g, data, "$at.attn.linear_out", d, d)?
+        pos: p.put(room, g, data, d, [("$at.attn.linear_pos.weight", d)])?
+        u: g.read_f32(data, "$at.attn.pos_bias_u", d)?
+        v: g.read_f32(data, "$at.attn.pos_bias_v", d)?
+    }
+}
+
+const BATCH_NORM_EPS: f32 = 1.0e-5
+
+priv fn Placer.conv(mut p: Placer, room: [u8], g: parakeet.gguf.Gguf, data: [u8], c: Config, at: str) -> Conv
+    needs { std.tasks.Tasks, parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error }
+{
+    let d = c.d_model
+    let taps = g.read_f32(data, "$at.conv.depthwise.weight", d * TAPS)?
+    let shift = g.read_f32(data, "$at.conv.depthwise.bias", d)?
+    let (w, b) = (g.read_f32(data, "$at.conv.bn.weight", d)?, g.read_f32(data, "$at.conv.bn.bias", d)?)
+    let (mean, spread) = (g.read_f32(data, "$at.conv.bn.running_mean", d)?, g.read_f32(data, "$at.conv.bn.running_var", d)?)
+    let scale: Vec<f32> = Vec.from_fn(d) { i => w[i] / std.f32.sqrt(spread[i] + BATCH_NORM_EPS) }
+    Conv {
+        norm: norm_of(g, data, "$at.norm_conv", d)?
+        wide: p.affine(room, g, data, "$at.conv.pointwise1", 2 * d, d)?
+        // The file has a channel's taps together.
+        taps: Vec.from_fn(d * TAPS) { i => taps[i % d * TAPS + i / d] * scale[i % d] }
+        shift: Vec.from_fn(d) { i => (shift[i] - mean[i]) * scale[i] + b[i] }
+        out: p.affine(room, g, data, "$at.conv.pointwise2", d, d)?
+    }
+}
+
+priv fn small_of(g: parakeet.gguf.Gguf, data: [u8], at: str, channels: u64) -> Small fails { parakeet.gguf.Error } {
+    let taps = g.read_f32(data, "$at.weight", 9 * channels)?
+    Small { taps: Vec.from_fn(9 * channels) { i => taps[i % channels * 9 + i / channels] }, b: g.read_f32(data, "$at.bias", channels)? }
+}
+
+priv fn point_of(g: parakeet.gguf.Gguf, data: [u8], at: str, channels: u64) -> Point fails { parakeet.gguf.Error } {
+    let w = g.read_f32(data, "$at.weight", channels * channels)?
+    Point {
+        w: Vec.from_fn(channels * channels) { i => w[(i / (WIDE * channels) * WIDE + i % WIDE) * channels + i / WIDE % channels] }
+        b: g.read_f32(data, "$at.bias", channels)?
+    }
+}
+
+priv fn pieces_of(g: parakeet.gguf.Gguf, data: [u8], vocab: u64) -> Vec<str> fails { parakeet.gguf.Error, Error } {
+    let key = "tokenizer.ggml.tokens"
+    let .Some(v) = g.value(data, key) else { fail parakeet.gguf.Error.MissingKey { key } }
+    let .Array(a) = v else { fail parakeet.gguf.Error.BadKey { key } }
+    let spans = a.strings(data)
+    if spans.len() != vocab { fail Error.BadConfig { key } }
+    let out: Vec<str> = Vec.with_capacity(vocab)
+    for s in spans { out.push(std.text.from_utf8_lossy(s.bytes(data))) }
+    out
+}
+
+/// Finds and checks every tensor in `data`, and writes the matrices to `room`, memory of at least [[weight_bytes]]
+/// bytes which nobody else reads yet and which isn't Blood's own (see [[parakeet.memory.bytes_at]]).
+pub fn Model.load(move config: Config, g: parakeet.gguf.Gguf, data: [u8], room: [u8]) -> Model from { room }
+    needs { std.tasks.Tasks, parakeet.memory.Win32, parakeet.memory.Copies, std.Unsafe } fails { parakeet.gguf.Error, Error }
+    requires room.len() >= weight_bytes(config)
+{
+    let c = config.clone()
+    let (d, h, j, channels) = (c.d_model, c.pred_hidden, c.joint_hidden, c.sub_channels)
+    let pieces = pieces_of(g, data, c.vocab)?
+    let p = Placer { at: 0 }
+    let shorten = Shorten {
+        c0: small_of(g, data, "enc.pre_encode.conv.0", channels)?
+        c2: small_of(g, data, "enc.pre_encode.conv.2", channels)?
+        c3: point_of(g, data, "enc.pre_encode.conv.3", channels)?
+        c5: small_of(g, data, "enc.pre_encode.conv.5", channels)?
+        c6: point_of(g, data, "enc.pre_encode.conv.6", channels)?
+        out: p.affine(room, g, data, "enc.pre_encode.out", d, c.sub_width())?
+    }
+    let layers: Vec<Layer> = Vec.with_capacity(c.n_layers)
+    for l in 0..c.n_layers {
+        let at = "enc.blocks.$l"
+        layers.push(Layer {
+            ff1: p.feed(room, g, data, c, at, "ff1")?
+            attention: p.attention(room, g, data, c, at)?
+            conv: p.conv(room, g, data, c, at)?
+            ff2: p.feed(room, g, data, c, at, "ff2")?
+            norm: norm_of(g, data, "$at.norm_out", d)?
+        })
+    }
+    let joint_enc = p.affine(room, g, data, "joint.enc", j, d)?
+    let embed = p.put(room, g, data, h, [("pred.embed.weight", c.vocab)])?
+    let lstm: Vec<Lstm> = Vec.with_capacity(LSTM_LAYERS)
+    for l in 0..LSTM_LAYERS {
+        lstm.push(Lstm {
+            w: p.beside(room, g, data, "pred.lstm.$l.Wx", "pred.lstm.$l.Wh", 4 * h, h)?
+            b: g.read_f32(data, "pred.lstm.$l.bias", 4 * h)?
+        })
+    }
+    let joint_pred = p.affine(room, g, data, "joint.pred", j, h)?
+    let joint_out = p.affine(room, g, data, "joint.out", c.vocab, j)?
+    let shared = p.share(room, shorten.out, layers, joint_enc)
+    Model {
+        room, shared: move shared, shorten: move shorten, layers: move layers, joint_enc: move joint_enc, embed, lstm: move lstm
+        joint_pred: move joint_pred, joint_out: move joint_out, pieces: move pieces, config: move config
+    }
+}
+
+/// Every matrix that takes whole utterances. The decoder's, which take one vector at a time, stay with the CPU.
+pub fn Model.matrices(m: Model) -> Vec<parakeet.quant.Slot> {
+    let out: Vec<parakeet.quant.Slot> = [m.shorten.out.w]
+    for l in m.layers {
+        for x in [l.ff1.up.w, l.ff1.down.w, l.attention.qkv.w, l.attention.out.w, l.attention.pos, l.conv.wide.w, l.conv.out.w, l.ff2.up.w, l.ff2.down.w] { out.push(x) }
+    }
+    out.push(m.joint_enc.w)
+    out
+}
+
+// --- Work for the cores ------------------------------------------------------------------------
+
+/// Numbers that a task works on at least. Waking up a core takes longer than fewer of them do.
+const LEAST: u64 = 8192
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
+
+/// Rows of `cells` numbers that a task takes: a few tasks per core, unless they'd be too small.
+priv fn grain(n: u64, cells: u64) -> u64 needs { std.tasks.Tasks } {
+    std.num.max(std.num.max(n / (std.tasks.Tasks.width() * 4), (LEAST + cells - 1) / cells), 1)
+}
+
+// --- Shortening --------------------------------------------------------------------------------
+//
+// Between these convolutions a frame is `[bin][channel]`, so that every loop runs over channels.
+
+/// Length after a convolution of 3 that moves by 2, with a zero on either side.
+priv fn halved(n: u64) -> u64 { (n + 1) / 2 }
+
+/// Frame `t` of the first convolution, `max(0, conv(mel))`.
+@overflow(wrap)
+priv fn Small.enter(w: Small, mut out: [f32], mel: [f32], bins: u64, t: u64) {
+    let c = w.b.len()
+    let taps = w.taps.view_of()
+    let frames = mel.len() / bins
+    for f in 0..out.len() / c {
+        let to = f * c
+        let _ = std.slice.copy_from(mut out[to..to + c], w.b)
+        for y in 0..3u64 {
+            // One less than these is the place in the input: 0 and beyond the end are padding.
+            let row = 2 * t + y
+            if row == 0 || row > frames { continue }
+            let from = mel[(row - 1) * bins..row * bins]
+            let (a, z) = (if f == 0 { 0.0 } else { from[2 * f - 1] }, if 2 * f + 1 < bins { from[2 * f + 1] } else { 0.0 })
+            add_scaled(mut out[to..to + c], taps[3 * y * c..3 * (y + 1) * c], a, from[2 * f], z)
+        }
+        for i in to..to + c { out[i] = std.f32.max(out[i], 0.0) }
+    }
+}
+
+/// Adds what row `y` of the kernel makes of one input frame. `none` is a bin of zeros.
+@overflow(wrap)
+priv fn Small.add_row(w: Small, mut out: [f32], y: u64, frame: [f32], none: [f32]) {
+    let c = w.b.len()
+    let bins = frame.len() / c
+    let taps = w.taps.view_of()[3 * y * c..3 * (y + 1) * c]
+    for f in 0..out.len() / c {
+        let a = if f == 0 { none } else { frame[(2 * f - 1) * c..2 * f * c] }
+        let z = if 2 * f + 1 < bins { frame[(2 * f + 1) * c..(2 * f + 2) * c] } else { none }
+        add_three(mut out[f * c..(f + 1) * c], taps, a, frame[2 * f * c..(2 * f + 1) * c], z)
+    }
+}
+
+/// Puts the bias in every bin.
+priv fn Small.begin(w: Small, mut out: [f32]) {
+    let c = w.b.len()
+    for f in 0..out.len() / c { let _ = std.slice.copy_from(mut out[f * c..(f + 1) * c], w.b) }
+}
+
+/// `max(0, w x + b)` for each bin.
+@overflow(wrap)
+priv fn Point.apply(w: Point, mut out: [f32], x: [f32]) requires out.len() == x.len() {
+    let c = w.b.len()
+    let bins = x.len() / c
+    let (all, b) = (w.w.view_of(), w.b.view_of())
+    let some: [f32; 64] = [0.0; 64]
+    for p in 0..c / WIDE {
+        let panel = all[p * WIDE * c..(p + 1) * WIDE * c]
+        let from: u64 = 0
+        while from < bins {
+            let (i, j, k) = (std.num.min(from + 1, bins - 1), std.num.min(from + 2, bins - 1), std.num.min(from + 3, bins - 1))
+            std.slice.fill(mut some, 0.0)
+            grid(mut some, x[from * c..(from + 1) * c], x[i * c..(i + 1) * c], x[j * c..(j + 1) * c], x[k * c..(k + 1) * c], panel)
+            for r in 0..std.num.min(bins - from, HIGH) {
+                let to = (from + r) * c + p * WIDE
+                rectified(mut out[to..to + WIDE], some[r * WIDE..(r + 1) * WIDE], b[p * WIDE..(p + 1) * WIDE])
+            }
+            from += HIGH
+        }
+    }
+}
+
+/// All convolutions: the first `t` rows of `out` become `[t][channel][bin]`.
+priv fn Shorten.run(w: Shorten, mut out: [f32], t: u64, mel: [f32], bins: u64) needs { std.tasks.Tasks } {
+    let c = w.c0.b.len()
+    let (b1, b2, b3) = (bins / 2, bins / 4, bins / 8)
+    let t1 = halved(mel.len() / bins)
+    let t2 = halved(t1)
+    // The first convolution's output would be the largest array of all. Its frames are made where they're needed
+    // instead, a few of them twice.
+    let half = zeros(t2 * b2 * c)
+    let each = grain(t2, 8 * b2 * c)
+    std.tasks.par_for_chunks_mut(mut half, each * b2 * c) { n, mut part =>
+        let (lines, deep, none) = (zeros(3 * b1 * c), zeros(b2 * c), zeros(c))
+        // The next frame that `lines` hasn't got. Frame `i` is in place `i % 3`.
+        let next = std.num.max(2 * n * each, 1) - 1
+        for i in 0..part.len() / (b2 * c) {
+            let t = n * each + i
+            w.c2.begin(mut deep)
+            for y in 0..3u64 {
+                let row = 2 * t + y
+                if row == 0 || row > t1 { continue }
+                let to = (row - 1) % 3 * b1 * c
+                if row > next {
+                    w.c0.enter(mut lines[to..to + b1 * c], mel, bins, row - 1)
+                    next = row
+                }
+                w.c2.add_row(mut deep, y, lines[to..to + b1 * c], none)
+            }
+            w.c3.apply(mut part[i * b2 * c..(i + 1) * b2 * c], deep)
+        }
+    }
+    let from = half.view_of()
+    let step = grain(t, 8 * b3 * c)
+    std.tasks.par_for_chunks_mut(mut out[0..t * c * b3], step * c * b3) { n, mut part =>
+        let (deep, done, none) = (zeros(b3 * c), zeros(b3 * c), zeros(c))
+        for i in 0..part.len() / (c * b3) {
+            let t = n * step + i
+            w.c5.begin(mut deep)
+            for y in 0..3u64 {
+                let row = 2 * t + y
+                if row == 0 || row > t2 { continue }
+                w.c5.add_row(mut deep, y, from[(row - 1) * b2 * c..row * b2 * c], none)
+            }
+            w.c6.apply(mut done, deep)
+            for f in 0..b3 {
+                let bin = done.view_of()[f * c..(f + 1) * c]
+                for k in 0..c { part[(i * c + k) * b3 + f] = bin[k] }
+            }
+        }
+    }
+}
+
+// --- The encoder -------------------------------------------------------------------------------
+
+/// Buffers that all layers share, for `t` frames.
+struct Desk {
+    t: u64
+    x: [f32]
+    /// The normalized input of a module, and later what goes into its last matrix.
+    h: [f32]
+    /// Outputs of a module's first matrix.
+    wide: [f32]
+    /// Outputs of a module's last matrix.
+    delta: [f32]
+    /// Encodings of the distances `t - 1` down to `-(t - 1)`, and what the layer's matrix makes of them.
+    distances: [f32]
+    pos: [f32]
+    /// The same for the next layer, which the device may already work on. `pos` and `ahead` change places by layer.
+    ahead: [f32]
+    /// See [[Panels]].
+    packed: [f32]
+    scratch: parakeet.quant.Scratch
+}
+
+/// `[2 t - 1][d]`: sines in the even places, cosines in the odd ones.
+pub fn encode_distances(mut out: [f32], t: u64, d: u64) needs { std.tasks.Tasks } {
+    // The angles of `t - 1 - (STRIDE a + b)` come from those of `t - 1 - STRIDE a` and `b`.
+    let speeds: Vec<f64> = Vec.from_fn(d / 2) { i => std.f64.exp(-std.f64.ln(10000.0) * (2 * i).to_f64() / d.to_f64()) }
+    let fine: Vec<(f64, f64)> = Vec.from_fn(STRIDE * (d / 2)) { i => std.f64.sin_cos((i / (d / 2)).to_f64() * speeds[i % (d / 2)]) }
+    std.tasks.par_for_chunks_mut(mut out, STRIDE * d) { c, mut part =>
+        let far = (t - 1).to_f64() - (c * STRIDE).to_f64()
+        let coarse = turns(speeds, far)
+        for i in 0..part.len() / d {
+            for k in 0..d / 2 {
+                let (sin, cos) = coarse[k]
+                let (sin_less, cos_less) = fine[i * (d / 2) + k]
+                part[i * d + 2 * k] = (sin * cos_less - cos * sin_less).to_f32()
+                part[i * d + 2 * k + 1] = (cos * cos_less + sin * sin_less).to_f32()
+            }
+        }
+    }
+}
+
+/// The sine and cosine of `by` times each speed.
+priv fn turns(speeds: [f64], by: f64) -> Vec<(f64, f64)> { Vec.from_fn(speeds.len()) { i => std.f64.sin_cos(by * speeds[i]) } }
+
+/// Distances that [[encode_distances]] makes from the same angle.
+const STRIDE: u64 = 32
+
+/// `h = norm(x)`
+priv fn normalize(mut h: [f32], x: [f32], w: Norm) needs { std.tasks.Tasks } {
+    let d = w.w.len()
+    let each = grain(x.len() / d, d)
+    std.tasks.par_for_chunks_mut(mut h, each * d) { c, mut part =>
+        for i in 0..part.len() / d {
+            let t = c * each + i
+            let _ = std.slice.copy_from(mut part[i * d..(i + 1) * d], x[t * d..(t + 1) * d])
+            layer_norm(mut part[i * d..(i + 1) * d], w.w, w.b)
+        }
+    }
+}
+
+/// `x = norm(x)`
+priv fn normalize_in_place(mut x: [f32], w: Norm) needs { std.tasks.Tasks } {
+    let d = w.w.len()
+    std.tasks.par_for_chunks_mut(mut x, grain(x.len() / d, d) * d) { _, mut part =>
+        for i in 0..part.len() / d { layer_norm(mut part[i * d..(i + 1) * d], w.w, w.b) }
+    }
+}
+
+/// `x = silu(x + b)`, of the first `cells` numbers.
+priv fn activate(mut x: [f32], cells: u64, b: [f32]) needs { std.tasks.Tasks } {
+    let d = b.len()
+    std.tasks.par_for_chunks_mut(mut x[0..cells], grain(cells / d, d) * d) { _, mut part =>
+        for i in 0..part.len() / d { shifted_silu(mut part[i * d..(i + 1) * d], b) }
+    }
+}
+
+/// `x += share (delta + b)`
+priv fn add_delta(mut x: [f32], delta: [f32], b: [f32], share: f32) needs { std.tasks.Tasks } {
+    let d = b.len()
+    let each = grain(x.len() / d, d)
+    std.tasks.par_for_chunks_mut(mut x, each * d) { c, mut part =>
+        for i in 0..part.len() / d {
+            let t = c * each + i
+            add_shifted(mut part[i * d..(i + 1) * d], delta[t * d..(t + 1) * d], b, share)
+        }
+    }
+}
+
+/// `delta = w h`, then `x += share (delta + b)`
+priv fn Desk.leave(mut s: Desk, m: Model, w: Affine, share: f32) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    multiply(mut s.delta, w.w.of(m.room), s.h, s.t, mut s.scratch)?
+    add_delta(mut s.x, s.delta, w.b, share)
+}
+
+priv fn Desk.feed(mut s: Desk, m: Model, w: Feed) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let (t, ff) = (s.t, w.up.w.rows)
+    normalize(mut s.h, s.x, w.norm)
+    multiply(mut s.wide, w.up.w.of(m.room), s.h, t, mut s.scratch)?
+    activate(mut s.wide, t * ff, w.up.b)
+    multiply(mut s.delta, w.down.w.of(m.room), s.wide, t, mut s.scratch)?
+    add_delta(mut s.x, s.delta, w.down.b, 0.5)
+}
+
+/// Sizes of attention, and of what each head gathers for it: panels of `head_dim WIDE` numbers. First come its keys,
+/// `[panel][head_dim][WIDE keys]`, then its values, `[head_dim / WIDE][panel][head_dim keys][WIDE]`, and then what the
+/// distances give, `[distance][head_dim]`. So every loop below reads memory from one end to the other.
+@derive(Copy)
+struct Panels {
+    t: u64
+    heads: u64
+    /// Numbers that a head has.
+    e: u64
+    /// Panels that a head's keys take, those of [[WIDE]] columns of its values, and those of the distances,
+    /// of which there are 3 more than needed, since [[four_dots]] takes 4 at a time.
+    keys: u64
+    deep: u64
+    far: u64
+}
+
+priv fn Panels.new(t: u64, d: u64, heads: u64) -> Panels {
+    let e = d / heads
+    Panels { t, heads, e, keys: (t + WIDE - 1) / WIDE, deep: (t + e - 1) / e, far: (2 * t - 1 + 3 + WIDE - 1) / WIDE }
+}
+
+/// Numbers that each head gathers.
+priv fn Panels.cells(p: Panels) -> u64 { (p.keys + p.e / WIDE * p.deep + p.far) * WIDE * p.e }
+
+/// Queries that a task takes. More of them use a panel more often while it is near, fewer share the work out better.
+priv fn Panels.queries(p: Panels) -> u64 needs { std.tasks.Tasks } { std.num.clamp((p.t / (4 * std.tasks.Tasks.width()) + HIGH - 1) / HIGH, 1, 4) * HIGH }
+
+/// Fills the panels from the outputs of a layer's matrices, `wide` still without the bias `b`.
+@overflow(wrap)
+priv fn Panels.gather(p: Panels, mut out: [f32], wide: [f32], pos: [f32], b: [f32]) needs { std.tasks.Tasks } {
+    let (t, e, d, one) = (p.t, p.e, p.e * p.heads, WIDE * p.e)
+    let each = grain(out.len() / one, one)
+    std.tasks.par_for_chunks_mut(mut out, each * one) { c, mut part =>
+        for n in 0..part.len() / one {
+            let (h, i) = ((c * each + n) / (p.cells() / one), (c * each + n) % (p.cells() / one))
+            let to = n * one
+            let rest = p.keys + e / WIDE * p.deep
+            if i < p.keys {
+                if (i + 1) * WIDE > t { std.slice.fill(mut part[to..to + one], 0.0) }
+                for j in 0..std.num.min(WIDE, t - i * WIDE) {
+                    let at = (3 * (i * WIDE + j) + 1) * d + h * e
+                    spread(mut part[to..to + one], j, WIDE, wide[at..at + e], b[d + h * e..d + (h + 1) * e])
+                }
+            } else if i < rest {
+                let (v, k) = ((i - p.keys) / p.deep, (i - p.keys) % p.deep * e)
+                let from = 2 * d + h * e + v * WIDE
+                for j in 0..std.num.min(e, t - k) {
+                    let at = 3 * (k + j) * d + from
+                    sum_into(mut part[to + j * WIDE..to + (j + 1) * WIDE], wide[at..at + WIDE], b[from..from + WIDE])
+                }
+            } else {
+                let first = (i - rest) * WIDE
+                for j in 0..std.num.min(WIDE, std.num.max(2 * t - 1, first) - first) {
+                    let at = (first + j) * d + h * e
+                    let _ = std.slice.copy_from(mut part[to + j * e..to + (j + 1) * e], pos[at..at + e])
+                }
+            }
+        }
+    }
+}
+
+/// `out = attention`, `[t][d_model]`
+priv fn Panels.answer(p: Panels, mut out: [f32], wide: [f32], w: Attention, packed: [f32]) needs { std.tasks.Tasks } {
+    let (e, d) = (p.e, p.e * p.heads)
+    let each = p.queries()
+    std.tasks.par_for_chunks_mut(mut out, each * d) { c, mut part =>
+        let (qu, qv, scores) = (zeros(each * e), zeros(each * e), zeros(each * p.keys * WIDE))
+        for h in 0..p.heads { p.head(mut part, h, c * each, wide, w, packed[h * p.cells()..(h + 1) * p.cells()], mut qu, mut qv, mut scores) }
+    }
+}
+
+/// What head `h` answers to the queries from `first` on, as many as `out` has rows. The last three are working memory.
+@overflow(wrap)
+priv fn Panels.head(p: Panels, mut out: [f32], h: u64, first: u64, wide: [f32], w: Attention, packed: [f32], mut qu: [f32], mut qv: [f32], mut scores: [f32]) {
+    let (t, e, d, one) = (p.t, p.e, p.e * p.heads, WIDE * p.e)
+    let n = out.len() / d
+    let keys = packed[0..p.keys * one]
+    let values = packed[p.keys * one..(p.keys + e / WIDE * p.deep) * one]
+    let far = packed[(p.keys + e / WIDE * p.deep) * one..packed.len()]
+    for i in 0..n {
+        let at = 3 * (first + i) * d + h * e
+        let query = wide[at..at + e]
+        let b = w.qkv.b.view_of()[h * e..(h + 1) * e]
+        sum_three(mut qu[i * e..(i + 1) * e], query, b, w.u.view_of()[h * e..(h + 1) * e])
+        sum_three(mut qv[i * e..(i + 1) * e], query, b, w.v.view_of()[h * e..(h + 1) * e])
+    }
+    let some: [f32; 64] = [0.0; 64]
+    let row = p.keys * WIDE
+    for k in 0..p.keys {
+        let from: u64 = 0
+        while from < n {
+            let (i, j, l) = (std.num.min(from + 1, n - 1), std.num.min(from + 2, n - 1), std.num.min(from + 3, n - 1))
+            std.slice.fill(mut some, 0.0)
+            grid(mut some, qu[from * e..(from + 1) * e], qu[i * e..(i + 1) * e], qu[j * e..(j + 1) * e], qu[l * e..(l + 1) * e], keys[k * one..(k + 1) * one])
+            for r in 0..std.num.min(n - from, HIGH) {
+                let to = (from + r) * row + k * WIDE
+                let _ = std.slice.copy_from(mut scores[to..to + WIDE], some[r * WIDE..(r + 1) * WIDE])
+            }
+            from += HIGH
+        }
+        for i in 0..n {
+            // The distance from query `q` to key `j` is `q - j`, whose encoding is number `t - 1 - q + j`: a window of
+            // `t` of them for each query, which is all that shifting the scores would do.
+            let near = t - 1 - (first + i) + k * WIDE
+            let to = i * row + k * WIDE
+            for g in 0..std.num.min(WIDE / 4, (t - k * WIDE + 3) / 4) {
+                let from = (near + 4 * g) * e
+                four_dots(mut scores[to + 4 * g..to + 4 * g + 4], qv[i * e..(i + 1) * e], far[from..from + 4 * e])
+            }
+        }
+    }
+    let scale = 1.0 / std.f32.sqrt(e.to_f32())
+    for i in 0..n { soft_max(mut scores[i * row..(i + 1) * row], t, scale) }
+    for v in 0..e / WIDE {
+        let from: u64 = 0
+        while from < n {
+            let (i, j, l) = (std.num.min(from + 1, n - 1), std.num.min(from + 2, n - 1), std.num.min(from + 3, n - 1))
+            std.slice.fill(mut some, 0.0)
+            for k in 0..p.deep {
+                let (a, z) = (k * e, std.num.min((k + 1) * e, t))
+                let to = (v * p.deep + k) * one
+                grid(mut some, scores[from * row + a..from * row + z], scores[i * row + a..i * row + z], scores[j * row + a..j * row + z], scores[l * row + a..l * row + z], values[to..to + (z - a) * WIDE])
+            }
+            for r in 0..std.num.min(n - from, HIGH) {
+                let to = (from + r) * d + h * e + v * WIDE
+                let _ = std.slice.copy_from(mut out[to..to + WIDE], some[r * WIDE..(r + 1) * WIDE])
+            }
+            from += HIGH
+        }
+    }
+}
+
+/// `out = attention`, `[t][d_model]`. `packed` is working memory.
+priv fn Panels.attend(p: Panels, mut out: [f32], mut packed: [f32], wide: [f32], pos: [f32], w: Attention) needs { std.tasks.Tasks } {
+    p.gather(mut packed, wide, pos, w.qkv.b)
+    p.answer(mut out, wide, w, packed)
+}
+
+/// [[Panels.attend]] for `layer`, while the device works out what the next one needs of the distances.
+priv fn Panels.attend_ahead(p: Panels, mut out: [f32], mut packed: [f32], wide: [f32], pos: [f32], mut ahead: [f32], distances: [f32], m: Model, layer: u64)
+    needs { LinearBackend, Device, std.tasks.Tasks } fails { BackendError }
+{
+    let w = m.layers[layer].attention
+    if layer + 1 == m.layers.len() { return p.attend(mut out, mut packed, wide, pos, w) }
+    let (next, n) = (m.layers[layer + 1].attention.pos.of(m.room), 2 * p.t - 1)
+    let call = LinearBackend.start(ahead, next, distances, n)
+    let code: u32 = 0
+    scope {
+        let task = fork { if call == 0 { 0u32 } else { Device.run(call) } }
+        p.attend(mut out, mut packed, wide, pos, w)
+        code = std.tasks.Task.join_ok(move task)
+    }
+    complete(mut ahead, next, distances, n, call, code)?
+}
+
+/// [[LinearBackend.finish]], or all of the product if the device didn't start it.
+priv fn complete(mut out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64, call: u64, code: u32) needs { LinearBackend } fails { BackendError } {
+    let scratch = parakeet.quant.Scratch.new(0, 0, 0)
+    if call == 0 { LinearBackend.mul(mut out, w, x, n, mut scratch)? } else { LinearBackend.finish(mut out, w, x, n, call, code, mut scratch)? }
+}
+
+priv fn Desk.attend(mut s: Desk, m: Model, layer: u64) needs { LinearBackend, Device, std.tasks.Tasks } fails { BackendError } {
+    let w = m.layers[layer].attention
+    let (t, d) = (s.t, m.config.d_model)
+    normalize(mut s.h, s.x, w.norm)
+    multiply(mut s.wide, w.qkv.w.of(m.room), s.h, t, mut s.scratch)?
+    let p = Panels.new(t, d, m.config.n_heads)
+    if layer % 2 == 0 {
+        p.attend_ahead(mut s.h, mut s.packed, s.wide, s.pos, mut s.ahead, s.distances, m, layer)?
+    } else {
+        p.attend_ahead(mut s.h, mut s.packed, s.wide, s.ahead, mut s.pos, s.distances, m, layer)?
+    }
+    s.leave(m, w.out, 1.0)?
+}
+
+/// The gates and the depthwise convolution between a module's matrices.
+priv fn convolve(mut out: [f32], wide: [f32], w: Conv) needs { std.tasks.Tasks } {
+    let d = w.shift.len()
+    let t = out.len() / d
+    let each = std.num.max(grain(t, d), 2 * TAPS)
+    std.tasks.par_for_chunks_mut(mut out, each * d) { c, mut part =>
+        let (first, n) = (c * each, part.len() / d)
+        // Frame `i` of these is `TAPS / 2` before frame `first + i`. Those that aren't there stay zeros.
+        let near = zeros((n + TAPS - 1) * d)
+        let (bx, bg) = (w.wide.b.view_of()[0..d], w.wide.b.view_of()[d..2 * d])
+        for i in 0..n + TAPS - 1 {
+            if first + i < TAPS / 2 || first + i - TAPS / 2 >= t { continue }
+            let at = 2 * (first + i - TAPS / 2) * d
+            gated(mut near[i * d..(i + 1) * d], wide[at..at + d], wide[at + d..at + 2 * d], bx, bg)
+        }
+        let from = near.view_of()
+        for i in 0..n {
+            std.slice.fill(mut part[i * d..(i + 1) * d], 0.0)
+            for k in 0..TAPS / 3 {
+                let j = i + 3 * k
+                add_three(mut part[i * d..(i + 1) * d], w.taps.view_of()[3 * k * d..3 * (k + 1) * d], from[j * d..(j + 1) * d], from[(j + 1) * d..(j + 2) * d], from[(j + 2) * d..(j + 3) * d])
+            }
+            shifted_silu(mut part[i * d..(i + 1) * d], w.shift)
+        }
+    }
+}
+
+priv fn Desk.convolve(mut s: Desk, m: Model, w: Conv) needs { LinearBackend, std.tasks.Tasks } fails { BackendError } {
+    let (t, d) = (s.t, m.config.d_model)
+    normalize(mut s.h, s.x, w.norm)
+    multiply(mut s.wide, w.wide.w.of(m.room), s.h, t, mut s.scratch)?
+    convolve(mut s.h, s.wide, w)
+    s.leave(m, w.out, 1.0)?
+}
+
+/// Where a buffer of `cells` begins in the memory that a device lends. `at` is where the next one may.
+priv fn spot(mut at: u64, cells: u64) -> u64 {
+    let from = at
+    at = (at + cells + LEND_ALIGN - 1) / LEND_ALIGN * LEND_ALIGN
+    from
+}
+
+/// Floats that a device's vectors may have to start at multiples of.
+const LEND_ALIGN: u64 = 1024
+
+/// Numbers in [[encode]]'s buffers for `t` frames: those with a model vector for each frame, the one for the widest
+/// outputs, and those with a vector for each distance.
+priv fn extents(c: Config, t: u64) -> (u64, u64, u64) {
+    let d = c.d_model
+    (t * d, t * std.num.max(std.num.max(c.d_ff, 3 * d), std.num.max(c.sub_width(), c.joint_hidden)), (2 * t - 1) * d)
+}
+
+/// Floats that [[encode]] would like to borrow for `t` frames.
+pub fn lent_cells(c: Config, t: u64) -> u64 {
+    let (line, n_wide, n_pos) = extents(c, t)
+    2 * line + 3 * n_pos + n_wide + 6 * LEND_ALIGN
+}
+
+/// [[LinearBackend.mul]], from the beginning of `x` to that of `out`.
+priv fn multiply(mut out: [f32], w: parakeet.quant.Weight, x: [f32], n: u64, mut scratch: parakeet.quant.Scratch) needs { LinearBackend } fails { BackendError } {
+    LinearBackend.mul(mut out[0..n * w.rows], w, x[0..n * w.cols], n, mut scratch)?
+}
+
+/// [[LinearBackend.lend]], whose answer may be written.
+priv fn borrowed(mut own: [f32], at: u64, cells: u64) -> [f32] needs { LinearBackend } { LinearBackend.lend(mut own, at, cells) }
+
+/// [[Encoder.lend]], whose answer may be written.
+priv fn place(mut own: [f32], cells: u64) -> [f32] needs { Encoder } { Encoder.lend(mut own, cells) }
+
+/// What the joint network hears in each of the `t` frames, `[t][joint_hidden]`, if the [[Encoder]] that takes them can tell.
+priv fn encode_at_once(m: Model, mel: parakeet.audio.Mel, t: u64) -> Option<Vec<f32>> needs { Encoder, std.tasks.Tasks } {
+    let cells = t * m.config.sub_width()
+    let none: Vec<f32> = []
+    let wide = place(mut none, cells)
+    if wide.len() != cells { return .None }
+    m.shorten.run(mut wide, t, mel.data, mel.n_mels)
+    let out = zeros(t * m.config.joint_hidden)
+    if Encoder.run(mut out, t) { .Some(out) } else { .None }
+}
+
+/// The same, a matrix product at a time.
+priv fn encode(m: Model, mel: parakeet.audio.Mel, t: u64) -> Vec<f32> needs { LinearBackend, Device, std.tasks.Tasks } fails { BackendError } {
+    let c = m.config
+    let d = c.d_model
+    // The vectors of all products lie where the device can reach them, if it has room.
+    let (line, n_wide, n_pos) = extents(c, t)
+    let all: u64 = 0
+    let (at_h, at_wide, at_delta) = (spot(mut all, line), spot(mut all, n_wide), spot(mut all, line))
+    let (at_distances, at_pos, at_ahead) = (spot(mut all, n_pos), spot(mut all, n_pos), spot(mut all, n_pos))
+    let shared = all <= LinearBackend.room()
+    let (h, wide, delta) = (zeros(if shared { 0 } else { line }), zeros(if shared { 0 } else { n_wide }), zeros(if shared { 0 } else { line }))
+    let (distances, pos, ahead) = (zeros(if shared { 0 } else { n_pos }), zeros(if shared { 0 } else { n_pos }), zeros(if shared { 0 } else { n_pos }))
+    let p = Panels.new(t, d, c.n_heads)
+    let (x, packed) = (zeros(line), zeros(p.heads * p.cells()))
+    let s = Desk {
+        t
+        x: x.view_of_mut()
+        h: borrowed(mut h, at_h, line)
+        wide: borrowed(mut wide, at_wide, n_wide)
+        delta: borrowed(mut delta, at_delta, line)
+        distances: borrowed(mut distances, at_distances, n_pos)
+        pos: borrowed(mut pos, at_pos, n_pos)
+        ahead: borrowed(mut ahead, at_ahead, n_pos)
+        packed: packed.view_of_mut()
+        // It grows by itself, which it needn't where the NPU does the work.
+        scratch: parakeet.quant.Scratch.new(0, 0, 0)
+    }
+    encode_distances(mut s.distances, t, d)
+    // The device needn't wait for the first convolutions.
+    let first = m.layers[0].attention.pos.of(m.room)
+    let call = LinearBackend.start(s.pos, first, s.distances, 2 * t - 1)
+    let code: u32 = 0
+    scope {
+        let task = fork { if call == 0 { 0u32 } else { Device.run(call) } }
+        m.shorten.run(mut s.wide, t, mel.data, mel.n_mels)
+        code = std.tasks.Task.join_ok(move task)
+    }
+    complete(mut s.pos, first, s.distances, 2 * t - 1, call, code)?
+    multiply(mut s.delta, m.shorten.out.w.of(m.room), s.wide, t, mut s.scratch)?
+    add_delta(mut s.x, s.delta, m.shorten.out.b, if c.xscaling { std.f32.sqrt(d.to_f32()) } else { 1.0 })
+    for i in 0..m.layers.len() {
+        s.feed(m, m.layers[i].ff1)?
+        s.attend(m, i)?
+        s.convolve(m, m.layers[i].conv)?
+        s.feed(m, m.layers[i].ff2)?
+        normalize_in_place(mut s.x, m.layers[i].norm)
+    }
+    let _ = std.slice.copy_from(mut s.h, s.x)
+    multiply(mut s.wide, m.joint_enc.w.of(m.room), s.h, t, mut s.scratch)?
+    let out = s.wide[0..t * c.joint_hidden].to_vec()
+    for f in 0..t { for i in 0..c.joint_hidden { out[f * c.joint_hidden + i] += m.joint_enc.b[i] } }
+    out
+}
+
+// --- The decoder -------------------------------------------------------------------------------
+
+/// The most tokens that one frame may give.
+const MAX_SYMBOLS: u64 = 10
+
+/// What the prediction network remembers of the tokens so far.
+struct Memory {
+    /// By layer: its input, then its last output.
+    seen: Vec<Vec<f32>>
+    c: Vec<Vec<f32>>
+    gates: Vec<f32>
+    /// What the joint network sees of it all.
+    told: Vec<f32>
+}
+
+/// Takes in a token.
+priv fn Memory.step(mut s: Memory, m: Model, token: u64, mut scratch: parakeet.quant.Scratch) needs { LinearBackend } fails { BackendError } {
+    let n = m.config.pred_hidden
+    m.embed.of(m.room).row_floats(mut s.seen[0][0..n], token)
+    for l in 0..LSTM_LAYERS {
+        let w = m.lstm[l]
+        LinearBackend.mul(mut s.gates, w.w.of(m.room), s.seen[l], 1, mut scratch)?
+        remember(mut s.seen[l][n..2 * n], mut s.c[l], s.gates, w.b)
+        if l + 1 < LSTM_LAYERS {
+            let out = s.seen[l].view_of()[n..2 * n].to_vec()
+            let _ = std.slice.copy_from(mut s.seen[l + 1][0..n], out)
+        }
+    }
+    LinearBackend.mul(mut s.told, m.joint_pred.w.of(m.room), s.seen[LSTM_LAYERS - 1].view_of()[n..2 * n], 1, mut scratch)?
+    for i in 0..s.told.len() { s.told[i] += m.joint_pred.b[i] }
+}
+
+/// The likeliest token at each step, given what the encoder tells of `t` frames.
+priv fn decode(m: Model, heard: [f32], t: u64) -> Vec<u32> needs { LinearBackend } fails { BackendError } {
+    let c = m.config
+    let (n, j) = (c.pred_hidden, c.joint_hidden)
+    let scratch = parakeet.quant.Scratch.new(0, 0, 0)
+    let s = Memory {
+        seen: Vec.from_fn(LSTM_LAYERS) { _ => zeros(2 * n) }
+        c: Vec.from_fn(LSTM_LAYERS) { _ => zeros(n) }
+        gates: zeros(4 * n)
+        told: zeros(j)
+    }
+    let (both, logits) = (zeros(j), zeros(c.vocab))
+    let out: Vec<u32> = []
+    // Blank stands for the start, too.
+    s.step(m, c.blank_id, mut scratch)?
+    for f in 0..t {
+        for _ in 0..MAX_SYMBOLS {
+            sum_into(mut both, heard[f * j..(f + 1) * j], s.told)
+            for i in 0..j { both[i] = std.f32.max(both[i], 0.0) }
+            LinearBackend.mul(mut logits, m.joint_out.w.of(m.room), both, 1, mut scratch)?
+            let best = likeliest(logits, m.joint_out.b)
+            if best == c.blank_id { break }
+            out.push(best.to_u32())
+            s.step(m, best, mut scratch)?
+        }
+    }
+    out
+}
+
+priv fn Model.text(m: Model, tokens: [u32]) -> str {
+    let s = ""
+    for t in tokens { s.push(m.pieces[t.to_u64()]) }
+    s.replace("▁", " ").trim()
+}
+
+// --- Transcribing ------------------------------------------------------------------------------
+
+pub struct Transcript {
+    pub text: str
+    pub tokens: Vec<u32>
+    /// Frames that the encoder gave, one for every eight of the spectrogram.
+    pub enc_frames: u64
+    /// Whether an [[Encoder]] that takes as many frames failed, so that single matrix products had to do.
+    pub fell_back: bool
+    pub encode_ns: u64
+    pub decode_ns: u64
+}
+
+pub fn transcribe(m: Model, mel: parakeet.audio.Mel) -> Transcript needs { std.tasks.Tasks, LinearBackend, Device, Encoder } fails { Error, BackendError }
+    requires mel.data.len() == mel.frames * mel.n_mels
+{
+    if mel.frames == 0 { fail Error.EmptyInput }
+    if mel.n_mels != m.config.mel.n_mels { fail Error.BadConfig { key: "stt.frontend.num_mels" } }
+    let start = std.perf.now_ns()
+    let t = halved(halved(halved(mel.frames)))
+    let takes = Encoder.takes(t)
+    let at_once: Option<Vec<f32>> = if takes { encode_at_once(m, mel, t) } else { .None }
+    let fell_back = takes && at_once.is_none()
+    let heard = if at_once is .Some(all) { all } else { encode(m, mel, t)? }
+    let middle = std.perf.now_ns()
+    let tokens = decode(m, heard, t)?
+    let text = m.text(tokens)
+    Transcript {
+        text, tokens: move tokens, enc_frames: t, fell_back, encode_ns: middle - start, decode_ns: std.perf.now_ns() - middle }
+}
+
+// --- Vectors -----------------------------------------------------------------------------------
+
+/// Columns that [[grid]] makes at once.
+const WIDE: u64 = 16
+/// Rows that [[grid]] makes at once.
+const HIGH: u64 = 4
+
+/// `e^x` for each lane, to about 2 units in the last place.
+/// Below -87 it stays at `e^-87` rather than underflowing.
+@inline(always) @overflow(wrap)
+priv fn exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.min(std.simd.f32x8.max(x, std.simd.f32x8.splat(-87.0)), std.simd.f32x8.splat(88.0))
+    // Adding 1.5 * 2^23 rounds to an integer and leaves it in the low bits.
+    let round = std.simd.f32x8.splat(12_582_912.0)
+    let k = std.simd.f32x8.fma(v, std.simd.f32x8.splat(1.442_695), round)
+    let n = k - round
+    let r = std.simd.f32x8.fma(n, std.simd.f32x8.splat(2.121_944_4e-4), std.simd.f32x8.fma(n, std.simd.f32x8.splat(-0.693_359_375), v))
+    let one = std.simd.f32x8.splat(1.0)
+    let p = std.simd.f32x8.fma(r, std.simd.f32x8.splat(0.001_388_889), std.simd.f32x8.splat(0.008_333_334))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(0.041_666_67))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(0.166_666_67))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(r, p, one)
+    p = std.simd.f32x8.fma(r, p, one)
+    let bits: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(k, mut bits, 0)
+    let power = (std.simd.u32x8.load(bits, 0) << std.simd.u32x8.splat(23)) + std.simd.u32x8.splat(0x3f80_0000)
+    std.simd.u32x8.store(power, mut bits, 0)
+    p * std.simd.f32x8.load(bits, 0)
+}
+
+/// `1 / (1 + e^-x)`
+@inline(always)
+priv fn sigmoid(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    one / (one + exp(std.simd.f32x8.neg(x)))
+}
+
+@inline(always)
+priv fn tanh(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    one - std.simd.f32x8.splat(2.0) / (one + exp(x + x))
+}
+
+const NORM_EPS: f32 = 1.0e-5
+
+/// `x = (x - mean(x)) / sqrt(var(x) + eps) * w + b`
+@overflow(wrap)
+priv fn layer_norm(mut x: [f32], w: [f32], b: [f32]) requires x.len() > 0 && x.len() % 8 == 0 && w.len() == x.len() && b.len() == x.len() {
+    let n = x.len()
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        sum = sum + std.simd.f32x8.load_slice(x, i)
+        i += 8
+    }
+    let mean = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum) / n.to_f32())
+    let square = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i < n {
+        let v = std.simd.f32x8.load_slice(x, i) - mean
+        square = std.simd.f32x8.fma(v, v, square)
+        i += 8
+    }
+    let inv = std.simd.f32x8.splat(1.0 / std.f32.sqrt(std.simd.f32x8.reduce_add(square) / n.to_f32() + NORM_EPS))
+    i = 0
+    while i < n {
+        let v = (std.simd.f32x8.load_slice(x, i) - mean) * inv
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(w, i), std.simd.f32x8.load_slice(b, i)), mut x, i)
+        i += 8
+    }
+}
+
+/// `x = silu(x + b)`
+@overflow(wrap)
+priv fn shifted_silu(mut x: [f32], b: [f32]) requires x.len() == b.len() && x.len() % 8 == 0 {
+    let i: u64 = 0
+    while i < x.len() {
+        let v = std.simd.f32x8.load_slice(x, i) + std.simd.f32x8.load_slice(b, i)
+        std.simd.f32x8.store_slice(v * sigmoid(v), mut x, i)
+        i += 8
+    }
+}
+
+/// `out = (x + bx) sigmoid(g + bg)`
+@overflow(wrap)
+priv fn gated(mut out: [f32], x: [f32], g: [f32], bx: [f32], bg: [f32]) requires out.len() % 8 == 0 && out.len() == x.len() && g.len() == x.len() && bx.len() == x.len() && bg.len() == x.len() {
+    let i: u64 = 0
+    while i < out.len() {
+        let v = std.simd.f32x8.load_slice(x, i) + std.simd.f32x8.load_slice(bx, i)
+        std.simd.f32x8.store_slice(v * sigmoid(std.simd.f32x8.load_slice(g, i) + std.simd.f32x8.load_slice(bg, i)), mut out, i)
+        i += 8
+    }
+}
+
+/// `x += share (y + b)`
+@overflow(wrap)
+priv fn add_shifted(mut x: [f32], y: [f32], b: [f32], share: f32) requires x.len() == y.len() && x.len() == b.len() {
+    for i in 0..x.len() { x[i] += share * (y[i] + b[i]) }
+}
+
+/// `out = max(0, x + b)`
+@overflow(wrap)
+priv fn rectified(mut out: [f32], x: [f32], b: [f32]) requires out.len() == x.len() && b.len() == x.len() {
+    for i in 0..out.len() { out[i] = std.f32.max(x[i] + b[i], 0.0) }
+}
+
+/// `x += w[0] a + w[1] b + w[2] c`, where `w` has three rows as long as the others.
+@overflow(wrap)
+priv fn add_three(mut x: [f32], w: [f32], a: [f32], b: [f32], c: [f32]) requires x.len() % 8 == 0 && w.len() == 3 * x.len() && a.len() == x.len() && b.len() == x.len() && c.len() == x.len() {
+    let n = x.len()
+    let (u, v, z) = (w[0..n], w[n..2 * n], w[2 * n..3 * n])
+    let i: u64 = 0
+    while i < n {
+        let sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, i), std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(x, i))
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, i), std.simd.f32x8.load_slice(b, i), sum)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(z, i), std.simd.f32x8.load_slice(c, i), sum), mut x, i)
+        i += 8
+    }
+}
+
+/// `x += w[0] a + w[1] b + w[2] c`, with numbers for `a`, `b` and `c`.
+@overflow(wrap)
+priv fn add_scaled(mut x: [f32], w: [f32], a: f32, b: f32, c: f32) requires x.len() % 8 == 0 && w.len() == 3 * x.len() {
+    let n = x.len()
+    let (u, v, z) = (w[0..n], w[n..2 * n], w[2 * n..3 * n])
+    let (by_a, by_b, by_c) = (std.simd.f32x8.splat(a), std.simd.f32x8.splat(b), std.simd.f32x8.splat(c))
+    let i: u64 = 0
+    while i < n {
+        let sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(u, i), by_a, std.simd.f32x8.load_slice(x, i))
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v, i), by_b, sum)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(z, i), by_c, sum), mut x, i)
+        i += 8
+    }
+}
+
+/// Adds the products of [[HIGH]] rows with a panel `b` of [[WIDE]] columns to `out`, `[row][column]`. Four rows of four
+/// registers keep every multiplier of an Oryon core busy.
+@inline(never) @overflow(wrap)
+priv fn grid(mut out: [f32], a0: [f32], a1: [f32], a2: [f32], a3: [f32], b: [f32])
+    requires out.len() == HIGH * WIDE && a1.len() == a0.len() && a2.len() == a0.len() && a3.len() == a0.len() && b.len() == a0.len() * WIDE
+{
+    let (l0, r0) = (std.simd.f32x8.load_slice(out, 0), std.simd.f32x8.load_slice(out, 8))
+    let (l1, r1) = (std.simd.f32x8.load_slice(out, 16), std.simd.f32x8.load_slice(out, 24))
+    let (l2, r2) = (std.simd.f32x8.load_slice(out, 32), std.simd.f32x8.load_slice(out, 40))
+    let (l3, r3) = (std.simd.f32x8.load_slice(out, 48), std.simd.f32x8.load_slice(out, 56))
+    let j: u64 = 0
+    for i in 0..a0.len() {
+        let (l, r) = (std.simd.f32x8.load_slice(b, j), std.simd.f32x8.load_slice(b, j + 8))
+        let (v0, v1) = (std.simd.f32x8.splat(a0[i]), std.simd.f32x8.splat(a1[i]))
+        let (v2, v3) = (std.simd.f32x8.splat(a2[i]), std.simd.f32x8.splat(a3[i]))
+        l0 = std.simd.f32x8.fma(l, v0, l0)
+        r0 = std.simd.f32x8.fma(r, v0, r0)
+        l1 = std.simd.f32x8.fma(l, v1, l1)
+        r1 = std.simd.f32x8.fma(r, v1, r1)
+        l2 = std.simd.f32x8.fma(l, v2, l2)
+        r2 = std.simd.f32x8.fma(r, v2, r2)
+        l3 = std.simd.f32x8.fma(l, v3, l3)
+        r3 = std.simd.f32x8.fma(r, v3, r3)
+        j += WIDE
+    }
+    std.simd.f32x8.store_slice(l0, mut out, 0)
+    std.simd.f32x8.store_slice(r0, mut out, 8)
+    std.simd.f32x8.store_slice(l1, mut out, 16)
+    std.simd.f32x8.store_slice(r1, mut out, 24)
+    std.simd.f32x8.store_slice(l2, mut out, 32)
+    std.simd.f32x8.store_slice(r2, mut out, 40)
+    std.simd.f32x8.store_slice(l3, mut out, 48)
+    std.simd.f32x8.store_slice(r3, mut out, 56)
+}
+
+/// Adds to `out` the products of `a` with four rows.
+@inline @overflow(wrap)
+priv fn four_dots(mut out: [f32], a: [f32], rows: [f32]) requires out.len() == 4 && a.len() % 32 == 0 && rows.len() == 4 * a.len() {
+    let e = a.len()
+    let (b0, b1, b2, b3) = (rows[0..e], rows[e..2 * e], rows[2 * e..3 * e], rows[3 * e..4 * e])
+    let zero = std.simd.f32x8.splat(0.0)
+    let (l0, l1, l2, l3) = (zero, zero, zero, zero)
+    let (r0, r1, r2, r3) = (zero, zero, zero, zero)
+    let i: u64 = 0
+    while i < e {
+        let (l, r) = (std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(a, i + 8))
+        l0 = std.simd.f32x8.fma(l, std.simd.f32x8.load_slice(b0, i), l0)
+        r0 = std.simd.f32x8.fma(r, std.simd.f32x8.load_slice(b0, i + 8), r0)
+        l1 = std.simd.f32x8.fma(l, std.simd.f32x8.load_slice(b1, i), l1)
+        r1 = std.simd.f32x8.fma(r, std.simd.f32x8.load_slice(b1, i + 8), r1)
+        l2 = std.simd.f32x8.fma(l, std.simd.f32x8.load_slice(b2, i), l2)
+        r2 = std.simd.f32x8.fma(r, std.simd.f32x8.load_slice(b2, i + 8), r2)
+        l3 = std.simd.f32x8.fma(l, std.simd.f32x8.load_slice(b3, i), l3)
+        r3 = std.simd.f32x8.fma(r, std.simd.f32x8.load_slice(b3, i + 8), r3)
+        i += 16
+    }
+    out[0] += std.simd.f32x8.reduce_add(l0 + r0)
+    out[1] += std.simd.f32x8.reduce_add(l1 + r1)
+    out[2] += std.simd.f32x8.reduce_add(l2 + r2)
+    out[3] += std.simd.f32x8.reduce_add(l3 + r3)
+}
+
+/// `x = softmax(scale x)`, of the first `n` numbers. The rest, fewer than [[WIDE]], become 0.
+@overflow(wrap)
+priv fn soft_max(mut x: [f32], n: u64, scale: f32) requires n > 0 && n <= x.len() && x.len() % 8 == 0 {
+    for i in n..x.len() { x[i] = -3.0e38 }
+    let top = std.simd.f32x8.load_slice(x, 0)
+    let i: u64 = 0
+    while i < x.len() {
+        top = std.simd.f32x8.max(top, std.simd.f32x8.load_slice(x, i))
+        i += 8
+    }
+    let (most, by) = (std.simd.f32x8.splat(std.simd.f32x8.reduce_max(top)), std.simd.f32x8.splat(scale))
+    let sum = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i < x.len() {
+        let v = exp((std.simd.f32x8.load_slice(x, i) - most) * by)
+        std.simd.f32x8.store_slice(v, mut x, i)
+        sum = sum + v
+        i += 8
+    }
+    let inv = std.simd.f32x8.splat(1.0 / std.simd.f32x8.reduce_add(sum))
+    i = 0
+    while i < x.len() {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * inv, mut x, i)
+        i += 8
+    }
+    for i in n..x.len() { x[i] = 0.0 }
+}
+
+/// The first of the greatest numbers in `x + b`.
+@overflow(wrap)
+priv fn likeliest(x: [f32], b: [f32]) -> u64 requires x.len() > 0 && x.len() == b.len() {
+    let (best, top): (u64, f32) = (0, x[0] + b[0])
+    for i in 1..x.len() {
+        let v = x[i] + b[i]
+        if v > top {
+            best = i
+            top = v
+        }
+    }
+    best
+}
+
+/// `out = x + y`
+@overflow(wrap)
+priv fn sum_into(mut out: [f32], x: [f32], y: [f32]) requires out.len() == x.len() && x.len() == y.len() { for i in 0..out.len() { out[i] = x[i] + y[i] } }
+
+/// `out = x + y + z`
+@overflow(wrap)
+priv fn sum_three(mut out: [f32], x: [f32], y: [f32], z: [f32]) requires out.len() == x.len() && x.len() == y.len() && x.len() == z.len() { for i in 0..out.len() { out[i] = x[i] + y[i] + z[i] } }
+
+/// Makes `x + b` column `at` of `out`, which has rows of `width`.
+@overflow(wrap)
+priv fn spread(mut out: [f32], at: u64, width: u64, x: [f32], b: [f32]) requires b.len() == x.len() && at < width && out.len() == x.len() * width { for i in 0..x.len() { out[i * width + at] = x[i] + b[i] } }
+
+/// The LSTM's step from its weighted input `gates`, to which `b` is still to be added, in the file's order: input
+/// gate, forget gate, candidate, output gate.
+@overflow(wrap)
+priv fn remember(mut h: [f32], mut c: [f32], gates: [f32], b: [f32]) requires h.len() % 8 == 0 && c.len() == h.len() && gates.len() == 4 * h.len() && b.len() == gates.len() {
+    let n = h.len()
+    let i: u64 = 0
+    while i < n {
+        let enter = std.simd.f32x8.load_slice(gates, i) + std.simd.f32x8.load_slice(b, i)
+        let keep = std.simd.f32x8.load_slice(gates, n + i) + std.simd.f32x8.load_slice(b, n + i)
+        let new = std.simd.f32x8.load_slice(gates, 2 * n + i) + std.simd.f32x8.load_slice(b, 2 * n + i)
+        let leave = std.simd.f32x8.load_slice(gates, 3 * n + i) + std.simd.f32x8.load_slice(b, 3 * n + i)
+        let kept = std.simd.f32x8.fma(sigmoid(keep), std.simd.f32x8.load_slice(c, i), sigmoid(enter) * tanh(new))
+        std.simd.f32x8.store_slice(kept, mut c, i)
+        std.simd.f32x8.store_slice(sigmoid(leave) * tanh(kept), mut h, i)
+        i += 8
+    }
+}
+
+// --- Checks ------------------------------------------------------------------------------------
+
+/// Numbers between -1 and 1 that look random.
+priv fn noise(n: u64, seed: u64) -> Vec<f32> { Vec.from_fn(n) { i => std.f64.sin((i * i % 7919 + 31 * i + 1000 * seed + 1).to_f64() * 1.37).to_f32() } }
+
+priv fn close(a: f32, b: f64, within: f64) -> bool { (a.to_f64() - b).abs() <= within }
+
+const NOWHERE: parakeet.quant.Slot = parakeet.quant.Slot { rows: 0, cols: 0, at: 0 }
+
+test "exponentials, sigmoids and hyperbolic tangents" {
+    for i in 0..4000u64 {
+        let x = (i.to_f64() - 2000.0) / 25.0
+        let v = std.simd.f32x8.splat(x.to_f32())
+        let want = std.f64.exp(x.to_f32().to_f64())
+        assert close(std.simd.f32x8.lane(exp(v), 3), want, want * 4.0e-7)
+        assert close(std.simd.f32x8.lane(sigmoid(v), 5), 1.0 / (1.0 + std.f64.exp(-x)), 3.0e-7)
+        assert close(std.simd.f32x8.lane(tanh(v), 7), std.f64.tanh(x), 3.0e-7)
+    }
+}
+
+test "softmax ignores what lies past the end" {
+    for n in [1u64, 7, 8, 13, 16] {
+        let x = noise(16, n)
+        let want: Vec<f64> = Vec.from_fn(n) { i => std.f64.exp(x[i].to_f64() * 0.5) }
+        let sum: f64 = 0.0
+        for v in want { sum += v }
+        soft_max(mut x, n, 0.5)
+        for i in 0..16u64 { assert close(x[i], if i < n { want[i] / sum } else { 0.0 }, 1.0e-6) }
+    }
+}
+
+test "distances are sines and cosines" {
+    provide { std.tasks.PoolTasks } {
+        let (t, d) = (75u64, 32u64)
+        let out = zeros((2 * t - 1) * d)
+        encode_distances(mut out, t, d)
+        for i in 0..2 * t - 1 {
+            for k in 0..d / 2 {
+                let angle = (t.to_f64() - 1.0 - i.to_f64()) * std.f64.exp(-std.f64.ln(10000.0) * (2 * k).to_f64() / d.to_f64())
+                assert close(out[i * d + 2 * k], std.f64.sin(angle), 1.0e-6) && close(out[i * d + 2 * k + 1], std.f64.cos(angle), 1.0e-6)
+            }
+        }
+    }
+}
+
+test "attention matches its definition" {
+    provide { std.tasks.PoolTasks } {
+        let (d, heads, e) = (64u64, 2u64, 32u64)
+        for t in [1u64, 2, 4, 7, 8, 9, 16, 17, 33, 70] {
+            let (wide, pos) = (noise(3 * t * d, 1), noise((2 * t - 1) * d, 2))
+            let w = Attention {
+                norm: Norm { w: [], b: [] }, qkv: Affine { w: NOWHERE, b: noise(3 * d, 3) }, out: Affine { w: NOWHERE, b: [] }, pos: NOWHERE
+                u: noise(d, 4), v: noise(d, 5)
+            }
+            let p = Panels.new(t, d, heads)
+            // Old contents mustn't matter.
+            let (out, packed) = (noise(t * d, 6), noise(heads * p.cells(), 7))
+            p.attend(mut out, mut packed, wide, pos, w)
+            for h in 0..heads {
+                for q in 0..t {
+                    let share: Vec<f64> = []
+                    let sum: f64 = 0.0
+                    for j in 0..t {
+                        let score: f64 = 0.0
+                        for i in h * e..(h + 1) * e {
+                            let query = wide[3 * q * d + i].to_f64() + w.qkv.b[i].to_f64()
+                            let key = wide[(3 * j + 1) * d + i].to_f64() + w.qkv.b[d + i].to_f64()
+                            score += (query + w.u[i].to_f64()) * key + (query + w.v[i].to_f64()) * pos[(t - 1 - q + j) * d + i].to_f64()
+                        }
+                        share.push(std.f64.exp(score / std.f64.sqrt(e.to_f64())))
+                        sum += share[j]
+                    }
+                    for i in h * e..(h + 1) * e {
+                        let want: f64 = 0.0
+                        for j in 0..t { want += share[j] / sum * (wide[(3 * j + 2) * d + i].to_f64() + w.qkv.b[2 * d + i].to_f64()) }
+                        assert close(out[q * d + i], want, 1.0e-5)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the depthwise convolution matches its definition" {
+    provide { std.tasks.PoolTasks } {
+        let d: u64 = 32
+        let w = Conv {
+            norm: Norm { w: [], b: [] }, wide: Affine { w: NOWHERE, b: noise(2 * d, 1) }, taps: noise(TAPS * d, 2), shift: noise(d, 3), out: Affine { w: NOWHERE, b: [] }
+        }
+        // The longest takes more than one task.
+        for t in [1u64, 3, 9, 600] {
+            let (wide, out) = (noise(2 * t * d, 4), noise(t * d, 5))
+            convolve(mut out, wide, w)
+            for q in 0..t {
+                for i in 0..d {
+                    let sum = w.shift[i].to_f64()
+                    for k in 0..TAPS {
+                        if q + k < TAPS / 2 || q + k - TAPS / 2 >= t { continue }
+                        let at = 2 * (q + k - TAPS / 2) * d + i
+                        sum += w.taps[k * d + i].to_f64() * (wide[at] + w.wide.b[i]).to_f64() / (1.0 + std.f64.exp(-(wide[at + d] + w.wide.b[d + i]).to_f64()))
+                    }
+                    assert close(out[q * d + i], sum / (1.0 + std.f64.exp(-sum)), 1.0e-5)
+                }
+            }
+        }
+    }
+}
+
+/// A 3x3 convolution of `[frame][bin][from]` that moves by 2, with one input channel for all outputs or one for each.
+priv fn plain_small(w: Small, x: [f64], bins: u64, from: u64) -> Vec<f64> {
+    let c = w.b.len()
+    let frames = x.len() / (bins * from)
+    let out: Vec<f64> = []
+    for t in 0..halved(frames) {
+        for f in 0..bins / 2 {
+            for k in 0..c {
+                let sum = w.b[k].to_f64()
+                for y in 0..3u64 {
+                    for z in 0..3u64 {
+                        let (row, bin) = (2 * t + y, 2 * f + z)
+                        if row == 0 || row > frames || bin == 0 || bin > bins { continue }
+                        sum += w.taps[(3 * y + z) * c + k].to_f64() * x[((row - 1) * bins + bin - 1) * from + k % from]
+                    }
+                }
+                out.push(sum)
+            }
+        }
+    }
+    out
+}
+
+/// `max(0, w x + b)` for each bin, with `w` as [[Point]] has it.
+priv fn plain_point(w: Point, x: [f64]) -> Vec<f64> {
+    let c = w.b.len()
+    Vec.from_fn(x.len()) { at =>
+        let k = at % c
+        let sum = w.b[k].to_f64()
+        for i in 0..c { sum += w.w[k / WIDE * WIDE * c + i * WIDE + k % WIDE].to_f64() * x[at - k + i] }
+        std.f64.max(sum, 0.0)
+    }
+}
+
+test "shortening matches its definition" {
+    provide { std.tasks.PoolTasks } {
+        let (c, bins) = (32u64, 16u64)
+        let small = Small { taps: noise(9 * c, 1), b: noise(c, 2) }
+        let point = Point { w: noise(c * c, 3), b: noise(c, 4) }
+        let w = Shorten { c0: small.clone(), c2: small.clone(), c3: point.clone(), c5: small.clone(), c6: point.clone(), out: Affine { w: NOWHERE, b: [] } }
+        // The longest takes several tasks for each step.
+        for frames in [1u64, 2, 9, 16, 301] {
+            let mel = noise(frames * bins, 5)
+            let wide: Vec<f64> = Vec.from_fn(mel.len()) { i => mel[i].to_f64() }
+            let first = plain_small(small, wide, bins, 1)
+            let want = plain_point(point, plain_small(small, Vec.from_fn(first.len()) { i => std.f64.max(first[i], 0.0) }, bins / 2, c))
+            want = plain_point(point, plain_small(small, want, bins / 4, c))
+            let t = halved(halved(halved(frames)))
+            let n = bins / 8
+            let out = zeros(t * c * n)
+            w.run(mut out, t, mel, bins)
+            for i in 0..t { for k in 0..c { for f in 0..n {
+                let v = want[(i * n + f) * c + k]
+                assert close(out[(i * c + k) * n + f], v, 1.0e-4 * (1.0 + v))
+            } } }
+        }
+    }
+}
+
+test "the LSTM's step matches its definition" {
+    let n: u64 = 16
+    let (gates, b, c, h) = (noise(4 * n, 1), noise(4 * n, 2), noise(n, 3), zeros(n))
+    let before = c.clone()
+    remember(mut h, mut c, gates, b)
+    for i in 0..n {
+        let at: Vec<f64> = Vec.from_fn(4) { k => gates[k * n + i].to_f64() + b[k * n + i].to_f64() }
+        let kept = before[i].to_f64() / (1.0 + std.f64.exp(-at[1])) + std.f64.tanh(at[2]) / (1.0 + std.f64.exp(-at[0]))
+        assert close(c[i], kept, 1.0e-6) && close(h[i], std.f64.tanh(kept) / (1.0 + std.f64.exp(-at[3])), 1.0e-6)
+    }
+}

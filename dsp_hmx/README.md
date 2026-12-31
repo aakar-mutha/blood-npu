@@ -138,6 +138,10 @@ itself fails only for malformed envelopes.
 | 3 exec | `Req`, 64 bytes | `Rsp`, 128 bytes | 0x03010100 |
 | 4 map | `{i32 fd, u32 bytes}` | `{u32 buf, i32 status}` | 0x04010100 |
 | 5 unmap | `{u32 buf, u32 0}` | `{i32 status, u32 0}` | 0x05010100 |
+| 6 parakeet | `ParakeetReq`, 96 bytes | `ParakeetRsp`, 64 bytes | 0x06010100 |
+
+Method 6 runs all layers of a Parakeet encoder in one call. `parakeet_dsp.h` has its structs, the layout of its tensors,
+the size of its scratch memory and a rule for where the host may put things in `io_buf`.
 
 `Req`, `Rsp` and `Probe` are defined in `blood_hmx_skel.c` and mirrored in `main.blood`.
 

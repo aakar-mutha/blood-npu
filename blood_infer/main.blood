@@ -11,7 +11,9 @@ const USAGE: str = "usage: blood_infer.exe list [--models-dir DIR]
 list shows the models, which engine runs each, and what is ready to run them.
 run writes the reply to stdout as it is made, and the engine's notes to stderr.
 serve shows the chat page at GET /, and answers GET /health, GET /v1/models,
-POST /v1/chat/completions and POST /v1/completions.
+POST /v1/chat/completions and POST /v1/completions. POST /v1/audio/transcriptions writes down a WAV recording,
+sent as OpenAI's clients do (the form fields file, model and response_format json|text|verbose_json) or as an
+audio/wav body.
 Ctrl+C stops it, along with any engine it started.
 
 Engine options: --max-tokens N, --temp T, --top-p P, --top-k K, --seed N, --backend cpu|gpu|hybrid|tri,
@@ -20,6 +22,7 @@ For run, an option that the model's engine doesn't have is an error. For serve t
 requests can override and engines without the option ignore.
 
 --models-dir DIR is where models are looked for. The default is the repository's own models directory.
+Speech-to-text models are also looked for in %USERPROFILE%\\.t3\\userdata\\speech\\models, if it is there.
 --warm keeps an engine with a chat mode loaded between requests, so that a conversation goes on from its
 cache. Only one engine is ever loaded: another model, or a request it can't serve, replaces it. Such an engine
 reads messages of one line, so a message with line breaks starts a new engine. The model's own replies may have
@@ -130,7 +133,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             let exe = slashed(std.sys.Process.self_path()?)
             let home = std.path.parent(exe) ?? "."
             match o.command {
-                .SelfTest => blood_infer.selftest.run(exe, blood_infer.registry.find_page(homes(home)) ?? "")?
+                .SelfTest => blood_infer.selftest.run(exe, blood_infer.registry.find_page(homes(home)) ?? "", std.sys.temp_dir())?
                 .List => list(o, home)?
                 .Run => {
                     share_dsp(home)
@@ -201,12 +204,19 @@ priv fn models_dir(o: Options, home: str) -> str needs { std.sys.Fs } fails { Fa
     dir
 }
 
+/// Where T3 Code keeps its speech models, whether or not it is there. Empty without a user directory.
+priv fn speech_dir() -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var("USERPROFILE") ?? ""
+    if user.is_empty() { "" } else { std.path.join(slashed(user), ".t3/userdata/speech/models") }
+}
+
 // --- list --------------------------------------------------------------------------------------
 
 priv fn list(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError, Failure } {
     let dir = models_dir(o, home)?
-    let models = blood_infer.registry.discover(dir, homes(home))?
-    let out = "Models in $dir\n\n"
+    let speech = speech_dir()
+    let models = blood_infer.registry.discover(dir, speech, homes(home))?
+    let out = if exists(speech) { "Models in $dir, and speech models in $speech\n\n" } else { "Models in $dir\n\n" }
     let rows: Vec<Vec<str>> = [["ID", "ENGINE", "FAMILY", "QUANT", "SIZE", "CAN DO"]]
     for m in models {
         let size = "${std.text.fmt_f64_fixed(m.size.to_f64() / 1.0e9, 2)} GB"
@@ -218,7 +228,7 @@ priv fn list(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std
     if models.is_empty() { out.push("(none)\n") }
 
     out.push("\nReady\n")
-    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf] {
+    for kind in [blood_infer.registry.Kind.Puli, .Dory2, .Gguf, .Parakeet] {
         let name = kind.program()
         let found = blood_infer.registry.locate(homes(home), name)
         out.push(line("$name.exe", if found is .Some(e) { .Some(e.exe.clone()) } else { .None }))
@@ -245,10 +255,11 @@ priv fn line(what: str, path: Option<str>) -> str {
 
 // --- run ---------------------------------------------------------------------------------------
 
-priv fn run(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, blood_infer.win32_proc.Kernel32 }
+priv fn run(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, blood_infer.win32_proc.Kernel32 }
     fails { std.sys.IoError, Failure, blood_infer.openai.Refusal, blood_infer.win32_proc.Error }
 {
     let m = choose(o, home)?
+    if m.kind == .Parakeet { fail Failure { why: "${m.id} only transcribes speech; use ${m.kind.program()}.exe --audio WAV, or serve and POST /v1/audio/transcriptions" } }
     let .Some(engine) = m.engine else { fail Failure { why: "${m.id} needs ${m.kind.program()}.exe, which was not found" } }
     let usage = blood_infer.runner.usage_of(engine)?
     if !blood_infer.runner.takes_prompts(usage) { fail Failure { why: "${engine.exe} has no --prompt option yet" } }
@@ -274,10 +285,10 @@ priv fn run(o: Options, home: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloo
 }
 
 /// The model by id, or by path.
-priv fn choose(o: Options, home: str) -> blood_infer.registry.Model needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+priv fn choose(o: Options, home: str) -> blood_infer.registry.Model needs { std.sys.Fs, std.sys.Env } fails { Failure, std.sys.IoError } {
     if blood_infer.registry.at_path(o.model, homes(home)) is .Some(m) { return m.clone() }
     let dir = models_dir(o, home)?
-    let models = blood_infer.registry.discover(dir, homes(home))?
+    let models = blood_infer.registry.discover(dir, speech_dir(), homes(home))?
     let .Some(i) = blood_infer.registry.find(models, o.model) else { fail Failure { why: "there is no model '${o.model}' in $dir; try: blood_infer.exe list" } }
     models[i].clone()
 }
@@ -309,23 +320,16 @@ priv fn serve(o: Options, home: str) -> u8
 {
     let .Some(ip) = blood_infer.win32_net.parse_host(o.host) else { fail Failure { why: "'${o.host}' isn't an IPv4 address" } }
     let dir = models_dir(o, home)?
-    let models = blood_infer.registry.discover(dir, homes(home))?
+    let models = blood_infer.registry.discover(dir, speech_dir(), homes(home))?
     let page = blood_infer.registry.find_page(homes(home)) ?? ""
     if !o.ui_dir.is_empty() {
         page = std.path.join(o.ui_dir, "index.html")
         if !exists(page) { fail Failure { why: "there is no $page" } }
     }
-    let preset: Option<u64> = .None
+    let preset = blood_infer.registry.default_chat(models)
     if !o.model.is_empty() {
         preset = blood_infer.registry.find(models, o.model)
         if preset.is_none() { fail Failure { why: "there is no model '${o.model}' in $dir" } }
-    } else {
-        // The smallest that can run starts soonest.
-        for i in 0..models.len() {
-            if models[i].engine.is_none() { continue }
-            if preset is .Some(j) && models[j].size <= models[i].size { continue }
-            preset = .Some(i)
-        }
     }
     let d = o.params.clone()
     if d.max_tokens.is_none() { d.max_tokens = .Some(DEFAULT_TOKENS) }

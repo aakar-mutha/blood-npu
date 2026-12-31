@@ -1,0 +1,429 @@
+/// `parakeet.exe`: Pure-Blood NVIDIA Parakeet FastConformer + RNN-T speech-to-text engine
+/// for Snapdragon X Elite (Oryon 12-core NEON + Hexagon v73 HMX NPU).
+///
+/// Build with:
+///   $env:BLOOD_CPU = "oryon-1"
+///   blood build --target windows-arm64 --release --lto thin -o parakeet.exe
+namespace parakeet
+
+const USAGE: str = "usage: parakeet.exe --audio WAV [--model FILE] [--backend npu|tri|cpu] [--bench N] [--json] [--quiet] [--dsp-dir DIR]
+       parakeet.exe --serve [--model FILE] [--backend npu|tri|cpu] [--json] [--dsp-dir DIR]
+       parakeet.exe --self-test [--dsp-dir DIR]
+       parakeet.exe --help
+
+--model FILE     Path to parakeet-*.gguf (default: %USERPROFILE%\\.t3\\userdata\\speech\\models\\parakeet-unified-en-0.6b-Q8_0.gguf)
+--audio WAV      Transcribe a WAV file (16-bit PCM / 32-bit float, auto-downmixed and resampled to 16 kHz mono)
+--serve          Keep model warm on CPU/NPU; read one WAV path per line from stdin, emit one line per file (/quit exits)
+--backend MODE   npu (default: all encoder layers in one call on Hexagon HMX + 4x HVX;
+                 a few layers per call over 25 s of audio, and as tri over 82 s),
+                 tri (HMX call per matrix product, the rest on the CPU), or cpu (12-core NEON).
+                 The subsampling convolutions and the RNN-T decoder always run on the CPU.
+--bench N        Run N warm transcriptions on --audio and print median latency & real-time factor
+--json           Emit JSON output on stdout
+--quiet          Suppress timing & telemetry lines on stderr
+--dsp-dir DIR    Directory containing libblood_hmx_v73.so (auto-detected by default)"
+
+@derive(Copy, Eq)
+enum Backend { Cpu, Tri, Npu }
+
+const SPARE: u64 = 256 << 20
+const FELL_BACK: str = "warning: the fused NPU call failed; this transcript took the per-matmul path"
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+priv fn note(quiet: bool, line: str) needs { std.sys.Stdio } { if !quiet { std.sys.Stdio.eprintln(line) } }
+priv fn fixed(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed(x, decimals) }
+priv fn seconds(ns: u64) -> f64 { std.num.max(ns, 1).to_f64() / 1.0e9 }
+priv fn ms(ns: u64) -> f64 { ns.to_f64() / 1.0e6 }
+priv fn megabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e6, 1)} MB" }
+priv fn gigabytes(bytes: u64) -> str { "${fixed(bytes.to_f64() / 1.0e9, 2)} GB" }
+
+@derive(Show)
+struct BadUsage { why: str }
+
+@derive(Show)
+struct NoLibrary { places: str }
+
+@derive(Show)
+struct TooLittleMemory { need: u64, free: u64 }
+
+struct Options {
+    help: bool = false
+    self_test: bool = false
+    model: str = ""
+    audio: str = ""
+    serve: bool = false
+    backend: Backend = .Npu
+    dsp_dir: str = ""
+    bench: u64 = 1
+    json: bool = false
+    quiet: bool = false
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options { help: args.is_empty() }
+    let i: u64 = 0
+    while i < args.len() {
+        let name = args[i]
+        i += 1
+        let flag = true
+        match name {
+            "--help" | "-h" | "/?" => { o.help = true }
+            "--self-test" => { o.self_test = true }
+            "--serve" => { o.serve = true }
+            "--json" => { o.json = true }
+            "--quiet" | "-q" => { o.quiet = true }
+            _ => { flag = false }
+        }
+        if flag { continue }
+        if i == args.len() { fail BadUsage { why: "$name needs a value, or isn't an option" } }
+        let value = args[i]
+        i += 1
+        match name {
+            "--model" => { o.model = value.clone() }
+            "--audio" => { o.audio = value.clone() }
+            "--dsp-dir" => { o.dsp_dir = value.clone() }
+            "--backend" => {
+                o.backend = match value {
+                    "cpu" => .Cpu
+                    "tri" => .Tri
+                    "npu" => .Npu
+                    _ => fail BadUsage { why: "unknown backend '$value' (use npu, tri, or cpu)" }
+                }
+            }
+            "--bench" => {
+                let n = std.num.parse_u64(value) catch { _ => fail BadUsage { why: "bad --bench count '$value'" } }
+                if n == 0 || n > 1000 { fail BadUsage { why: "--bench must be 1..1000" } }
+                o.bench = n
+            }
+            _ => fail BadUsage { why: "unknown option '$name'" }
+        }
+    }
+    if o.help || o.self_test { return o }
+    if o.audio.is_empty() && !o.serve { fail BadUsage { why: "give --audio WAV, --serve, or --self-test" } }
+    if !o.audio.is_empty() && o.serve { fail BadUsage { why: "choose either --audio or --serve, not both" } }
+    o
+}
+
+priv fn default_model_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("USERPROFILE") ?? ""
+    if home.is_empty() { "" } else { "$home\\.t3\\userdata\\speech\\models\\parakeet-unified-en-0.6b-Q8_0.gguf" }
+}
+
+priv fn library_places(asked: str) -> Vec<str> needs { parakeet.npu.Win32 } {
+    if !asked.is_empty() { return [asked.clone()] }
+    let near = parakeet.npu.program_dir()
+    ["$near\\..\\dsp_hmx\\build", "$near\\dsp_hmx\\build", near, "..\\dsp_hmx\\build", "dsp_hmx\\build"]
+}
+
+priv fn find_library(asked: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, parakeet.npu.Win32, parakeet.memory.Win32 }
+    fails { parakeet.npu.Error, NoLibrary }
+{
+    let set = if asked.is_empty() { std.sys.Env.var(parakeet.npu.PATH_VARIABLE) ?? "" } else { "" }
+    for p in set.split(";") {
+        if !p.is_empty() && (std.sys.Fs.exists("$p\\${parakeet.npu.SKEL}") ?? false) { return .Some(p.clone()) }
+    }
+    for p in library_places(asked) {
+        if !(std.sys.Fs.exists("$p\\${parakeet.npu.SKEL}") ?? false) { continue }
+        let whole = parakeet.npu.full_path(p)
+        parakeet.npu.set_library_dir(if set.is_empty() { whole.clone() } else { "$set;$whole" })?
+        return .Some(whole)
+    }
+    if !set.is_empty() { return .Some(set) }
+    if asked.is_empty() { .None } else { fail NoLibrary { places: asked.clone() } }
+}
+
+priv fn json_escape(s: str) -> str {
+    let out: Vec<u8> = ['"']
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_bytes(b"\\\"") }
+        else if c == '\\' { out.push_bytes(b"\\\\") }
+        else if c == '\n' { out.push_bytes(b"\\n") }
+        else if c == '\r' { out.push_bytes(b"\\r") }
+        else if c == '\t' { out.push_bytes(b"\\t") }
+        else if c < 32 {
+            let hex = b"0123456789abcdef"
+            out.push_bytes(b"\\u00")
+            out.push(hex[(c >> 4).to_u64()])
+            out.push(hex[(c & 15).to_u64()])
+        } else { out.push(c) }
+    }
+    out.push('"')
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn close_map(move m: std.ReadMap) { std.ReadMap.close(move m) catch { std.os.Errno { .. } => () } }
+
+priv fn self_test(dsp_dir: str) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.Unsafe, parakeet.memory.Win32, parakeet.memory.Copies, parakeet.npu.Win32, parakeet.npu.Abi, parakeet.npu.Calls }
+    fails { std.sys.IoError, parakeet.audio.Error, parakeet.memory.NoPages, parakeet.npu.Error, NoLibrary }
+{
+    // 1. Test mel frontend on a 1.0 s 440 Hz sine wave
+    let samples: Vec<f32> = Vec.from_fn(16000) { i =>
+        std.f64.sin(2.0 * 3.141592653589793 * 440.0 * i.to_f64() / 16000.0).to_f32() * 0.5
+    }
+    let cfg = parakeet.audio.MelConfig {}
+    let mel = parakeet.audio.compute_mel(samples, cfg)?
+    say("mel self-test: ${mel.frames} frames x ${mel.n_mels} mels OK")?
+
+    // 2. Test HMX NPU if libblood_hmx_v73.so is present
+    let lib = find_library(dsp_dir)?
+    if lib is .Some(dir) {
+        let t = parakeet.tri.Tri.open(65536, 64, 64, 1, 0)?
+        defer parakeet.tri.Tri.close(move t)
+        say("HMX NPU probe ($dir\\${parakeet.npu.SKEL}): OK")?
+    } else {
+        say("HMX NPU probe: skipped (no ${parakeet.npu.SKEL} found)")?
+    }
+    0
+}
+
+priv fn format_json(text: str, dur_s: f64, mel_ns: u64, enc_ns: u64, dec_ns: u64, total_ns: u64, enc_frames: u64, n_tokens: u64) -> str {
+    let rtf = if dur_s > 0.0 { seconds(total_ns) / dur_s } else { 0.0 }
+    let xrt = if total_ns > 0 { dur_s / seconds(total_ns) } else { 0.0 }
+    "{\"text\":${json_escape(text)},\"duration_s\":${fixed(dur_s, 3)},\"mel_ms\":${fixed(ms(mel_ns), 2)},\"encode_ms\":${fixed(ms(enc_ns), 2)},\"decode_ms\":${fixed(ms(dec_ns), 2)},\"total_ms\":${fixed(ms(total_ns), 2)},\"enc_frames\":$enc_frames,\"tokens\":$n_tokens,\"rtf\":${fixed(rtf, 4)},\"speed_xrt\":${fixed(xrt, 1)}}"
+}
+
+priv fn run_one(m: parakeet.model.Model, wav_path: str, o: Options) -> (parakeet.model.Transcript, f64, u64, u64)
+    needs { std.sys.Fs, std.tasks.Tasks, parakeet.model.LinearBackend, parakeet.model.Device, parakeet.model.Encoder }
+    fails { std.sys.IoError, parakeet.audio.Error, parakeet.model.Error, parakeet.model.BackendError }
+{
+    let raw = std.sys.Fs.read_regular_bounded(wav_path, 256 << 20)?
+    let t0 = std.perf.now_ns()
+    let aud = parakeet.audio.parse_wav(raw)?
+    let dur_s = aud.samples.len().to_f64() / 16000.0
+    let mel = parakeet.audio.compute_mel(aud.samples, m.config.mel)?
+    let t_mel = std.perf.now_ns() - t0
+    let tr = parakeet.model.transcribe(m, mel)?
+    let t_tot = std.perf.now_ns() - t0
+    (tr, dur_s, t_mel, t_tot)
+}
+
+priv fn work(m: parakeet.model.Model, o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, parakeet.memory.Win32, parakeet.model.LinearBackend, parakeet.model.Device, parakeet.model.Encoder }
+    fails { std.sys.IoError, parakeet.audio.Error, parakeet.model.Error, parakeet.model.BackendError }
+{
+    if o.serve {
+        let lines = std.io.StdinLineReader.new(std.io.Options {})
+        note(o.quiet, "ready: send one WAV file path per line (/quit to exit)")
+        loop {
+            let next = lines.next_line() catch {
+                std.Malformed { .. } => {
+                    note(o.quiet, "bad UTF-8 line")
+                    continue
+                }
+                std.io.TooLong { .. } => break
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            }
+            let .Some(line) = next else { break }
+            let path = line.trim()
+            if path.is_empty() { continue }
+            if path == "/quit" { break }
+            let res = try {
+                let (tr, dur_s, t_mel, t_tot) = run_one(m, path, o)?
+                if tr.fell_back { note(false, FELL_BACK) }
+                if o.json {
+                    say(format_json(tr.text, dur_s, t_mel, tr.encode_ns, tr.decode_ns, t_tot, tr.enc_frames, tr.tokens.len()))?
+                } else {
+                    say(tr.text)?
+                }
+                note(o.quiet, "transcribed ${fixed(dur_s, 2)}s audio in ${fixed(ms(t_tot), 1)} ms (mel ${fixed(ms(t_mel), 1)}, enc ${fixed(ms(tr.encode_ns), 1)}, dec ${fixed(ms(tr.decode_ns), 1)}; ${fixed(dur_s / seconds(t_tot), 1)}x real-time)")
+                true
+            } catch {
+                parakeet.audio.Error.BadWav { why } => {
+                    if o.json { say("{\"error\":${json_escape(why)}}")? } else { note(false, "error: $why") }
+                    false
+                }
+                parakeet.audio.Error.EmptyAudio => {
+                    if o.json { say("{\"error\":\"empty audio\"}")? } else { note(false, "error: empty audio") }
+                    false
+                }
+                std.sys.IoError { path: p, kind } => {
+                    if o.json { say("{\"error\":${json_escape("$p: $kind")}}")? } else { note(false, "error: $p: $kind") }
+                    false
+                }
+                e => fail e
+            }
+            let _ = res
+        }
+        return 0
+    }
+
+    // Single audio file (optionally benchmarked N times)
+    let raw = std.sys.Fs.read_regular_bounded(o.audio, 256 << 20)?
+    let t_wav0 = std.perf.now_ns()
+    let aud = parakeet.audio.parse_wav(raw)?
+    let dur_s = aud.samples.len().to_f64() / 16000.0
+    let t_mel0 = std.perf.now_ns()
+    let mel = parakeet.audio.compute_mel(aud.samples, m.config.mel)?
+    let mel_ns = std.perf.now_ns() - t_mel0
+    let wav_ns = t_mel0 - t_wav0
+
+    let times: Vec<u64> = []
+    let enc_times: Vec<u64> = []
+    let dec_times: Vec<u64> = []
+    let last_text = ""
+    let last_frames: u64 = 0
+    let last_tokens: u64 = 0
+    for run_idx in 0..o.bench {
+        let t0 = std.perf.now_ns()
+        let tr = parakeet.model.transcribe(m, mel)?
+        let elapsed = std.perf.now_ns() - t0
+        if tr.fell_back { note(false, FELL_BACK) }
+        times.push(elapsed + mel_ns)
+        enc_times.push(tr.encode_ns)
+        dec_times.push(tr.decode_ns)
+        if run_idx == 0 {
+            last_text = tr.text.clone()
+            last_frames = tr.enc_frames
+            last_tokens = tr.tokens.len()
+        }
+    }
+
+    times.sort_by { a, b => a.cmp(b) }
+    enc_times.sort_by { a, b => a.cmp(b) }
+    dec_times.sort_by { a, b => a.cmp(b) }
+    let med = times[times.len() / 2]
+    let med_enc = enc_times[enc_times.len() / 2]
+    let med_dec = dec_times[dec_times.len() / 2]
+
+    if o.json {
+        say(format_json(last_text, dur_s, mel_ns, med_enc, med_dec, med, last_frames, last_tokens))?
+    } else {
+        say(last_text)?
+    }
+
+    let rtf = if dur_s > 0.0 { seconds(med) / dur_s } else { 0.0 }
+    let xrt = if med > 0 { dur_s / seconds(med) } else { 0.0 }
+    note(o.quiet, "audio: ${fixed(dur_s, 2)} s (${aud.orig_sample_rate} Hz, ${aud.orig_channels}ch -> 16 kHz mono, ${mel.frames} mel frames -> $last_frames enc frames, $last_tokens tokens)")
+    if o.bench > 1 {
+        note(o.quiet, "bench (${o.bench} runs, median): total ${fixed(ms(med), 2)} ms (best ${fixed(ms(times[0]), 2)} ms) | mel ${fixed(ms(mel_ns), 2)} ms | enc ${fixed(ms(med_enc), 2)} ms | dec ${fixed(ms(med_dec), 2)} ms | ${fixed(xrt, 1)}x real-time (RTF ${fixed(rtf, 4)})")
+    } else {
+        note(o.quiet, "timing: total ${fixed(ms(med), 2)} ms (wav ${fixed(ms(wav_ns), 1)}, mel ${fixed(ms(mel_ns), 2)}, enc ${fixed(ms(med_enc), 2)}, dec ${fixed(ms(med_dec), 2)}) | ${fixed(xrt, 1)}x real-time (RTF ${fixed(rtf, 4)})")
+    }
+    let used = parakeet.memory.usage()
+    note(o.quiet, "memory: ${gigabytes(used.working_set)} resident, ${gigabytes(used.peak_working_set)} peak")
+    0
+}
+
+priv fn work_fused(w: view parakeet.tri.Work, f: view parakeet.tri.Fused, m: parakeet.model.Model, o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Unsafe, parakeet.memory.Win32, parakeet.memory.Copies, parakeet.npu.Calls }
+    fails { std.sys.IoError, parakeet.audio.Error, parakeet.model.Error, parakeet.model.BackendError }
+{
+    provide { parakeet.tri.LinearBackend.Tri(w), parakeet.tri.Device.Tri(w), parakeet.tri.Encoder.Fused(f) } { work(m, o)? }
+}
+
+priv fn work_on(w: view parakeet.tri.Work, m: parakeet.model.Model, o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.Unsafe, parakeet.memory.Win32, parakeet.memory.Copies, parakeet.npu.Calls }
+    fails { std.sys.IoError, parakeet.audio.Error, parakeet.model.Error, parakeet.model.BackendError }
+{
+    provide { parakeet.tri.LinearBackend.Tri(w), parakeet.tri.Device.Tri(w), parakeet.model.Encoder.Missing } { work(m, o)? }
+}
+
+priv fn run(o: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.Unsafe, parakeet.memory.Win32, parakeet.memory.Copies, parakeet.model.LinearBackend, parakeet.model.Device, parakeet.model.Encoder, parakeet.npu.Win32, parakeet.npu.Abi, parakeet.npu.Calls }
+    fails { std.sys.IoError, parakeet.gguf.Error, parakeet.audio.Error, parakeet.model.Error, parakeet.model.BackendError, parakeet.memory.NoPages, parakeet.npu.Error, TooLittleMemory, NoLibrary }
+{
+    let model_path = if o.model.is_empty() { default_model_path() } else { o.model.clone() }
+    let start = std.perf.now_ns()
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_path))?
+    defer close_map(move map)
+    let g = parakeet.gguf.parse(map.view_of())?
+    let cfg = parakeet.model.Config.from_gguf(g, map.view_of())?
+    let w_bytes = parakeet.model.weight_bytes(cfg)
+    let free = parakeet.memory.available()
+    let need = w_bytes + SPARE
+    if free < need { fail TooLittleMemory { need, free } }
+
+    if o.backend == .Cpu {
+        let pages = parakeet.memory.alloc_pages(4096 + w_bytes)?
+        defer parakeet.memory.free_pages(pages)
+        let room = parakeet.memory.bytes_at(pages, pages + 4096, w_bytes)
+        let m = parakeet.model.Model.load(move cfg, g, map.view_of(), room)?
+        note(o.quiet, "loaded ${megabytes(w_bytes)} Q8_0 weights on CPU (${std.tasks.Tasks.width()} threads) in ${fixed(seconds(std.perf.now_ns() - start), 2)} s")
+        return work(m, o)?
+    }
+
+    if find_library(o.dsp_dir)?.is_none() { fail NoLibrary { places: std.text.join(library_places(""), ", ") } }
+    let (max_rows, max_cols) = parakeet.model.max_extent(cfg)
+    // Beside the fused encoder it only gets what is too long for lent memory anyway.
+    let lent = if o.backend == .Npu { 0u64 } else { parakeet.model.lent_cells(cfg, parakeet.tri.BATCH) }
+    let t = parakeet.tri.Tri.open(w_bytes, max_rows, max_cols, parakeet.tri.DEFAULT_MIN_BATCH, lent)?
+    defer parakeet.tri.Tri.close(move t)
+    let pages = parakeet.memory.alloc_pages(4096)?
+    defer parakeet.memory.free_pages(pages)
+    let room = parakeet.memory.bytes_at(pages, t.room_at, w_bytes)
+    let m = parakeet.model.Model.load(move cfg, g, map.view_of(), room)?
+    let t_warm0 = std.perf.now_ns()
+    if o.backend == .Npu {
+        let f = t.fuse(m)?
+        note(o.quiet, "loaded ${megabytes(w_bytes)} weights into shared Hexagon rpcmem in ${fixed(seconds(std.perf.now_ns() - start), 2)} s (fused HMX+HVX encoder warm in ${fixed(ms(std.perf.now_ns() - t_warm0), 1)} ms)")
+        let code = work_fused(t.work, f, m, o)?
+        let (lines, warnings) = f.report()
+        for line in lines { note(o.quiet, line) }
+        for line in warnings { note(false, line) }
+        for line in t.work.report() { note(o.quiet, line) }
+        return code
+    }
+    t.work.warm(m.matrices())?
+    let warm_ms = ms(std.perf.now_ns() - t_warm0)
+    note(o.quiet, "loaded ${megabytes(w_bytes)} Q8_0 weights into shared Hexagon HMX NPU rpcmem in ${fixed(seconds(std.perf.now_ns() - start), 2)} s (HMX warm ${fixed(warm_ms, 1)} ms, ${std.tasks.Tasks.width()} CPU threads)")
+    let code = work_on(t.work, m, o)?
+    for line in t.work.report() { note(o.quiet, line) }
+    code
+}
+
+priv fn report(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("parakeet: $what")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    try {
+        let o = parse_args(args)?
+        if o.help {
+            say(USAGE)?
+            return 0
+        }
+        provide { std.tasks.PoolTasks, parakeet.memory.Win32, parakeet.memory.Copies, parakeet.npu.Win32, std.Unsafe, parakeet.model.LinearBackend.CpuPool, parakeet.model.Device.Missing, parakeet.model.Encoder.Missing } {
+            provide { parakeet.npu.Abi, parakeet.npu.Calls.Live } {
+                if o.self_test { self_test(o.dsp_dir)? } else { run(o)? }
+            }
+        }
+    } catch {
+        BadUsage { why } => {
+            std.sys.Stdio.eprintln("parakeet: $why\n$USAGE")
+            2
+        }
+        NoLibrary { places } => report("no ${parakeet.npu.SKEL} in $places; give its directory with --dsp-dir")
+        TooLittleMemory { need, free } => report("needs ${gigabytes(need)} free RAM, only ${gigabytes(free)} available")
+        parakeet.memory.NoPages { code } => report("VirtualAlloc failed: error $code")
+        parakeet.gguf.Error.BadMagic => report("not a GGUF file")
+        parakeet.gguf.Error.UnsupportedVersion { version } => report("unsupported GGUF version $version")
+        parakeet.gguf.Error.MissingKey { key } => report("missing GGUF key '$key'")
+        parakeet.gguf.Error.BadKey { key } => report("invalid GGUF key '$key'")
+        parakeet.gguf.Error.MissingTensor { name } => report("missing tensor '$name'")
+        parakeet.gguf.Error.BadTensor { name, why } => report("tensor '$name': $why")
+        parakeet.gguf.Error.Truncated { at, need } => report("truncated GGUF at $at (need $need bytes)")
+        parakeet.gguf.Error.BadCount { count } => report("bad GGUF count $count")
+        parakeet.gguf.Error.BadValueType { at, code } => report("bad GGUF value type $code at $at")
+        parakeet.gguf.Error.BadBool { at } => report("bad GGUF bool at $at")
+        parakeet.gguf.Error.EmptyKey { index } => report("empty GGUF key at $index")
+        parakeet.gguf.Error.DuplicateKey { index } => report("duplicate GGUF key at $index")
+        parakeet.gguf.Error.BadAlignment => report("bad GGUF alignment")
+        parakeet.gguf.Error.DuplicateTensor { index } => report("duplicate GGUF tensor at $index")
+        parakeet.gguf.Error.BadDims { tensor, n_dims } => report("bad GGUF dims ($n_dims) on tensor $tensor")
+        parakeet.gguf.Error.BadTensorType { tensor, code } => report("bad GGUF tensor type $code on tensor $tensor")
+        parakeet.gguf.Error.BadShape { tensor } => report("bad GGUF tensor shape on tensor $tensor")
+        parakeet.gguf.Error.BadOffset { tensor } => report("bad GGUF tensor offset on tensor $tensor")
+        parakeet.audio.Error.BadWav { why } => report("bad WAV file: $why")
+        parakeet.audio.Error.EmptyAudio => report("audio file has no samples")
+        parakeet.model.Error.BadConfig { key } => report("unsupported model config: $key")
+        parakeet.model.Error.EmptyInput => report("empty audio input")
+        parakeet.npu.Error { op, code } => report("NPU $op failed: 0x${std.text.fmt_hex_u64(code.to_u64(), 8)}")
+        parakeet.model.BackendError { code } => report("matrix product failed with status $code")
+        std.sys.IoError { path, kind } => report("$path: $kind")
+    }
+}

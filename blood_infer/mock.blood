@@ -1,13 +1,17 @@
 /// A stand-in for the engines, for the self-test: this same program started with `--mock-engine`. It speaks
-/// as `puli.exe`, `dory2.exe` or `gguf_runner.exe` does, loads nothing, and answers at once.
+/// as `puli.exe`, `dory2.exe`, `gguf_runner.exe` or `parakeet.exe` does, loads nothing, and answers at once.
 namespace blood_infer.mock
 
 const USAGE: str = "usage: mock [puli|dory2] --model X --prompt TEXT [--max-tokens N] [--temp T] [--seed N] [--loops N] [--no-think]"
 /// The options `gguf_runner.exe` has.
 pub const GGUF_USAGE: str = "usage: gguf_runner.exe --model FILE.gguf --prompt TEXT [--backend cpu|gpu|tri] [--ctx N] [--kv-quant f16|q8] [--max-tokens N] [--temp T] [--top-p P] [--top-k K] [--seed N] [--raw]"
+/// The options `parakeet.exe` has.
+pub const PARAKEET_USAGE: str = "usage: parakeet.exe --audio WAV [--model FILE] [--backend tri|cpu|npu] [--bench N] [--json] [--quiet] [--dsp-dir DIR]"
 
 struct Options {
     puli: bool = false
+    parakeet: bool = false
+    audio: str = ""
     gguf: bool = false
     /// Its command line, for prompts that ask for it.
     said: str = ""
@@ -19,7 +23,7 @@ struct Options {
 
 priv fn note(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
     let o = Options { said: std.text.join(args, " ") }
     let i: u64 = 0
     while i < args.len() {
@@ -32,17 +36,20 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, blood_infer.win32_proc.K
                 o.gguf = true
                 o.think = false
             }
-            "--fp16" | "--raw" => {}
+            "parakeet" => { o.parakeet = true }
+            "--fp16" | "--raw" | "--json" | "--quiet" => {}
             "--chat" => { o.chat = true }
             "--no-think" => { o.think = false }
             _ => {
                 if i == args.len() { break }
                 if name == "--prompt" { o.prompt = args[i].clone() }
+                if name == "--audio" { o.audio = args[i].clone() }
                 if name == "--max-tokens" { o.max_tokens = std.num.parse_u64(args[i]) ?? 256 }
                 i += 1
             }
         }
     }
+    if o.parakeet { return transcribe(o)? }
     if o.prompt.is_empty() && !o.chat {
         // Without `--chat` the server starts this one for each request, so the self-test sees both ways.
         note("mock: nothing to do\n${if o.gguf { GGUF_USAGE } else { USAGE }}${if o.puli { "\n --chat --fp16 " } else { "" }}")
@@ -60,6 +67,30 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, blood_infer.win32_proc.K
     } else {
         note("prefill: 7 tokens, 700.0 tok/s, first token in 0.01 s\ndecode: $made tokens, 10.00 tok/s, 0 heap allocations in the forward passes")
     }
+    0
+}
+
+/// What a recording's text is made of: its size, and a sum that depends on the order of its bytes.
+pub fn heard(wav: [u8]) -> str {
+    let sum: u64 = 0
+    for b in wav { sum = (sum * 31 + b.to_u64()) % 1_000_000_007 }
+    "${wav.len()} bytes, \"$sum\" é"
+}
+
+/// "Transcribes" a file to [[heard]]. The JSON also has the command line.
+priv fn transcribe(o: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, blood_infer.win32_proc.Kernel32 } fails { std.sys.IoError } {
+    if o.audio.is_empty() {
+        std.sys.Stdio.write_out("$PARAKEET_USAGE\n")?
+        return 0
+    }
+    let wav = std.sys.Fs.read(o.audio)?
+    if wav.view_of().ends_with("BAD") {
+        note("parakeet: bad WAV file: no data chunk")
+        return 1
+    }
+    if wav.view_of().ends_with("SLOW") { blood_infer.win32_proc.sleep_ms(20000) }
+    let text = if wav.view_of().ends_with("ODD") { "" } else { "\"text\":${blood_infer.openai.quoted(heard(wav))}," }
+    std.sys.Stdio.write_out("{$text\"duration_s\":1.000,\"said\":${blood_infer.openai.quoted(o.said)},\"audio\":${blood_infer.openai.quoted(o.audio)}}\n")?
     0
 }
 

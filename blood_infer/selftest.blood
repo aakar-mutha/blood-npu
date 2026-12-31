@@ -30,15 +30,15 @@ priv fn stand_in(exe: str, name: str, kind: blood_infer.registry.Kind) -> blood_
     blood_infer.registry.Model { id: "mock-$name", path: "nowhere", kind, family: "Stand-in", max_loops: if kind == .Dory2 { 4 } else { 0 }, engine: .Some(engine) }
 }
 
-/// `page` is the chat page's file, or empty if there is none.
-pub fn run(exe: str, page: str) -> u8
+/// `page` is the chat page's file, or empty if there is none. Recordings are put in `temp` for a moment.
+pub fn run(exe: str, page: str, temp: str) -> u8
     needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, blood_infer.win32_proc.Kernel32, blood_infer.win32_net.Winsock }
     fails { std.sys.IoError, blood_infer.win32_net.Error }
 {
     let r = Report {}
     std.sys.Stdio.write_out("blood_infer self-test\n")?
-    let models = [stand_in(exe, "dory2", .Dory2), stand_in(exe, "puli", .Puli), stand_in(exe, "gguf", .Gguf), blood_infer.registry.Model { id: "plain", path: "x", kind: .Gguf, family: "GGUF llama" }]
-    let app = blood_infer.server.App { models: models.to_vec(), default_model: .Some(0), defaults: blood_infer.openai.Params { max_tokens: .Some(500) }, warm: true, quiet: true, page: page.clone() }
+    let models = [stand_in(exe, "dory2", .Dory2), stand_in(exe, "puli", .Puli), stand_in(exe, "gguf", .Gguf), blood_infer.registry.Model { id: "plain", path: "x", kind: .Gguf, family: "GGUF llama" }, stand_in(exe, "parakeet", .Parakeet)]
+    let app = blood_infer.server.App { models: models.to_vec(), default_model: .Some(0), defaults: blood_infer.openai.Params { max_tokens: .Some(500) }, warm: true, quiet: true, page: page.clone(), temp_dir: temp.clone() }
     let session = blood_infer.win32_net.Session.open()?
     defer blood_infer.win32_net.Session.close(move session)
     let l = blood_infer.win32_net.TcpListener.bind(LOOPBACK, 0)?
@@ -60,6 +60,7 @@ pub fn run(exe: str, page: str) -> u8
             warmth(mut r, l.port())?
             long_talks(mut r, l.port())?
             options(mut r, l.port())?
+            speech(mut r, l.port())?
             last_pid = leave_running(l.port())?
             true
         } catch { blood_infer.win32_net.Error { op, code } => {
@@ -105,14 +106,14 @@ priv fn chat_body(model: str, text: str, extra: str) -> str {
     "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":${blood_infer.openai.quoted(text)}}]$extra}"
 }
 
-priv fn send(port: u16, request: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+priv fn send(port: u16, request: [u8]) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
     let t = blood_infer.win32_net.TcpStream.connect(LOOPBACK, port)?
     let a = try exchange(t, request)
     t.close()
     a?
 }
 
-priv fn exchange(t: blood_infer.win32_net.TcpStream, request: str) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+priv fn exchange(t: blood_infer.win32_net.TcpStream, request: [u8]) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
     t.set_timeouts(20000, 20000)?
     t.send(request)?
     let all = std.bytes.Bytes.new()
@@ -155,7 +156,7 @@ priv fn joined(body: str, path: Vec<str>) -> str {
 
 priv fn pages(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
     let h = get(port, "/health")?
-    r.check("GET /health reports memory and engines", h.status == 200 && at(h.body, ["status"]) == "ok" && (std.num.parse_u64(at(h.body, ["memory", "free_bytes"])) ?? 0) > 0 && at(h.body, ["engines", "1"]) == "dory2" && at(h.body, ["engines", "2"]) == "gguf" && at(h.body, ["loaded_model"]) == "null")
+    r.check("GET /health reports memory and engines", h.status == 200 && at(h.body, ["status"]) == "ok" && (std.num.parse_u64(at(h.body, ["memory", "free_bytes"])) ?? 0) > 0 && at(h.body, ["engines", "1"]) == "dory2" && at(h.body, ["engines", "2"]) == "gguf" && at(h.body, ["engines", "3"]) == "parakeet" && at(h.body, ["loaded_model"]) == "null")
     let m = get(port, "/v1/models")?
     r.check("GET /v1/models lists every model", m.status == 200 && at(m.body, ["object"]) == "list" && at(m.body, ["data", "0", "id"]) == "mock-dory2" && at(m.body, ["data", "1", "engine"]) == "puli" && at(m.body, ["data", "2", "ready"]) == "true" && at(m.body, ["data", "3", "ready"]) == "false")
     let one = get(port, "/v1/models/MOCK-PULI")?
@@ -314,6 +315,81 @@ priv fn options(mut r: Report, port: u16) needs { std.sys.Stdio, blood_infer.win
     r.check("the NPU is one of its backends", at(chat(port, "mock-gguf", "ARGS", ",\"backend\":\"tri\"")?.body, content.to_vec()).contains(" --backend tri "))
     let hybrid = chat(port, "mock-gguf", "hi", ",\"backend\":\"hybrid\"")?
     r.check("a backend it lacks is 400", hybrid.status == 400 && at(hybrid.body, ["error", "param"]) == "backend")
+}
+
+/// A recording as far as the stand-in is concerned: a header, every byte there is, and `end`.
+priv fn recording(size: u64, end: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(size + 16)
+    b.push_str("RIFF\r\n--WAVE")
+    for i in 0..size { b.push_byte((i % 256).to_u8()) }
+    b.push_str(end)
+    b
+}
+
+/// Sends `wav` in a form, with `fields` before it and one that means nothing here after it.
+priv fn post_form(port: u16, path: str, fields: Vec<(str, str)>, wav: [u8]) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let b = std.bytes.Bytes.with_capacity(wav.len() + 1024)
+    for (name, value) in fields { b.push_str("--form-7\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n") }
+    b.push_str("--form-7\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a b.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    b.push_bytes(wav)
+    b.push_str("\r\n--form-7\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n--form-7--\r\n")
+    post_bytes(port, path, "multipart/form-data; boundary=form-7", b)?
+}
+
+priv fn post_bytes(port: u16, path: str, kind: str, body: [u8]) -> Answer needs { blood_infer.win32_net.Winsock } fails { blood_infer.win32_net.Error } {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 256)
+    b.push_str("POST $path HTTP/1.1\r\nHost: x\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n")
+    b.push_bytes(body)
+    send(port, b)?
+}
+
+priv fn speech(mut r: Report, port: u16) needs { std.sys.Stdio, std.sys.Fs, blood_infer.win32_net.Winsock, blood_infer.win32_proc.Kernel32 } fails { blood_infer.win32_net.Error } {
+    let path = "/v1/audio/transcriptions"
+    let wav = recording(5000, "\r\n--form-7x\r\n")
+    let said = blood_infer.mock.heard(wav)
+    let a = post_form(port, path, [("model", "whisper-1")], wav)?
+    r.check("a recording in a form reaches the engine unchanged and comes back as {\"text\"}", a.status == 200 && a.head.contains("Content-Type: application/json") && a.body == "{\"text\":${blood_infer.openai.quoted(said)}}")
+    let t = post_form(port, "/audio/transcriptions", [("response_format", "text")], wav)?
+    r.check("response_format text is the text alone, without /v1 or a model", t.status == 200 && t.head.contains("Content-Type: text/plain; charset=utf-8") && t.body == said)
+    let v = post_form(port, path, [("model", "MOCK-parakeet"), ("response_format", "verbose_json"), ("backend", "cpu")], wav)?
+    let file = at(v.body, ["audio"])
+    r.check("verbose_json is all the engine wrote", v.status == 200 && at(v.body, ["text"]) == said && at(v.body, ["duration_s"]) == "1.000")
+    r.check("the engine gets no options for chats", at(v.body, ["said"]) == "parakeet --model nowhere --audio $file --backend cpu --json --quiet")
+    r.check("the recording's file is gone afterwards", file.ends_with(".wav") && !(std.sys.Fs.exists(file) ?? true))
+    let raw = post_bytes(port, "$path?model=parakeet&response_format=verbose_json", "audio/wav", wav)?
+    r.check("a recording can be the whole body, with the NPU as the default", at(raw.body, ["text"]) == said && at(raw.body, ["said"]).contains(" --backend tri "))
+    let big = recording(25 << 20, "")
+    let b = post_bytes(port, "$path?response_format=text", "application/octet-stream", big)?
+    r.check("25 MB fit", b.status == 200 && b.body == blood_infer.mock.heard(big))
+
+    let bad = post_form(port, path, [], recording(10, "BAD"))?
+    r.check("a recording the engine can't read is 400 in its words", bad.status == 400 && at(bad.body, ["error", "message"]) == "parakeet: bad WAV file: no data chunk")
+    r.check("an engine that gives no text is 500", post_form(port, path, [], recording(10, "ODD"))?.status == 500)
+    r.check("what isn't a WAV file is 400, and JSON 415", post_form(port, path, [], "ID3")?.status == 400 && post(port, path, "{}")?.status == 415)
+    let chatty = post_form(port, path, [("model", "mock-dory2")], wav)?
+    let deaf = chat(port, "mock-parakeet", "hi", "")?
+    r.check("chat models don't transcribe and speech models don't chat", chatty.status == 400 && at(chatty.body, ["error", "param"]) == "model" && deaf.status == 400 && at(deaf.body, ["error", "message"]).contains("/v1/audio/transcriptions"))
+    r.check("GET is 405, and an unknown speech model 404", get(port, path)?.status == 405 && post_form(port, path, [("model", "whisper-9")], wav)?.status == 404)
+
+    // A client that gives up stops the engine, and the next one is served.
+    let gone = blood_infer.win32_net.TcpStream.connect(LOOPBACK, port)?
+    let slow = recording(0, "SLOW").to_str() ?? ""
+    let asked = try gone.send("POST $path HTTP/1.1\r\nHost: x\r\nContent-Type: audio/wav\r\nContent-Length: ${slow.len()}\r\n\r\n$slow")
+    let pid: u32 = 0
+    let waited: u64 = 0
+    while asked.is_ok() && pid == 0 && waited < 3000 {
+        blood_infer.win32_proc.sleep_ms(10)
+        waited += 10
+        let h = get(port, "/health") catch { _ => break }
+        pid = (std.num.parse_u64(at(h.body, ["loaded_model", "pid"])) ?? 0).to_u32()
+    }
+    gone.close()
+    waited = 0
+    while pid != 0 && waited < 3000 && blood_infer.win32_proc.is_running(pid) {
+        blood_infer.win32_proc.sleep_ms(10)
+        waited += 10
+    }
+    r.check("a transcription whose client leaves ends within $waited ms", pid != 0 && waited < 3000 && post_form(port, path, [], wav)?.status == 200)
 }
 
 /// Leaves a reply under way with nobody reading it, and gives the engine's id.

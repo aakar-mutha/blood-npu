@@ -4,7 +4,8 @@ namespace blood_infer.http
 
 /// Limits on what a client may send.
 const LONGEST_HEAD: u64 = 65536
-pub const LONGEST_BODY: u64 = 4 << 20
+/// Room for the 25 MB recordings that OpenAI's clients may send.
+pub const LONGEST_BODY: u64 = 32 << 20
 
 /// Why a request can't be read, with the status to answer.
 @derive(Show)
@@ -17,6 +18,8 @@ pub struct Request {
     pub method: str = ""
     /// Without the query.
     pub path: str = ""
+    /// What follows the path's `?`, still encoded.
+    pub query: str = ""
     pub minor: u8 = 1
     pub headers: Vec<(str, str)> = []
     pub body: Vec<u8> = []
@@ -27,6 +30,9 @@ pub fn Request.header(r: Request, name: str) -> str {
     for (key, value) in r.headers { if key == name { return value.clone() } }
     ""
 }
+
+/// A field of the query, decoded, or empty.
+pub fn Request.field(r: Request, name: str) -> str { std.url.query_param(r.query, name) ?? "" }
 
 /// Where the blank line after the headers ends, if it has come.
 priv fn head_end(b: [u8]) -> Option<u64> {
@@ -61,8 +67,8 @@ priv fn parse_head(head: [u8]) -> Request fails { Bad } {
         let rest: str = if slash == target.len() { "/" } else { target[slash..].clone() }
         target = rest
     }
-    let path = target.splitn("?", 2)[0].clone()
-    let r = Request { method: words[0].clone(), path, minor }
+    let halves = target.splitn("?", 2)
+    let r = Request { method: words[0].clone(), path: halves[0].clone(), query: if halves.len() == 2 { halves[1].clone() } else { "" }, minor }
     for i in 1..lines.len() {
         let colon = lines[i].find(":") catch { _ => fail Bad { status: 400, why: "a header without a colon" } }
         let name: str = lines[i][0..colon]
@@ -97,15 +103,15 @@ priv fn Request.framing(r: Request) -> Framing fails { Bad } {
     .Length(n)
 }
 
-/// Joins the chunks at the start of `b`, or `.None` if more is to come.
-priv fn join_chunks(b: [u8]) -> Option<Vec<u8>> fails { Bad } {
-    let out: Vec<u8> = []
-    let at: u64 = 0
+/// Appends the chunks of `b` from `done` on to `out`, and moves `done` past them, so that no call goes over
+/// them again. Returns whether that was all of them.
+priv fn join_chunks(b: [u8], mut done: u64, mut out: Vec<u8>) -> bool fails { Bad } {
     loop {
+        let at = done
         let .Some(end) = line_end(b, at) else {
             // Only the size, some extensions and the line end can come before it.
             if b.len() - at > 4096 { fail Bad { status: 400, why: "a bad chunk" } }
-            return .None
+            return false
         }
         let size: u64 = 0
         let digits: u64 = 0
@@ -122,17 +128,17 @@ priv fn join_chunks(b: [u8]) -> Option<Vec<u8>> fails { Bad } {
         if size == 0 {
             // Trailers, then an empty line.
             loop {
-                let .Some(e) = line_end(b, at) else { return .None }
-                if e == at { return .Some(out) }
+                let .Some(e) = line_end(b, at) else { return false }
+                if e == at { return true }
                 at = e + 2
             }
         }
         if out.len() + size > LONGEST_BODY { fail Bad { status: 413, why: "the body is over ${LONGEST_BODY} bytes" } }
-        if b.len() < at + size + 2 { return .None }
+        if b.len() < at + size + 2 { return false }
         out.push_bytes(b[at..at + size])
         at += size
         if b[at] != '\r' || b[at + 1] != '\n' { fail Bad { status: 400, why: "a chunk longer than it says" } }
-        at += 2
+        done = at + 2
     }
 }
 
@@ -150,6 +156,9 @@ pub struct Reader {
     request: Request = Request {}
     body_at: u64 = 0
     framing: Framing = .Length(0)
+    /// The chunks that are whole so far, and how much of the body they took.
+    joined: Vec<u8> = []
+    chunked: u64 = 0
 }
 
 /// What to do after some bytes have come.
@@ -183,7 +192,7 @@ pub fn Reader.feed(mut r: Reader, bytes: [u8]) -> Next fails { Bad } {
         .Chunked => {
             // Chunk headers can't make a body more than this much longer.
             if r.got.len() - r.body_at > 8 * LONGEST_BODY { fail Bad { status: 413, why: "the body is over ${LONGEST_BODY} bytes" } }
-            join_chunks(r.got.view_range(r.body_at, r.got.len()))?
+            if join_chunks(r.got.view_range(r.body_at, r.got.len()), mut r.chunked, mut r.joined)? { .Some(std.mem.take(mut r.joined)) } else { .None }
         }
     }
     if body is .Some(b) {
@@ -198,6 +207,117 @@ pub fn Reader.finish(move r: Reader) -> Request { r.request }
 /// Whether any of a request has come.
 pub fn Reader.started(r: Reader) -> bool { !r.got.is_empty() }
 
+// --- Forms -------------------------------------------------------------------------------------
+
+/// One field of a `multipart/form-data` body. Its value stays in the body: see [[Part.data]].
+pub struct Part {
+    pub name: str = ""
+    /// Empty unless the field is a file.
+    pub filename: str = ""
+    /// Where in the body the value lies.
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+/// The value of a part of `body`.
+pub fn Part.data(p: Part, body: [u8]) -> [u8] from { body } { body[p.from..p.to] }
+
+/// A parameter of a header's value, as in `form-data; name="file"`, without its quotes.
+pub fn parameter(value: str, name: str) -> Option<str> {
+    let n = value.len()
+    let at = value.find(";") ?? n
+    while at < n {
+        at += 1
+        let start = at
+        while at < n && value.byte(at) != '=' && value.byte(at) != ';' { at += 1 }
+        let key: view str = value[start..at]
+        let is_it = std.text.eq_ignore_ascii_case(key.trim(), name)
+        if at == n || value.byte(at) == ';' { continue }
+        at += 1
+        while at < n && value.byte(at) == ' ' { at += 1 }
+        let text = std.bytes.Bytes.new()
+        if at < n && value.byte(at) == '"' {
+            at += 1
+            while at < n && value.byte(at) != '"' {
+                // Any other backslash is part of a Windows path.
+                if value.byte(at) == '\\' && at + 1 < n && (value.byte(at + 1) == '"' || value.byte(at + 1) == '\\') { at += 1 }
+                text.push_byte(value.byte(at))
+                at += 1
+            }
+            while at < n && value.byte(at) != ';' { at += 1 }
+            if is_it { return .Some(std.text.from_utf8_lossy(text)) }
+        } else {
+            let from = at
+            while at < n && value.byte(at) != ';' { at += 1 }
+            if is_it {
+                let bare: view str = value[from..at]
+                return .Some(bare.trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+/// A boundary line in a multipart body.
+@derive(Copy)
+struct Mark {
+    /// Where the value before it ends.
+    at: u64
+    /// Where the line after it starts.
+    next: u64
+    last: bool
+}
+
+/// What comes after a boundary whose text ends at `at`: the next part, the end, or `.None` if the text only
+/// looked like the boundary.
+priv fn mark_from(body: [u8], start: u64, at: u64) -> Option<Mark> {
+    if std.bytes.starts_with(body[at..], "--") { return .Some(Mark { at: start, next: at, last: true }) }
+    let i = at
+    while i < body.len() && (body[i] == ' ' || body[i] == '\t') { i += 1 }
+    if std.bytes.starts_with(body[i..], "\r\n") { .Some(Mark { at: start, next: i + 2, last: false }) } else { .None }
+}
+
+/// The next boundary from `from` on. `line` is a line break and the boundary's text.
+priv fn next_mark(body: [u8], from: u64, line: str) -> Mark fails { Bad } {
+    let at = from
+    loop {
+        let i = std.bytes.find(body, at, body.len(), line)
+        if i == body.len() { fail Bad { status: 400, why: "the multipart body has no closing boundary" } }
+        if mark_from(body, i, i + line.len()) is .Some(m) { return m }
+        at = i + 1
+    }
+}
+
+/// The parts of a `multipart/form-data` body, in order. Nothing is copied but the names.
+pub fn parse_multipart(content_type: str, body: [u8]) -> Vec<Part> fails { Bad } {
+    let boundary = parameter(content_type, "boundary") ?? ""
+    // RFC 2046 allows 70 characters.
+    if boundary.is_empty() || boundary.len() > 70 { fail Bad { status: 400, why: "the multipart Content-Type has no usable boundary" } }
+    let line = "\r\n--$boundary"
+    // The first boundary may open the body, with no line break before it.
+    let first: Option<Mark> = if std.bytes.starts_with(body, line[2..]) { mark_from(body, 0, line.len() - 2) } else { .None }
+    let mark = first ?? next_mark(body, 0, line)?
+    let parts: Vec<Part> = []
+    while !mark.last {
+        let at = mark.next
+        let p = Part {}
+        loop {
+            let .Some(end) = line_end(body, at) else { fail Bad { status: 400, why: "a multipart header doesn't end" } }
+            let header = std.text.from_utf8_lossy(body[at..end])
+            at = end + 2
+            if header.is_empty() { break }
+            if !header.lower().starts_with("content-disposition:") { continue }
+            p.name = parameter(header, "name") ?? ""
+            p.filename = parameter(header, "filename") ?? ""
+        }
+        mark = next_mark(body, at, line)?
+        p.from = at
+        p.to = mark.at
+        parts.push(p)
+    }
+    parts
+}
+
 pub fn status_text(status: u64) -> str {
     match status {
         200 => "OK"
@@ -207,6 +327,7 @@ pub fn status_text(status: u64) -> str {
         405 => "Method Not Allowed"
         408 => "Request Timeout"
         413 => "Content Too Large"
+        415 => "Unsupported Media Type"
         431 => "Request Header Fields Too Large"
         500 => "Internal Server Error"
         501 => "Not Implemented"
@@ -273,6 +394,7 @@ priv fn refusal(text: str) -> u64 { read_all(text) catch { Bad { status, .. } =>
 test "requests parse whole or in pieces" {
     let r = read_all("POST /v1/x?a=b HTTP/1.1\r\nHost: h\r\nContent-LENGTH:  5 \r\n\r\nhello")?
     assert r.method == "POST" && r.path == "/v1/x" && r.body.view_of().eq("hello")
+    assert r.field("a") == "b" && r.field("b") == ""
     assert r.header("host") == "h" && r.header("content-length") == "5" && r.header("nope") == ""
     let g = read_all("GET http://127.0.0.1:8080/health HTTP/1.0\r\n\r\n")?
     assert g.path == "/health" && g.minor == 0 && g.body.is_empty()
@@ -281,6 +403,7 @@ test "requests parse whole or in pieces" {
 test "chunked bodies are joined" {
     let r = read_all("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\nA;x=1\r\n0123456789\r\n0\r\nT: 1\r\n\r\n")?
     assert r.body.view_of().eq("Wiki0123456789")
+    assert if (try read_all("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nT: 1\r\n")) is .Err(e) { e.why == "not done at the end" } else { false }
 }
 
 test "bad requests are refused with the right status" {
@@ -314,4 +437,48 @@ test "answers carry their length and CORS headers" {
     let p = preflight(Request { headers: [("access-control-request-headers", "authorization,x-a")] }).to_str()?
     assert p.starts_with("HTTP/1.1 204 ") && p.contains("Allow-Headers: authorization,x-a\r\n") && !p.contains("Content-Length")
     assert stream_head().contains("text/event-stream") && event("{}") == "data: {}\n\n"
+}
+
+test "queries are decoded" {
+    let r = read_all("POST /x?model=a%20b+c&response_format=text&bad=%zz HTTP/1.1\r\n\r\n")?
+    assert r.path == "/x" && r.field("model") == "a b c" && r.field("response_format") == "text" && r.field("bad") == ""
+}
+
+test "header parameters are read with and without quotes" {
+    assert parameter("multipart/form-data; Boundary=abc ; x=1", "boundary") == .Some("abc")
+    assert parameter("form-data; filename=\"name=x; \\\"q\\\".wav\"; name=\"file\"", "name") == .Some("file")
+    assert parameter("form-data; filename=\"name=x; \\\"q\\\".wav\"", "filename") == .Some("name=x; \"q\".wav")
+    assert parameter("form-data; filename=\"C:\\a b\\é.wav\"", "filename") == .Some("C:\\a b\\é.wav")
+    assert parameter("form-data; name=\"\"", "name") == .Some("") && parameter("form-data; name=\"x", "name") == .Some("x")
+    assert parameter("form-data", "name") == .None && parameter("form-data; name", "name") == .None && parameter("a;;=;", "name") == .None
+}
+
+test "forms are split into their parts" {
+    let kind = "multipart/form-data; boundary=\"X-1\""
+    // The file has line breaks, bytes that aren't UTF-8, and text that only starts like the boundary.
+    let file = std.bytes.Bytes.new()
+    file.push_str("RIFF\r\n--X-12\r\n--X\r\n\r\n--X-1y\n")
+    for i in 0..256u64 { file.push_byte(i.to_u8()) }
+    file.push_str("\r\n")
+    let body = std.bytes.Bytes.new()
+    body.push_str("--X-1\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--X-1 \t\r\ncontent-type: audio/wav\r\nCONTENT-DISPOSITION: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\n")
+    body.push_bytes(file)
+    body.push_str("\r\n--X-1\r\nContent-Disposition: form-data; name=empty\r\n\r\n\r\n--X-1--\r\nafterword")
+    let parts = parse_multipart(kind, body)?
+    assert parts.len() == 3
+    assert parts[0].name == "model" && parts[0].filename == "" && parts[0].data(body).eq("whisper-1")
+    assert parts[1].name == "file" && parts[1].filename == "a.wav" && parts[1].data(body).eq(file)
+    assert parts[2].name == "empty" && parts[2].data(body).is_empty()
+    // Something may come before the first boundary, and there may be no parts at all.
+    assert parse_multipart(kind, "preface\r\n--X-1\r\n\r\nx\r\n--X-1--")?[0].data("preface\r\n--X-1\r\n\r\nx\r\n--X-1--").eq("x")
+    assert parse_multipart(kind, "--X-1--\r\n")?.is_empty()
+}
+
+test "broken forms are refused" {
+    for body in ["", "x", "--b", "--b\r\n", "--b\r\nContent-Disposition: form-data; name=a\r\n", "--b\r\nA: b\r\n\r\nx", "--b\r\n\r\nx\r\n--b", "--bb--"] {
+        assert if (try parse_multipart("multipart/form-data; boundary=b", body)) is .Err(e) { e.status == 400 } else { false }
+    }
+    for kind in ["multipart/form-data", "multipart/form-data; boundary=", "multipart/form-data; boundary=${"b".repeat(71)}"] {
+        assert if (try parse_multipart(kind, "--b--")) is .Err(e) { e.why.contains("boundary") } else { false }
+    }
 }

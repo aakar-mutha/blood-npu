@@ -564,6 +564,49 @@ priv fn agreeing(a: [u32], b: [u32]) -> u64 {
 
 // --- Conversations -----------------------------------------------------------------------------
 
+/// Escapes control characters and quotes so each scored token fits on one line.
+priv fn escape_token_bytes(bytes: [u8]) -> str {
+    let out: Vec<u8> = []
+    for c in bytes {
+        if c == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if c == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if c == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if c == 39u8 {
+            out.push(92u8)
+            out.push(39u8)
+        } else if c == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Prints the top `top_n` next-token logits and probabilities as `SCORE <rank> <id> <logit> <prob> '<token>'`.
+priv fn emit_scores(raw_logits: [f32], k: dory2.tokenizer.Tokenizer, top_n: u64)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let logits = raw_logits.to_vec()
+    let top = logits[dory2.sampler.best(logits).to_u64()].to_f64()
+    let all: f64 = 0.0
+    for x in logits { all += std.f64.exp(x.to_f64() - top) }
+    for place in 1..top_n + 1 {
+        let id = dory2.sampler.best(logits)
+        let x = logits[id.to_u64()].to_f64()
+        let esc = escape_token_bytes(k.bytes(id))
+        say("SCORE $place $id ${fixed(x, 4)} ${fixed(std.f64.exp(x - top) / all, 4)} '$esc'")?
+        logits[id.to_u64()] = std.f32.NEG_INFINITY
+    }
+}
+
 /// Answers each line of stdin, continuing from the state that the lines before left.
 priv fn chat(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, loops: u64)
     needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, dory2.model.LinearBackend } fails { std.sys.IoError, dory2.tokenizer.Error, dory2.model.Error, dory2.model.BackendError }
@@ -612,6 +655,36 @@ priv fn chat(m: dory2.model.Model, k: dory2.tokenizer.Tokenizer, o: Options, loo
             t = new_talk(m, o, context, n, o.speculate)
             t.read(m, past)?
             note("[$n loops, ${past.len()} tokens reread in ${fixed(seconds(std.perf.now_ns() - began), 2)} s]")
+            continue
+        }
+        if text.starts_with("/score_file ") {
+            let raw = std.sys.Fs.read_regular_bounded(text[12..].trim(), 32 << 20) catch {
+                e => {
+                    say("ERR bad_file")?
+                    note("couldn't read score file: ${e.path}: ${e.kind}")
+                    continue
+                }
+            }
+            let prompt_text = std.text.from_utf8_lossy(raw).trim().clone()
+            if prompt_text.is_empty() {
+                say("ERR empty")?
+                continue
+            }
+            t.clear()
+            past.clear()
+            owed = .None
+            let tokens = k.chat(prompt_text, false)?
+            if tokens.len() >= context {
+                say("FULL pos=0 ctx=$context")?
+                note("context full for /score_file: ${tokens.len()} >= $context")
+                continue
+            }
+            let pbegan = std.perf.now_ns()
+            t.read(m, tokens)?
+            let pns = std.perf.now_ns() - pbegan
+            emit_scores(t.target.logits, k, 8)?
+            t.clear()
+            note("[score_file ${tokens.len()} tok in ${fixed(pns.to_f64() / 1.0e6, 1)} ms; 0 of $context]")
             continue
         }
         if text.starts_with("/file ") {

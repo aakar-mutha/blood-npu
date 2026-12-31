@@ -56,7 +56,7 @@
 
 // ---------------------------------------------------------------------------- wire ABI
 
-enum { M_OPEN, M_CLOSE, M_PROBE, M_EXEC, M_MAP_BUF, M_UNMAP_BUF };
+enum { M_OPEN, M_CLOSE, M_PROBE, M_EXEC, M_MAP_BUF, M_UNMAP_BUF, M_PARAKEET };
 enum {
     OP_PING, OP_HMX_I8, OP_HVX_I8, OP_HMX_F16, OP_HVX_F16, OP_DMA,
     OP_HMX_TERN_PULI, OP_HMX_Q8_0, OP_HMX_Q4_K,  // native weight formats
@@ -1735,6 +1735,8 @@ static int do_probe(Session *s, remote_arg *pra) {
     return AEE_SUCCESS;
 }
 
+#include "parakeet_dsp.h"
+
 static int do_exec(Session *s, remote_arg *pra) {
     Req q;
     Rsp r;
@@ -1806,6 +1808,7 @@ int blood_hmx_skel_handle_invoke(remote_handle64 h, uint32_t sc, remote_arg *pra
         case M_EXEC:      return s && shape == SHAPE(1, 1, 0, 0) ? do_exec(s, pra) : AEE_EBADPARM;
         case M_MAP_BUF:   return s && shape == SHAPE(1, 1, 0, 0) ? do_map(s, pra) : AEE_EBADPARM;
         case M_UNMAP_BUF: return s && shape == SHAPE(1, 1, 0, 0) ? do_unmap(s, pra) : AEE_EBADPARM;
+        case M_PARAKEET:  return s && shape == SHAPE(1, 1, 0, 0) ? do_parakeet(s, pra) : AEE_EBADPARM;
     }
     return AEE_EUNSUPPORTED;
 }
